@@ -1,0 +1,30 @@
+# ---- Android / Gradle build outputs ----
+build/
+app/build/
+native/build/
+dist/
+.gradle/
+.kotlin/
+captures/
+.externalNativeBuild/
+.cxx/
+*.iml
+.idea/
+
+# ---- Local machine config ----
+local.properties
+
+# ---- Native build intermediates ----
+native/build/
+_deps/
+*.o
+*.a
+
+# ---- Agent tooling ----
+.commandcode/
+
+# ---- OS junk ----
+.DS_Store
+Thumbs.db
+*.swp
+*~

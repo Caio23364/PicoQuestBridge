@@ -1,0 +1,6 @@
+id=pico_quest_bridge
+name=PicoQuestBridge
+version=v1.0.0
+versionCode=100
+author=PicoQuestBridge
+description=Runtime Compatibility Layer (Zygisk + OpenXR + OVRShim) to run Meta Quest 1/2 APKs natively on Pico Neo 3.

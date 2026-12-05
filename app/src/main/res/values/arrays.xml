@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string-array name="xposed_scope">
+        <item>com.picoquest.bridge</item>
+        <item>android</item>
+        <item>com.picovr.systemext</item>
+        <item>com.picoxr.xrshell</item>
+        <item>com.pvr.vrshell</item>
+        <item>com.pvr.appmanager</item>
+    </string-array>
+</resources>
