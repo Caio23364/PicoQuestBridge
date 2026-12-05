@@ -39,3 +39,16 @@ Camada de compatibilidade em tempo de execução (*Runtime Compatibility Layer*)
 ```bash
 ./build.sh
 ```
+
+As bibliotecas de runtime do **OVRPort** (`libopenxr_loader*`, `libovrplatformloader*`,
+`libOVRPlugin.so`, `libpxrplatformloader.so`) não são versionadas neste repositório —
+são artefatos de build do projeto [ovrport/app](https://github.com/ovrport/app).
+O `build.sh` baixa automaticamente o `libraries.zip` da versão estável
+(`OVRPORT_VERSION`, padrão `3.3.0`) do índice oficial
+(`https://ovrp.crx.moe/api/v1/releases/index`) para `.ovrport-cache/`.
+
+Para usar um conjunto local já extraído:
+
+```bash
+OVRPORT_LIBS=/caminho/para/libraries/lib/arm64-v8a ./build.sh
+```

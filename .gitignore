@@ -17,6 +17,7 @@ local.properties
 # ---- Native build intermediates ----
 native/build/
 _deps/
+.ovrport-cache/
 *.o
 *.a
 

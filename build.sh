@@ -6,10 +6,31 @@ NDK_DIR="${ANDROID_NDK_HOME:-/opt/android-sdk/ndk/26.3.11579264}"
 NM_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
 READELF_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
 BUILD_NATIVE="$ROOT_DIR/native/build"
-OVRPORT_LIBS="${OVRPORT_LIBS:-/home/antigravity/refs/ovrport-libs/extracted/lib/arm64-v8a}"
 JNI_LIBS_DIR="$ROOT_DIR/app/src/main/jniLibs/arm64-v8a"
 STAGE_DIR="$ROOT_DIR/dist/stage"
 OUT_ZIP="$ROOT_DIR/PicoQuestBridge-v1.0.0.zip"
+
+# OVRPort runtime libraries are not vendored (they are GPL-licensed build
+# artifacts). When OVRPORT_LIBS is not pointing at an existing directory, the
+# official release archive is fetched and unpacked into .ovrport-cache/.
+# Index: https://ovrp.crx.moe/api/v1/releases/index
+OVRPORT_VERSION="${OVRPORT_VERSION:-3.3.0}"
+OVRPORT_CACHE="$ROOT_DIR/.ovrport-cache"
+OVRPORT_LIBS="${OVRPORT_LIBS:-}"
+if [ -z "$OVRPORT_LIBS" ]; then
+  OVRPORT_LIBS="$OVRPORT_CACHE/$OVRPORT_VERSION/lib/arm64-v8a"
+  if [ ! -d "$OVRPORT_LIBS" ]; then
+    OVRPORT_URL="https://files.crx.moe/ovrport/tracker/releases/download/${OVRPORT_VERSION}/libraries.zip"
+    echo "=== Baixando libs OVRPort $OVRPORT_VERSION de $OVRPORT_URL ==="
+    mkdir -p "$OVRPORT_CACHE"
+    curl -fsSL "$OVRPORT_URL" -o "$OVRPORT_CACHE/libraries-$OVRPORT_VERSION.zip"
+    unzip -oq "$OVRPORT_CACHE/libraries-$OVRPORT_VERSION.zip" -d "$OVRPORT_CACHE/$OVRPORT_VERSION"
+  fi
+fi
+if [ ! -d "$OVRPORT_LIBS" ]; then
+  echo "ERRO: libs OVRPort não encontradas em $OVRPORT_LIBS (defina OVRPORT_LIBS)"
+  exit 1
+fi
 
 echo "=== [1/4] Compilando bibliotecas nativas (arm64-v8a) ==="
 cmake -S "$ROOT_DIR/native" \
