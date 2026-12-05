@@ -271,7 +271,6 @@ public:
         enabled_ = true;
         config_ = reply.config;
         lib_dir_ = reply.lib_dir;
-        pqb::shadowhook_init_only();
         PQB_INFO("Zygisk", "config loaded for %s (spoof=%d, hz=%d, libDir=%s)",
                  pkg_name_.c_str(), static_cast<int>(config_.spoof_profile),
                  config_.target_refresh_rate, lib_dir_.c_str());
@@ -293,9 +292,12 @@ public:
                  config_.swap_grip_trigger ? 1 : 0,
                  config_.target_refresh_rate);
 
-        pqb::install_dlopen_hooks(config_, lib_dir_);
+        // Stage 1: PLT hooks via Zygisk API
+        // Collect (dev,inode) from /proc/self/maps for loader libs
+        // (simplified: register for libnativeloader, libart, libopenjdk, libandroid_runtime)
+        // We do a basic registration; full implementation in install_plt_hooks
+        pqb::install_plt_hooks(api_, config_, lib_dir_);
         pqb::openxr_apply_config(config_);
-        pqb::openxr_install_hooks();
     }
 
     void preServerSpecialize(zygisk::ServerSpecializeArgs* args) override {

@@ -5,47 +5,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-include(FetchContent)
-
-# ShadowHook (ByteDance inline hook) replaces ByteHook. Inline hooking never
-# touches the PLT/GOT, so it cannot corrupt Zygisk's own lsplt::v2::CommitHook()
-# state and crash the process during specialization.
-FetchContent_Declare(
-    shadowhook
-    GIT_REPOSITORY https://github.com/bytedance/android-inline-hook.git
-    GIT_TAG v2.0.1
-    GIT_SHALLOW TRUE
-)
-# Only download the sources here; we build a static lib ourselves because the
-# upstream CMakeLists.txt requires CMake 4.x and ships -Werror.
-FetchContent_GetProperties(shadowhook)
-if(NOT shadowhook_POPULATED)
-    FetchContent_Populate(shadowhook)
-endif()
-
-set(SHADOWHOOK_CPP "${shadowhook_SOURCE_DIR}/shadowhook/src/main/cpp")
-file(GLOB SHADOWHOOK_SRCS
-    "${SHADOWHOOK_CPP}/*.c"
-    "${SHADOWHOOK_CPP}/arch/arm64/*.c"
-    "${SHADOWHOOK_CPP}/arch/arm64/*.S"
-    "${SHADOWHOOK_CPP}/common/*.c"
-    "${SHADOWHOOK_CPP}/third_party/xdl/*.c"
-)
-list(FILTER SHADOWHOOK_SRCS EXCLUDE REGEX "sh_jni\\.c$")
-
-add_library(shadowhook_static STATIC ${SHADOWHOOK_SRCS})
-target_compile_features(shadowhook_static PRIVATE c_std_11)
-target_include_directories(shadowhook_static PUBLIC
-    ${SHADOWHOOK_CPP}
-    ${SHADOWHOOK_CPP}/include
-    ${SHADOWHOOK_CPP}/arch/arm64
-    ${SHADOWHOOK_CPP}/common
-    ${SHADOWHOOK_CPP}/third_party/xdl
-    ${SHADOWHOOK_CPP}/third_party/bsd
-    ${SHADOWHOOK_CPP}/third_party/lss
-)
-target_compile_options(shadowhook_static PRIVATE -Os -ffunction-sections -fdata-sections -Wno-everything)
-target_link_libraries(shadowhook_static PUBLIC log)
+# ShadowHook removido: usa Zygisk pltHookRegister + patcher ELF64 direcionado.
 
 add_library(pqb_common STATIC
     common/logger.cpp
@@ -66,7 +26,6 @@ target_include_directories(zygisk_pico_quest PRIVATE
 )
 target_link_libraries(zygisk_pico_quest PRIVATE
     pqb_common
-    shadowhook_static
     log
     dl
 )

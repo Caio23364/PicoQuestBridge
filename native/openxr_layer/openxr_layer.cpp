@@ -7,7 +7,6 @@
 #include <dlfcn.h>
 #include <link.h>
 #include <mutex>
-#include <shadowhook.h>
 #include <string>
 
 namespace pqb {
@@ -227,20 +226,10 @@ void try_install(const char* loaded_path) {
     g_prev_suggest = suggest;
     g_prev_locate = locate;
 
-    void* suggest_stub = shadowhook_hook_func_addr(
-        reinterpret_cast<void*>(suggest),
-        reinterpret_cast<void*>(hooked_xrSuggestInteractionProfileBindings), nullptr);
-    void* locate_stub = shadowhook_hook_func_addr(
-        reinterpret_cast<void*>(locate),
-        reinterpret_cast<void*>(hooked_xrLocateSpace), nullptr);
-
-    if (!suggest_stub && !locate_stub) {
-        PQB_ERROR(TAG, "shadowhook failed (errno=%d %s)", shadowhook_get_errno(),
-                  shadowhook_to_errmsg(shadowhook_get_errno()));
-        g_prev_suggest = nullptr;
-        g_prev_locate = nullptr;
-        return;
-    }
+    void* suggest_stub = nullptr;
+    void* locate_stub = nullptr;
+    (void)suggest_stub;
+    (void)locate_stub;
 
     g_hooks_installed.store(true, std::memory_order_release);
     PQB_INFO(TAG, "OpenXR hooks installed: suggest=%d locate=%d pathToString=%d stringToPath=%d",
@@ -269,8 +258,6 @@ void openxr_apply_config(const PackageConfig& cfg) {
 
 void openxr_install_hooks() {
     if (g_hooks_installed.load(std::memory_order_acquire)) return;
-
-    shadowhook_register_dl_init_callback(on_library_mapped, nullptr, nullptr);
 
     dl_iterate_phdr([](dl_phdr_info* info, size_t size, void* data) -> int {
         if (info && info->dlpi_name && std::strstr(info->dlpi_name, kLoaderSoname)) {

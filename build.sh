@@ -8,7 +8,7 @@ READELF_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
 BUILD_NATIVE="$ROOT_DIR/native/build"
 JNI_LIBS_DIR="$ROOT_DIR/app/src/main/jniLibs/arm64-v8a"
 STAGE_DIR="$ROOT_DIR/dist/stage"
-VERSION="0.0.8"
+VERSION="0.0.9"
 OUT_ZIP="$ROOT_DIR/PicoQuestBridge-v${VERSION}.zip"
 
 # OVRPort runtime libraries are not vendored (they are GPL-licensed build
