@@ -1,0 +1,119 @@
+# AGENTS.md — PicoQuestBridge
+
+## 1. Objetivo do Projeto
+
+O **PicoQuestBridge** é uma camada de compatibilidade em tempo de execução (*Runtime Compatibility Layer*) projetada para executar APKs originais do **Meta Quest 1/2** nativamente no **Pico Neo 3** (Snapdragon XR2, `arm64-v8a`, Android 10/12, PICO OS) **sem descompilar, modificar ou re-assinar os APKs**.
+
+O projeto combina interceptação em nível Java/ART (via **Vector / LSPosed**) com interceptação nativa em C++20 (via **Zygisk**), gerenciados por um aplicativo Android em **Kotlin + Jetpack Compose** e empacotados em um módulo flashável para **Magisk / KernelSU** (`PicoQuestBridge-v1.0.0.zip`).
+
+---
+
+## 2. Arquitetura Geral
+
+As responsabilidades são divididas estritamente em três camadas:
+
+1. **Camada Java/ART (Módulo Xposed no Vector/LSPosed):**
+   - Injeta metadados de VR do PICO OS (`pvr.app.type = "vr"`) nos serviços de sistema (`android`, `com.picovr.systemext`, `com.picoxr.xrshell`, `com.pvr.vrshell`) para impedir que o sistema abra jogos Quest como janelas 2D virtuais.
+   - Faz spoofing de dispositivo (`android.os.Build` -> Quest 2 `hollywood` ou Quest 1 `monterey`) e de metadados do `PackageManager`.
+   - Intercepta chamadas Java do `OculusPlatformSDK` para bypass de *Entitlement Checks* e serviços ausentes da Meta (`com.oculus.horizon`).
+2. **Camada Nativa (Módulo Zygisk em C++20 / NDK):**
+   - Atua exclusivamente nos processos de jogos habilitados na configuração (descarregando imediatamente via `DLCLOSE_MODULE_LIBRARY` nos demais processos).
+   - Faz *inline hook* em `dlopen` e `android_dlopen_ext` usando **ShadowHook** para redirecionar dinamicamente bibliotecas proprietárias da Meta (`libovrplatformloader.so`, `libopenxr_loader.so`, `libvrapi.so`) para os *shims* e *layers* compatíveis com o runtime da Pico (`libopenxr_pico.so` / `libpxr_api.so`).
+3. **Aplicativo Gerenciador (Kotlin + Jetpack Compose / Material 3):**
+   - Detecta APKs Quest instalados, gerencia a lista de pacotes ativos e perfis individuais por jogo (spoofing, offsets de controle, taxa de atualização e flags OpenXR).
+   - Sincroniza configurações via root (`su -c`) e exibe logs unificados de diagnóstico em tempo real.
+
+---
+
+## 3. Estrutura do Repositório e Função de Cada Parte
+
+### Raiz e Build
+- `build.sh`: Script principal que compila as bibliotecas nativas via CMake/NDK (`arm64-v8a`), gera o APK Compose/Xposed via Gradle e empacota o módulo flashável `PicoQuestBridge-v1.0.0.zip`.
+- `build.gradle.kts`, `settings.gradle.kts`, `gradle.properties`: Configuração global do projeto Android/Gradle.
+
+### Camada Nativa (`native/`)
+- `native/CMakeLists.txt`: Define os alvos de compilação NDK (`arm64-v8a`), vincula o **ShadowHook** e gera os binários `.so`.
+- `native/zygisk/`:
+  - `main.cpp` e `zygisk.hpp`: Ponto de entrada da API Zygisk v4 (`preAppSpecialize` / `postAppSpecialize`), leitura da configuração do pacote e ativação condicional dos hooks.
+  - `dlopen_hook.cpp` e `dlopen_hook.hpp`: Hooks *inline* em `dlopen` e `android_dlopen_ext` que interceptam as libs da Meta e redirecionam para o diretório de *shims*.
+- `native/ovr_shim/`:
+  - `ovr_platform_shim.cpp`: Implementação dos símbolos C/C++ de `libovrplatformloader.so` com retornos válidos e fallback seguro para evitar `SIGSEGV`.
+- `native/openxr_layer/`:
+  - `openxr_layer.cpp`: *OpenXR API Layer* que remapeia *interaction profiles* (`oculus/touch_controller` -> `bytedance/pico_neo3_controller`), aplica offsets de posição/rotação dos controles e traduz/emula extensões `XR_FB_*` e `XR_OCULUS_*`.
+- `native/vrapi_shim/`:
+  - `vrapi_shim.c`, `libpxr_api.so`, `Headers/`: Tradutor de chamadas legadas do Oculus Mobile SDK (`libvrapi.so`) para a API nativa `pxr_*` do Pico Neo 3.
+- `native/common/`:
+  - `config.cpp` / `config.hpp`: Parser da configuração JSON por pacote.
+  - `logger.cpp` / `logger.hpp`: Escrita estruturada no `logcat` (tag `PicoQuestBridge`) e em arquivos de log compartilhados.
+
+### Aplicativo Android e Módulo Xposed (`app/`)
+- `app/build.gradle.kts`: Dependências do Jetpack Compose, Material 3, Kotlinx Serialization e `compileOnly("de.robv.android.xposed:api:82")`.
+- `app/src/main/AndroidManifest.xml` e `app/src/main/res/values/arrays.xml`: Declaração do app gerenciador, meta-tags Xposed (`xposedmodule`, `xposedminversion`, `xposedscope`) e escopo padrão do Vector.
+- `app/src/main/assets/xposed_init`: Registra a classe de entrada do módulo Xposed (`com.picoquest.bridge.xposed.PicoQuestXposedEntry`).
+- `app/src/main/jniLibs/arm64-v8a/`: Bibliotecas nativas *shim* e runtimes de suporte empacotados no APK (`libpico_vrapi_shim.so`, `libpxr_api.so`, `libpqb_openxr_pico.so`, `libpqb_ovrplatform*.so`, `libpqb_ovrplugin.so`, `libpqb_ovrport_openxr.so`, `libpqb_pxrplatform.so`).
+- `app/src/main/java/com/picoquest/bridge/`:
+  - `MainActivity.kt`: Ponto de entrada da UI Compose e navegação principal.
+  - `data/Models.kt`: Modelos de dados serializáveis (configuração por jogo, perfis de spoofing, estado do sistema).
+  - `data/RootBridge.kt`: Execução de comandos `su -c` para persistir configurações, ajustar permissões/SELinux, ler logs e lançar atividades VR.
+  - `xposed/PicoQuestXposedEntry.kt`: Implementação de `IXposedHookLoadPackage` para injeção de `pvr.app.type=vr` nos serviços do PICO OS, spoofing de `Build`/`PackageManager` e bypass de `OculusPlatformSDK`.
+  - `xposed/XposedConfigReader.kt`: Leitura das configurações compartilhadas dentro dos processos interceptados pelo Vector.
+  - `xposed/XposedStatus.kt`: Indicador de ativação do módulo Xposed verificado pela UI.
+  - `ui/screens/AppListScreen.kt`: Listagem de APKs instalados (com detecção de binários Quest), switch de ativação e botão de lançamento.
+  - `ui/screens/GameConfigSheet.kt`: Configuração granular por jogo (perfil de spoofing, sliders de offset de controles, toggles OpenXR).
+  - `ui/screens/DiagnosticsScreen.kt`: Status do Zygisk/Vector/Root e visualizador de logs filtrável.
+  - `ui/components/Scrollbar.kt` e `ui/theme/Theme.kt`: Componentes reutilizáveis e tema escuro otimizado para leitura em telas VR / janela 2D.
+
+### Empacotamento Magisk / KernelSU (`magisk/`)
+- `module.prop`: Metadados do módulo.
+- `customize.sh`: Regras de instalação e validação de arquitetura (`arm64-v8a`).
+- `post-fs-data.sh` e `service.sh`: Criação dos diretórios compartilhados no boot, definição de permissões (`0777`) e aplicação de contexto SELinux (`u:object_r:system_file:s0`).
+- `META-INF/com/google/android/`: Scripts padrão de flash do Magisk/KernelSU.
+
+---
+
+## 4. Fluxo de Execução de um App Quest
+
+1. O usuário ativa o jogo no **PicoQuestBridge** e garante que `android`, `com.picovr.systemext` e o pacote do jogo estão marcados no escopo do **Vector**.
+2. Ao lançar o jogo, `android` e `com.picovr.systemext` consultam o `ApplicationInfo.metaData` do pacote; o hook Xposed injeta `pvr.app.type = "vr"`, fazendo o PICO OS iniciar o processo no Display VR nativo em vez de criar um painel 2D (`createVirtualDisplay 1922x1082`).
+3. Durante a criação do processo no Zygote, o módulo **Zygisk** lê a configuração em `preAppSpecialize`. Se o pacote estiver ativo, instala os *inline hooks* via **ShadowHook** em `dlopen` / `android_dlopen_ext`.
+4. O **Vector** carrega `PicoQuestXposedEntry` no processo do jogo, aplicando spoofing de `Build` e bypass de *Entitlement*.
+5. Quando a engine do jogo (Unity/Unreal/Nativa) chama `dlopen` para `libovrplatformloader.so`, `libopenxr_loader.so` ou `libvrapi.so`, o hook redireciona para os respectivos *shims* compatíveis com o Pico Neo 3.
+
+---
+
+## 5. Invariantes Críticos e Restrições (NÃO QUEBRAR)
+
+- **NUNCA use ByteHook (`bytehook_hook_all`) no Zygisk:** Alterar tabelas PLT/GOT durante `postAppSpecialize` entra em conflito direto com `lsplt::v2::CommitHook()` dentro de `/system/lib64/libzygisk.so` (chamado em `new_pthread_attr_destroy`), causando `SIGSEGV` imediato antes de o app anexar. Utilize exclusivamente **ShadowHook** (inline hook direto em `dlopen` / `android_dlopen_ext`), passando direto (`SHADOWHOOK_CALL_PREV`) para libs de sistema/Zygisk/LSPosed/ART.
+- **NUNCA dependa de `/data/adb/` para acesso por processos não-root:** O diretório `/data/adb/` possui permissão `0700` e contexto `u:object_r:adb_data_file:s0`. Processos `untrusted_app` e hooks Xposed dentro do jogo recebem `Permission denied` ao tentar atravessá-lo.
+  - Configurações e logs acessíveis por jogos e Xposed devem residir em `/data/local/tmp/pico_quest_bridge/` (com `chmod -R 0777` e `chcon -R u:object_r:system_file:s0` aplicados em `post-fs-data.sh` / `service.sh` e `RootBridge.kt`).
+  - Bibliotecas `.so` carregadas via `dlopen` redirecionado devem vir de um caminho legível e executável pelo namespace do app (`/system/lib64/` via overlay Magisk ou o `nativeLibraryDir` do APK em `/data/app/.../lib/arm64`).
+- **Modo VR Obrigatório no PICO OS:** Sem injetar `pvr.app.type = "vr"` nos processos `android` e `com.picovr.systemext`, o PICO OS trata o APK Quest como app 2D (`VDM handleNewA2DTask`).
+- **Lançamento de Intents Quest:** Nem todo APK Quest declara `android.intent.category.LAUNCHER`; resolva também `com.oculus.intent.category.VR` e mantenha fallback para `UnityPlayerActivity` ou primeira Activity exportada.
+
+---
+
+## 6. Comandos de Build, Validação e Debug
+
+- **Build completo:**
+  ```bash
+  ./build.sh
+  ```
+- **Verificar símbolos indefinidos nas bibliotecas compiladas:**
+  ```bash
+  $ANDROID_NDK_HOME/toolchains/llvm/prebuilt/*/bin/llvm-nm -D -u <arquivo.so>
+  ```
+- **Monitorar logs no Pico Neo 3 filtrando spam do sistema:**
+  ```bash
+  adb logcat -c
+  adb logcat Default:S Stationservice:S TeaLog:S *:I | grep -iE "PicoQuestBridge|zygisk|xposed|lsposed|openxr|vrapi|ovr|fatal|sigsegv|dlopen"
+  ```
+
+---
+
+## 7. Convenções de Desenvolvimento para Agentes
+
+- Escreva sempre arquivos completos e prontos para compilação; não deixe `TODO`s, placeholders ou funções vazias.
+- Não insira comentários dentro do código-fonte (C, C++, Kotlin, Shell ou CMake).
+- Padronize todas as mensagens de diagnóstico com a tag `PicoQuestBridge` no `logcat`.
+- Sempre que alterar código nativo ou Kotlin, execute `./build.sh` e corrija todos os erros de compilação/linker antes de concluir a tarefa.
+- Utilize repositórios de referência clonados em `refs/` apenas como base técnica para portar implementações reais (não os empacote no `.zip` final).
