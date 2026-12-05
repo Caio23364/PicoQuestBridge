@@ -21,6 +21,7 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
 
     companion object {
         private const val TAG = "PicoQuestBridge"
+        private const val HORIZON_PACKAGE = "com.oculus.horizon"
 
         // Processes that decide how a game is launched. If any of these sees a
         // Quest APK without pvr.app.type=vr, PICO OS falls back to a 2D panel
@@ -47,7 +48,8 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
         private fun enabledPackagesCached(): Set<String> {
             val now = System.currentTimeMillis()
             if (now - cachedEnabledAt < ENABLED_CACHE_TTL_MS) return cachedEnabled
-            val fresh = XposedConfigReader.enabledPackages()
+            val fresh = if (XposedConfigReader.isModuleDisabled()) emptySet()
+                        else XposedConfigReader.enabledPackages()
             cachedEnabled = fresh
             cachedEnabledAt = now
             return fresh
@@ -63,17 +65,28 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
             return
         }
 
+        if (XposedConfigReader.isModuleDisabled()) {
+            log("INFO", pkg, "Bridge global DESATIVADA - nenhum hook aplicado")
+            return
+        }
+
         if (pkg in PICO_SHELL_PACKAGES) {
             if (pkg == "android") {
                 hookSystemServerPackageManager(lpparam.classLoader)
             } else {
                 hookPicoShellPackageManager(pkg, lpparam.classLoader)
             }
+            if (pkg == "com.picovr.systemext") {
+                hookSystemExtVrDecision(lpparam.classLoader)
+            }
             return
         }
 
-        val config = XposedConfigReader.loadForPackage(pkg) ?: PackageConfig(enabled = true)
-        if (!config.enabled) return
+        val config = XposedConfigReader.loadForPackage(pkg)
+        if (config == null || !config.enabled) {
+            log("INFO", pkg, "Vector/Xposed inativo para $pkg (config ausente ou desabilitado)")
+            return
+        }
 
         log("INFO", pkg, "Vector/Xposed ACTIVE (spoof=${config.spoofProfile.name})")
 
@@ -89,6 +102,34 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
     // system_server: PackageManagerService / ComputerEngine resolve ApplicationInfo
     // and PackageInfo for every launch decision, including the PICO shell.
     private fun hookSystemServerPackageManager(cl: ClassLoader) {
+        // Also patch PackageParser output so pvr.app.type=vr is baked into the
+        // parsed package metadata persisted by PackageManagerService (survives
+        // across launches instead of relying on per-call injection).
+        val ppCls = XposedHelpers.findClassIfExists("android.content.pm.PackageParser", cl)
+        if (ppCls != null) {
+            for (mName in listOf("parsePackage", "parseMonolithicPackage", "parseBaseApk", "parseBaseApkCommon")) {
+                try {
+                    XposedBridge.hookAllMethods(ppCls, mName, object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            try {
+                                val result = param.result ?: return
+                                val pkgClass = XposedHelpers.findClass("android.content.pm.PackageParser\$Package", cl)
+                                if (pkgClass.isInstance(result)) {
+                                    val appInfo = XposedHelpers.getObjectField(result, "applicationInfo") as? ApplicationInfo
+                                    val targetPkg = appInfo?.packageName ?: return
+                                    if (targetPkg in enabledPackagesCached()) {
+                                        injectVrMetadata(appInfo)
+                                    }
+                                }
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    })
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
         val candidates = listOf(
             "com.android.server.pm.PackageManagerService",
             "com.android.server.pm.ComputerEngine"
@@ -112,6 +153,22 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
                         }
                     }
                 })
+                for (mName in listOf("getActivityInfo", "getActivityInfoAsUser")) {
+                    XposedBridge.hookAllMethods(pmsCls, mName, object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            try {
+                                val actInfo = param.result as? android.content.pm.ActivityInfo ?: return
+                                injectVrMetadataForAi(actInfo.applicationInfo, "system_server")
+                                injectVrMetadata(actInfo.applicationInfo)
+                                val bundle = actInfo.metaData ?: Bundle().also { actInfo.metaData = it }
+                                bundle.putString("pvr.app.type", "vr")
+                                bundle.putInt("pvr.display.orientation", 180)
+                                bundle.putInt("enable_cpt", 1)
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    })
+                }
                 XposedBridge.hookAllMethods(pmsCls, "getPackageInfo", object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         try {
@@ -175,6 +232,31 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
             log("INFO", pkg, "Hooked ApplicationPackageManager (getApplicationInfo/getActivityInfo/getPackageInfo)")
         } catch (t: Throwable) {
             log("ERROR", pkg, "PICO shell PackageManager hook error: ${t.message}")
+        }
+    }
+
+    private fun hookSystemExtVrDecision(cl: ClassLoader) {
+        val cls = XposedHelpers.findClassIfExists("com.bytedance.nativeshell.appmanager.AppManagerUtils", cl)
+        if (cls == null) {
+            log("ERROR", "com.picovr.systemext", "AppManagerUtils not found")
+            return
+        }
+        for (method in cls.declaredMethods) {
+            if (method.name == "isVrApp") {
+                try {
+                    XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            val appInfo = param.args.firstOrNull() as? ApplicationInfo
+                            val targetPkg = appInfo?.packageName
+                            if (targetPkg != null && targetPkg in enabledPackagesCached()) {
+                                param.result = true
+                                log("HOOK", "com.picovr.systemext", "AppManagerUtils.isVrApp($targetPkg) -> true")
+                            }
+                        }
+                    })
+                } catch (_: Throwable) {
+                }
+            }
         }
     }
 
@@ -271,6 +353,20 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
         bundle.putFloat("android.max_aspect", 2.1f)
     }
 
+    private fun spoofHorizonApplicationInfo(): ApplicationInfo = ApplicationInfo().apply {
+        packageName = HORIZON_PACKAGE
+        name = HORIZON_PACKAGE
+        className = HORIZON_PACKAGE
+        sourceDir = "/data/app/$HORIZON_PACKAGE/base.apk"
+        publicSourceDir = sourceDir
+        nativeLibraryDir = "/data/app/$HORIZON_PACKAGE/lib/arm64"
+        dataDir = "/data/user/0/$HORIZON_PACKAGE"
+        uid = 1000
+        enabled = true
+        flags = ApplicationInfo.FLAG_INSTALLED or ApplicationInfo.FLAG_SYSTEM
+        targetSdkVersion = 32
+    }
+
     private fun hookPackageManager(pkg: String, cl: ClassLoader) {
         val apmCls = XposedHelpers.findClassIfExists("android.app.ApplicationPackageManager", cl) ?: return
 
@@ -281,13 +377,10 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
                         val requestedPkg = param.args.firstOrNull() as? String ?: return
                         if (requestedPkg == pkg) {
                             injectVrMetadata(param.result as? ApplicationInfo)
-                        } else if (requestedPkg == "com.oculus.horizon" && param.throwable != null) {
+                        } else if (requestedPkg == HORIZON_PACKAGE && param.throwable != null) {
                             param.throwable = null
-                            param.result = ApplicationInfo().apply {
-                                packageName = "com.oculus.horizon"
-                                enabled = true
-                            }
-                            log("HOOK", pkg, "Spoofed ApplicationInfo for com.oculus.horizon")
+                            param.result = spoofHorizonApplicationInfo()
+                            log("HOOK", pkg, "Spoofed ApplicationInfo for $HORIZON_PACKAGE")
                         }
                     } catch (_: Throwable) {
                     }
@@ -301,17 +394,15 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
                         if (requestedPkg == pkg) {
                             val pi = param.result as? PackageInfo
                             injectVrMetadata(pi?.applicationInfo)
-                        } else if (requestedPkg == "com.oculus.horizon" && param.throwable != null) {
+                        } else if (requestedPkg == HORIZON_PACKAGE && param.throwable != null) {
                             param.throwable = null
                             param.result = PackageInfo().apply {
-                                packageName = "com.oculus.horizon"
+                                packageName = HORIZON_PACKAGE
                                 versionName = "64.0.0.0"
-                                applicationInfo = ApplicationInfo().apply {
-                                    packageName = "com.oculus.horizon"
-                                    enabled = true
-                                }
+                                versionCode = 64
+                                applicationInfo = spoofHorizonApplicationInfo()
                             }
-                            log("HOOK", pkg, "Spoofed PackageInfo for com.oculus.horizon")
+                            log("HOOK", pkg, "Spoofed PackageInfo for $HORIZON_PACKAGE")
                         }
                     } catch (_: Throwable) {
                     }
@@ -334,9 +425,7 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
             "isViewerEntitled",
             "getIsViewerEntitled",
             "checkEntitlement",
-            "isEntitled",
-            "isInitialized",
-            "initialize"
+            "isEntitled"
         )
 
         for (className in targetClasses) {

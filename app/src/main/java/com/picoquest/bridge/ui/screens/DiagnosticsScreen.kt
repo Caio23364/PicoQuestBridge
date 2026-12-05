@@ -113,6 +113,22 @@ fun DiagnosticsScreen(
             }
         }
 
+        item(key = "scope_card") {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Escopo Vector (obrigatório para VR)", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "Marque no Vector/LSPosed: android, com.picovr.systemext, com.picoxr.xrshell, com.pvr.vrshell, com.pvr.appmanager, com.picoquest.bridge e o pacote do jogo. Sem 'android' o app inicia em 2D.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
         item(key = "file_log_card") {
             Card(
                 modifier = Modifier.fillMaxWidth(),

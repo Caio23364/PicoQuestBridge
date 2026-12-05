@@ -16,12 +16,15 @@ MODDIR=${0%/*}
   BASE=/data/local/tmp/pico_quest_bridge
   mkdir -p "$BASE/logs" 2>/dev/null || true
   chmod 0771 /data/local/tmp 2>/dev/null || true
-  chmod 0777 "$BASE" "$BASE/logs" 2>/dev/null || true
+  chmod 1777 "$BASE" 2>/dev/null || true
+  chmod 0777 "$BASE/logs" 2>/dev/null || true
   chcon -R u:object_r:system_file:s0 "$BASE" 2>/dev/null || true
   [ -f "$BASE/file_log_enabled" ] || printf '1\n' > "$BASE/file_log_enabled" 2>/dev/null || true
-  chmod 0666 "$BASE/file_log_enabled" 2>/dev/null || true
+  chown 0:0 "$BASE/file_log_enabled" 2>/dev/null || true
+  chmod 0644 "$BASE/file_log_enabled" 2>/dev/null || true
   if [ -f "$BASE/enabled_packages.json" ]; then
-    chmod 0666 "$BASE/enabled_packages.json" 2>/dev/null || true
+    chown 0:0 "$BASE/enabled_packages.json" 2>/dev/null || true
+    chmod 0644 "$BASE/enabled_packages.json" 2>/dev/null || true
   fi
 
   if [ -f "$MODDIR/PicoQuestBridge.apk" ] && ! pm path com.picoquest.bridge >/dev/null 2>&1; then

@@ -8,7 +8,8 @@ READELF_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
 BUILD_NATIVE="$ROOT_DIR/native/build"
 JNI_LIBS_DIR="$ROOT_DIR/app/src/main/jniLibs/arm64-v8a"
 STAGE_DIR="$ROOT_DIR/dist/stage"
-OUT_ZIP="$ROOT_DIR/PicoQuestBridge-v1.0.0.zip"
+VERSION="0.0.8"
+OUT_ZIP="$ROOT_DIR/PicoQuestBridge-v${VERSION}.zip"
 
 # OVRPort runtime libraries are not vendored (they are GPL-licensed build
 # artifacts). When OVRPORT_LIBS is not pointing at an existing directory, the
@@ -17,6 +18,21 @@ OUT_ZIP="$ROOT_DIR/PicoQuestBridge-v1.0.0.zip"
 OVRPORT_VERSION="${OVRPORT_VERSION:-3.3.0}"
 OVRPORT_CACHE="$ROOT_DIR/.ovrport-cache"
 OVRPORT_LIBS="${OVRPORT_LIBS:-}"
+
+# Offline-first: use the reference clones kept next to the project (refs/ or
+# ../_refs/) before falling back to the network archive.
+if [ -z "$OVRPORT_LIBS" ]; then
+  for refroot in "$ROOT_DIR/refs" "$ROOT_DIR/../_refs"; do
+    for cand in "$refroot/ovrport-libs/$OVRPORT_VERSION/lib/arm64-v8a" \
+                "$refroot/ovrport-libs/extracted/lib/arm64-v8a"; do
+      if [ -d "$cand" ]; then
+        OVRPORT_LIBS="$cand"
+        break 2
+      fi
+    done
+  done
+fi
+
 if [ -z "$OVRPORT_LIBS" ]; then
   OVRPORT_LIBS="$OVRPORT_CACHE/$OVRPORT_VERSION/lib/arm64-v8a"
   if [ ! -d "$OVRPORT_LIBS" ]; then
@@ -43,7 +59,7 @@ cmake -S "$ROOT_DIR/native" \
 cmake --build "$BUILD_NATIVE" -j"$(nproc)"
 
 echo "=== [2/4] Verificando símbolos indefinidos (nm -D -u) ==="
-for lib in libzygisk_pico_quest.so libpico_ovr_shim.so libpico_openxr_layer.so libpico_vrapi_shim.so; do
+for lib in libzygisk_pico_quest.so libpico_vrapi_shim.so; do
   echo "--- $lib ---"
   "$NM_BIN" -D -u "$BUILD_NATIVE/$lib" | head -n 20 || true
 done
@@ -99,7 +115,7 @@ mkdir -p "$STAGE_DIR/zygisk" "$STAGE_DIR/system/lib64"
 cp -r "$ROOT_DIR/magisk/"* "$STAGE_DIR/"
 cp "$BUILD_NATIVE/libzygisk_pico_quest.so" "$STAGE_DIR/zygisk/arm64-v8a.so"
 cp "$APK_PATH" "$STAGE_DIR/PicoQuestBridge.apk"
-cp "$APK_PATH" "$ROOT_DIR/PicoQuestBridge-v1.0.0.apk"
+cp "$APK_PATH" "$ROOT_DIR/PicoQuestBridge-v${VERSION}.apk"
 
 # Install every shim into the public linker namespace via the Magisk /system/lib64
 # overlay (u:object_r:system_lib_file:s0, 0644). This is what makes them loadable
@@ -110,4 +126,4 @@ chmod 0644 "$STAGE_DIR/system/lib64"/*.so
 cd "$STAGE_DIR"
 zip -r9 "$OUT_ZIP" .
 
-echo "=== Concluído: $OUT_ZIP e $ROOT_DIR/PicoQuestBridge-v1.0.0.apk ==="
+echo "=== Concluído: $OUT_ZIP e $ROOT_DIR/PicoQuestBridge-v${VERSION}.apk ==="

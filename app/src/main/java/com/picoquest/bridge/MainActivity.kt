@@ -51,6 +51,7 @@ fun PicoQuestBridgeApp(onLaunchPackage: (String) -> Unit) {
     var systemStatus by remember { mutableStateOf(SystemStatus()) }
     var logs by remember { mutableStateOf(emptyList<com.picoquest.bridge.data.LogEntry>()) }
     var fileLogEnabled by remember { mutableStateOf(true) }
+    var bridgeEnabled by remember { mutableStateOf(true) }
 
     LaunchedEffect(Unit) {
         isLoading = true
@@ -58,6 +59,7 @@ fun PicoQuestBridgeApp(onLaunchPackage: (String) -> Unit) {
         val loadedConfigs = RootBridge.loadConfigs()
         configs = loadedConfigs
         fileLogEnabled = RootBridge.isFileLogEnabled()
+        bridgeEnabled = RootBridge.isBridgeEnabled()
         apps = RootBridge.loadInstalledApps(context, loadedConfigs)
         systemStatus = RootBridge.getSystemStatus()
         logs = RootBridge.readLogs()
@@ -140,6 +142,16 @@ fun PicoQuestBridgeApp(onLaunchPackage: (String) -> Unit) {
                     apps = apps,
                     status = systemStatus,
                     isLoading = isLoading,
+                    bridgeEnabled = bridgeEnabled,
+                    onToggleBridge = { enabled ->
+                        bridgeEnabled = enabled
+                        scope.launch {
+                            if (!RootBridge.setBridgeEnabled(context, enabled)) {
+                                bridgeEnabled = !enabled
+                            }
+                            logs = RootBridge.readLogs()
+                        }
+                    },
                     onToggleApp = { app, enabled ->
                         val updatedCfg = app.config.copy(enabled = enabled)
                         val newConfigs = configs.toMutableMap().apply { put(app.packageName, updatedCfg) }

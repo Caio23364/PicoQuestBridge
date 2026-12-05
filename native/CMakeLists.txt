@@ -57,10 +57,12 @@ target_link_libraries(pqb_common PUBLIC log)
 add_library(zygisk_pico_quest SHARED
     zygisk/main.cpp
     zygisk/dlopen_hook.cpp
+    openxr_layer/openxr_layer.cpp
 )
 target_include_directories(zygisk_pico_quest PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/zygisk
     ${CMAKE_CURRENT_SOURCE_DIR}/common
+    ${CMAKE_CURRENT_SOURCE_DIR}/openxr_layer
 )
 target_link_libraries(zygisk_pico_quest PRIVATE
     pqb_common
@@ -69,28 +71,6 @@ target_link_libraries(zygisk_pico_quest PRIVATE
     dl
 )
 target_link_options(zygisk_pico_quest PRIVATE -Wl,-z,max-page-size=16384)
-
-add_library(pico_ovr_shim SHARED
-    ovr_shim/ovr_platform_shim.cpp
-)
-target_include_directories(pico_ovr_shim PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/common
-)
-target_link_libraries(pico_ovr_shim PRIVATE
-    pqb_common
-    log
-)
-
-add_library(pico_openxr_layer SHARED
-    openxr_layer/openxr_layer.cpp
-)
-target_include_directories(pico_openxr_layer PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/common
-)
-target_link_libraries(pico_openxr_layer PRIVATE
-    pqb_common
-    log
-)
 
 add_library(pxr_api SHARED IMPORTED)
 set_target_properties(pxr_api PROPERTIES

@@ -10,8 +10,11 @@ LEGACY=/data/adb/pico_quest_bridge
 mkdir -p "$BASE/logs" 2>/dev/null || true
 
 # Make every ancestor traversable (+x) for untrusted_app.
+# The directory is sticky (1777) so unprivileged apps can traverse/read but
+# cannot unlink or replace the root-owned config and flag files inside it.
 chmod 0771 /data/local/tmp 2>/dev/null || true
-chmod 0777 "$BASE" "$BASE/logs" 2>/dev/null || true
+chmod 1777 "$BASE" 2>/dev/null || true
+chmod 0777 "$BASE/logs" 2>/dev/null || true
 
 # system_file is reachable from the public app domains, unlike adb_data_file.
 # Fall back silently on ROMs without matching policy.
@@ -32,9 +35,12 @@ if [ ! -f "$BASE/lib_dir.txt" ] && [ -f "$LEGACY/lib_dir.txt" ]; then
   cp "$LEGACY/lib_dir.txt" "$BASE/lib_dir.txt" 2>/dev/null || true
 fi
 
-chmod 0666 "$BASE/file_log_enabled" 2>/dev/null || true
+# Config and flag files are consumed by the privileged Zygisk companion and by
+# the Xposed hook. They must stay read-only for every app: 0644, root owned.
+chown 0:0 "$BASE/enabled_packages.json" "$BASE/file_log_enabled" "$BASE/lib_dir.txt" 2>/dev/null || true
+chmod 0644 "$BASE/file_log_enabled" 2>/dev/null || true
 if [ -f "$BASE/enabled_packages.json" ]; then
-  chmod 0666 "$BASE/enabled_packages.json" 2>/dev/null || true
+  chmod 0644 "$BASE/enabled_packages.json" 2>/dev/null || true
 fi
 if [ -f "$BASE/lib_dir.txt" ]; then
   chmod 0644 "$BASE/lib_dir.txt" 2>/dev/null || true

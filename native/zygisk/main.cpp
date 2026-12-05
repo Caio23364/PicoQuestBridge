@@ -1,6 +1,7 @@
 #include "config.hpp"
 #include "dlopen_hook.hpp"
 #include "logger.hpp"
+#include "openxr_hooks.hpp"
 #include "zygisk.hpp"
 
 #include <cstdio>
@@ -270,6 +271,7 @@ public:
         enabled_ = true;
         config_ = reply.config;
         lib_dir_ = reply.lib_dir;
+        pqb::shadowhook_init_only();
         PQB_INFO("Zygisk", "config loaded for %s (spoof=%d, hz=%d, libDir=%s)",
                  pkg_name_.c_str(), static_cast<int>(config_.spoof_profile),
                  config_.target_refresh_rate, lib_dir_.c_str());
@@ -292,6 +294,8 @@ public:
                  config_.target_refresh_rate);
 
         pqb::install_dlopen_hooks(config_, lib_dir_);
+        pqb::openxr_apply_config(config_);
+        pqb::openxr_install_hooks();
     }
 
     void preServerSpecialize(zygisk::ServerSpecializeArgs* args) override {

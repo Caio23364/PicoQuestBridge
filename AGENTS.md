@@ -28,7 +28,8 @@ As responsabilidades são divididas estritamente em três camadas:
 ## 3. Estrutura do Repositório e Função de Cada Parte
 
 ### Raiz e Build
-- `build.sh`: Script principal que compila as bibliotecas nativas via CMake/NDK (`arm64-v8a`), gera o APK Compose/Xposed via Gradle e empacota o módulo flashável `PicoQuestBridge-v1.0.0.zip`.
+- `build.sh`: Script principal (Linux/WSL) que compila as bibliotecas nativas via CMake/NDK (`arm64-v8a`), gera o APK Compose/Xposed via Gradle e empacota o módulo flashável `PicoQuestBridge-v1.0.0.zip`.
+- `build.ps1`: Equivalente para Windows (sem WSL), usando o NDK + Gradle do SDK local. Usa `tools/patch_soname.py` (LIEF) e `tools/make_zip.py` no lugar de `patchelf`/`zip`.
 - `build.gradle.kts`, `settings.gradle.kts`, `gradle.properties`: Configuração global do projeto Android/Gradle.
 
 ### Camada Nativa (`native/`)
@@ -36,10 +37,9 @@ As responsabilidades são divididas estritamente em três camadas:
 - `native/zygisk/`:
   - `main.cpp` e `zygisk.hpp`: Ponto de entrada da API Zygisk v4 (`preAppSpecialize` / `postAppSpecialize`), leitura da configuração do pacote e ativação condicional dos hooks.
   - `dlopen_hook.cpp` e `dlopen_hook.hpp`: Hooks *inline* em `dlopen` e `android_dlopen_ext` que interceptam as libs da Meta e redirecionam para o diretório de *shims*.
-- `native/ovr_shim/`:
-  - `ovr_platform_shim.cpp`: Implementação dos símbolos C/C++ de `libovrplatformloader.so` com retornos válidos e fallback seguro para evitar `SIGSEGV`.
+- `native/ovr_shim/`: removido. A camada `ovr_*` passou a ser fornecida pelos binários oficiais do OVRPort (`libovrplatformloader*.so`), bem mais completos que o shim local anterior, que era órfão (nunca carregado).
 - `native/openxr_layer/`:
-  - `openxr_layer.cpp`: *OpenXR API Layer* que remapeia *interaction profiles* (`oculus/touch_controller` -> `bytedance/pico_neo3_controller`), aplica offsets de posição/rotação dos controles e traduz/emula extensões `XR_FB_*` e `XR_OCULUS_*`.
+  - `openxr_layer.cpp` / `openxr_hooks.hpp`: hooks *inline* (ShadowHook) nas exportações do loader OVRPort (`xrSuggestInteractionProfileBindings` para troca grip/trigger e `xrLocateSpace` para offsets de rotação/posição dos controles). São compilados **dentro** do módulo Zygisk e instalados via `shadowhook_register_dl_init_callback`, ativando apenas quando `libopenxr_loader.so` é mapeado. O loader OVRPort já traduz o interaction profile Oculus -> bytedance; estes hooks apenas complementam.
 - `native/vrapi_shim/`:
   - `vrapi_shim.c`, `libpxr_api.so`, `Headers/`: Tradutor de chamadas legadas do Oculus Mobile SDK (`libvrapi.so`) para a API nativa `pxr_*` do Pico Neo 3.
 - `native/common/`:
@@ -89,6 +89,8 @@ As responsabilidades são divididas estritamente em três camadas:
   - Bibliotecas `.so` carregadas via `dlopen` redirecionado devem vir de um caminho legível e executável pelo namespace do app (`/system/lib64/` via overlay Magisk ou o `nativeLibraryDir` do APK em `/data/app/.../lib/arm64`).
 - **Modo VR Obrigatório no PICO OS:** Sem injetar `pvr.app.type = "vr"` nos processos `android` e `com.picovr.systemext`, o PICO OS trata o APK Quest como app 2D (`VDM handleNewA2DTask`).
 - **Lançamento de Intents Quest:** Nem todo APK Quest declara `android.intent.category.LAUNCHER`; resolva também `com.oculus.intent.category.VR` e mantenha fallback para `UnityPlayerActivity` ou primeira Activity exportada.
+- **Toggle Reversível:** O switch "Bridge ATIVA" da UI grava/remove `/data/local/tmp/pico_quest_bridge/disable`. Esse único arquivo é o kill-switch global: o companion Zygisk recusa a config (o módulo faz `DLCLOSE_MODULE_LIBRARY`, sem instalar hooks) e `PicoQuestXposedEntry`/`enabledPackagesCached()` retornam sem injetar. Não há alteração permanente no sistema — os `.so` ficam em overlay do Magisk e desaparecem com o módulo.
+- **OpenXR não tem API Layer aqui:** O loader do OVRPort substitui o loader Khronos e não exporta `xrCreateApiLayerInstance`, logo nenhuma API Layer é carregada. Recursos de OpenXR devem ser implementados como hooks *inline* nas exportações do loader (`native/openxr_layer/`), nunca como layer.
 
 ---
 
@@ -113,7 +115,6 @@ As responsabilidades são divididas estritamente em três camadas:
 ## 7. Convenções de Desenvolvimento para Agentes
 
 - Escreva sempre arquivos completos e prontos para compilação; não deixe `TODO`s, placeholders ou funções vazias.
-- Não insira comentários dentro do código-fonte (C, C++, Kotlin, Shell ou CMake).
 - Padronize todas as mensagens de diagnóstico com a tag `PicoQuestBridge` no `logcat`.
 - Sempre que alterar código nativo ou Kotlin, execute `./build.sh` e corrija todos os erros de compilação/linker antes de concluir a tarefa.
 - Utilize repositórios de referência clonados em `refs/` apenas como base técnica para portar implementações reais (não os empacote no `.zip` final).

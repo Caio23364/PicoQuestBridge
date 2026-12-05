@@ -14,12 +14,13 @@ fi
 BASE=/data/local/tmp/pico_quest_bridge
 mkdir -p "$BASE/logs"
 chmod 0771 /data/local/tmp 2>/dev/null || true
-chmod 0777 "$BASE" "$BASE/logs" 2>/dev/null || true
+chmod 1777 "$BASE" 2>/dev/null || true
+chmod 0777 "$BASE/logs" 2>/dev/null || true
 chcon -R u:object_r:system_file:s0 "$BASE" 2>/dev/null || true
 if [ ! -f "$BASE/file_log_enabled" ]; then
   printf '1\n' > "$BASE/file_log_enabled"
 fi
-chmod 0666 "$BASE/file_log_enabled" 2>/dev/null || true
+chmod 0644 "$BASE/file_log_enabled" 2>/dev/null || true
 
 # Shims live in the Magisk /system/lib64 overlay so they land in the public
 # linker namespace (u:object_r:system_lib_file:s0, 0644).

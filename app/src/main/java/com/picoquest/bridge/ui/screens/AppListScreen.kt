@@ -26,6 +26,8 @@ fun AppListScreen(
     apps: List<AppEntry>,
     status: SystemStatus,
     isLoading: Boolean,
+    bridgeEnabled: Boolean,
+    onToggleBridge: (Boolean) -> Unit,
     onToggleApp: (AppEntry, Boolean) -> Unit,
     onOpenConfig: (AppEntry) -> Unit,
     onLaunchApp: (AppEntry) -> Unit
@@ -49,6 +51,49 @@ fun AppListScreen(
             .fillMaxSize()
             .padding(horizontal = 10.dp, vertical = 6.dp)
     ) {
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(6.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = if (bridgeEnabled)
+                    MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f)
+                else
+                    MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f)
+            )
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (bridgeEnabled) "Bridge ATIVA" else "Bridge DESATIVADA",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = if (bridgeEnabled)
+                            MaterialTheme.colorScheme.secondary
+                        else
+                            MaterialTheme.colorScheme.error
+                    )
+                    Text(
+                        text = if (bridgeEnabled)
+                            "Hooks permitidos. Desligar nao altera nada no sistema: apenas impede novos hooks."
+                        else
+                            "Nenhum hook e aplicado. Reversivel a qualquer momento.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = bridgeEnabled,
+                    onCheckedChange = onToggleBridge,
+                    modifier = Modifier.scale(0.8f)
+                )
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+
         if (!status.xposedModuleActive) {
             Card(
                 modifier = Modifier.fillMaxWidth(),

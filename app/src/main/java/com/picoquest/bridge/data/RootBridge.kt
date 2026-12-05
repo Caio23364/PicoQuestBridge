@@ -27,14 +27,24 @@ object RootBridge {
     private const val LOGS_DIR = "$BASE_DIR/logs"
     private const val LIVE_LOG_FILE = "$LOGS_DIR/pico_quest_bridge_live.txt"
     private const val FILE_LOG_FLAG = "$BASE_DIR/file_log_enabled"
+    private const val DISABLE_FLAG = "$BASE_DIR/disable"
+    private const val LEGACY_DISABLE_FLAG = "$LEGACY_BASE_DIR/disable"
     const val PUBLIC_LOG_FILE = "/sdcard/Download/PicoQuestBridge_log.txt"
     private const val MODULE_DIR = "/data/adb/modules/pico_quest_bridge"
+    private const val HEARTBEAT_FILE = "$BASE_DIR/zygisk_loaded"
 
     private val json = Json {
         prettyPrint = true
         ignoreUnknownKeys = true
         encodeDefaults = true
     }
+
+    private val packageNamePattern = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)*$")
+
+    private fun isValidPackageName(name: String): Boolean =
+        name.length in 3..255 && packageNamePattern.matches(name)
+
+    private fun sh(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 
     private fun runSu(command: String): Pair<Int, String> {
         return try {
@@ -62,7 +72,8 @@ object RootBridge {
         val hasRoot = idCode == 0 && idOut == "0"
         val moduleActive = if (hasRoot) {
             val (mCode, _) = runSu("[ -d $MODULE_DIR ] && [ ! -f $MODULE_DIR/disable ]")
-            mCode == 0
+            val (hCode, _) = runSu("[ -f $HEARTBEAT_FILE ]")
+            mCode == 0 && hCode == 0
         } else false
         val (_, picoVer) = runSu("getprop ro.build.display.id")
         SystemStatus(
@@ -79,12 +90,39 @@ object RootBridge {
         content.trim() != "0"
     }
 
+    suspend fun isBridgeEnabled(): Boolean = withContext(Dispatchers.IO) {
+        val (code, _) = runSu("[ -f $DISABLE_FLAG ]")
+        code != 0
+    }
+
+    suspend fun setBridgeEnabled(context: Context, enabled: Boolean): Boolean = withContext(Dispatchers.IO) {
+        val command = if (enabled) {
+            "rm -f $DISABLE_FLAG $LEGACY_DISABLE_FLAG"
+        } else {
+            "mkdir -p $BASE_DIR $LEGACY_BASE_DIR && chmod 1777 $BASE_DIR 2>/dev/null; " +
+                "printf '1\\n' > $DISABLE_FLAG && chown 0:0 $DISABLE_FLAG 2>/dev/null; " +
+                "chmod 0644 $DISABLE_FLAG && printf '1\\n' > $LEGACY_DISABLE_FLAG 2>/dev/null; " +
+                "chcon -R u:object_r:system_file:s0 $BASE_DIR 2>/dev/null || true"
+        }
+        val (code, _) = runSu(command)
+        if (code == 0) {
+            appendLocalLog(
+                context,
+                "INFO",
+                if (enabled) "Bridge GLOBAL ATIVADA (hooks reaplicam no proximo launch)"
+                else "Bridge GLOBAL DESATIVADA (nenhum hook ativo em novos processos)"
+            )
+        }
+        code == 0
+    }
+
     suspend fun setFileLogEnabled(context: Context, enabled: Boolean): Boolean = withContext(Dispatchers.IO) {
         getXposedPrefs(context).edit().putBoolean(XposedConfigReader.KEY_FILE_LOG_ENABLED, enabled).apply()
         val value = if (enabled) "1" else "0"
         val (code, _) = runSu(
-            "mkdir -p $BASE_DIR $LOGS_DIR && chmod 0777 $BASE_DIR $LOGS_DIR && " +
-                "printf '%s\\n' '$value' > $FILE_LOG_FLAG && chmod 0666 $FILE_LOG_FLAG && " +
+            "mkdir -p $BASE_DIR $LOGS_DIR && chmod 1777 $BASE_DIR 2>/dev/null && chmod 0777 $LOGS_DIR 2>/dev/null && " +
+                "printf '%s\\n' '$value' > $FILE_LOG_FLAG && chown 0:0 $FILE_LOG_FLAG 2>/dev/null; " +
+                "chmod 0644 $FILE_LOG_FLAG && " +
                 "chcon -R u:object_r:system_file:s0 $BASE_DIR 2>/dev/null || true"
         )
         code == 0
@@ -99,10 +137,10 @@ object RootBridge {
             fallback.appendText(line)
         } catch (_: Exception) {
         }
-        val escaped = line.replace("'", "'\\''")
+        val escaped = sh(line)
         runSu(
-            "mkdir -p $LOGS_DIR /sdcard/Download && chmod 0777 $BASE_DIR $LOGS_DIR 2>/dev/null; " +
-                "printf '%s' '$escaped' >> $LIVE_LOG_FILE && printf '%s' '$escaped' >> $PUBLIC_LOG_FILE"
+            "mkdir -p $LOGS_DIR /sdcard/Download && chmod 1777 $BASE_DIR 2>/dev/null; chmod 0777 $LOGS_DIR 2>/dev/null; " +
+                "printf '%s' $escaped >> $LIVE_LOG_FILE && printf '%s' $escaped >> $PUBLIC_LOG_FILE"
         )
     }
 
@@ -125,10 +163,10 @@ object RootBridge {
 
     suspend fun syncLibDir(context: Context) = withContext(Dispatchers.IO) {
         val libDir = context.applicationInfo.nativeLibraryDir ?: return@withContext
-        val escaped = libDir.replace("'", "'\\''")
+        val escaped = sh(libDir)
         runSu(
-            "mkdir -p $BASE_DIR && chmod 0777 $BASE_DIR && " +
-                "printf '%s' '$escaped' > $BASE_DIR/lib_dir.txt && chmod 0644 $BASE_DIR/lib_dir.txt"
+            "mkdir -p $BASE_DIR && chmod 1777 $BASE_DIR 2>/dev/null && " +
+                "printf '%s' $escaped > $BASE_DIR/lib_dir.txt && chmod 0644 $BASE_DIR/lib_dir.txt"
         )
     }
 
@@ -136,10 +174,8 @@ object RootBridge {
     // categories, then a declared-activity fallback (UnityPlayerActivity or the
     // first exported activity). Without this the Intent often targets nothing.
     private fun resolveLauncherComponent(pm: PackageManager, packageName: String): String? {
-        pm.getLaunchIntentForPackage(packageName)?.component?.let {
-            return it.flattenToShortString()
-        }
-
+        // Prefer VR entry points so PICO OS opens the app in immersive VR instead
+        // of a 2D panel. Fall back to LAUNCHER only when no VR category exists.
         for (category in listOf(
             "com.oculus.intent.category.VR",
             "org.khronos.openxr.intent.category.IMMERSIVE_HMD",
@@ -155,6 +191,10 @@ object RootBridge {
                 val ai = resolved.activityInfo
                 return "${ai.packageName}/${ai.name}"
             }
+        }
+
+        pm.getLaunchIntentForPackage(packageName)?.component?.let {
+            return it.flattenToShortString()
         }
 
         try {
@@ -206,49 +246,64 @@ object RootBridge {
         }
         appendLocalLog(context, "INFO", "Launch $packageName ($abiInfo)")
 
-        val (code, out) = runSu("am force-stop '$packageName' && sleep 0.2 && am start -W -n '$componentName'")
+        val (code, out) = runSu(
+            "am force-stop ${sh(packageName)} && sleep 0.2 && " +
+                "(am start --display 0 --user 0 --activity-clear-task -W -a android.intent.action.MAIN -c com.oculus.intent.category.VR -n ${sh(componentName)} " +
+                "|| am start --display 0 --user 0 --activity-clear-task -W -n ${sh(componentName)})"
+        )
         appendLocalLog(context, if (code == 0) "INFO" else "ERROR", "am start $componentName -> rc=$code $out")
         dumpLogcatToFile(packageName)
         if (code == 0) "Iniciado: $componentName" else "Erro ($code): $out"
     }
 
     private fun dumpLogcatToFile(focusPkg: String? = null) {
-        val grepPattern = if (!focusPkg.isNullOrBlank()) {
-            "PicoQuestBridge|overport|openxr|ovrplatform|vrapi|OculusUnity|AndroidRuntime|FATAL|SIGSEGV|dlopen|linker|$focusPkg"
+        val basePattern =
+            "PicoQuestBridge|overport|openxr|ovrplatform|vrapi|OculusUnity|AndroidRuntime|FATAL|SIGSEGV|dlopen|linker"
+        val grepPattern = if (!focusPkg.isNullOrBlank() && isValidPackageName(focusPkg)) {
+            "$basePattern|${Regex.escape(focusPkg)}"
         } else {
-            "PicoQuestBridge|overport|openxr|ovrplatform|vrapi|OculusUnity|AndroidRuntime|FATAL|SIGSEGV|dlopen"
+            basePattern
         }
         runSu(
-            "mkdir -p /sdcard/Download && logcat -d 2>/dev/null | grep -iE '$grepPattern' | tail -n 300 > /sdcard/Download/PicoQuestBridge_logcat.txt 2>/dev/null || true"
+            "mkdir -p /sdcard/Download && logcat -d 2>/dev/null | grep -iE ${sh(grepPattern)} " +
+                "| tail -n 300 > /sdcard/Download/PicoQuestBridge_logcat.txt 2>/dev/null || true"
         )
     }
 
     suspend fun saveConfigs(context: Context, configs: Map<String, PackageConfig>): Boolean = withContext(Dispatchers.IO) {
         val enabledOnly = configs.filterValues { it.enabled }
-        val serialized = json.encodeToString(enabledOnly)
+        val sanitized = enabledOnly.filterKeys { isValidPackageName(it) }
+        val serialized = json.encodeToString(sanitized)
 
         getXposedPrefs(context).edit()
             .putString(XposedConfigReader.KEY_CONFIGS_JSON, serialized)
             .commit()
 
-        val libDir = (context.applicationInfo.nativeLibraryDir ?: "").replace("'", "'\\''")
-        val escaped = serialized.replace("'", "'\\''")
+        val libDir = context.applicationInfo.nativeLibraryDir ?: ""
+        val escaped = sh(serialized)
+        val escapedLibDir = sh(libDir)
 
         val overportCmds = StringBuilder()
-        for ((pkg, _) in enabledOnly) {
-            val ovrJson = """{"version":1,"disable_controller_offset":0,"force_passthrough":0,"disable_space_warp":1,"verbose_logging":1}"""
+        for (pkg in sanitized.keys) {
+            val ovrJson =
+                """{"version":1,"disable_controller_offset":0,"force_passthrough":0,"disable_space_warp":1,"verbose_logging":1}"""
             val targetDir = "/sdcard/Android/data/$pkg/files"
-            overportCmds.append("mkdir -p '$targetDir' && printf '%s' '$ovrJson' > '$targetDir/overport.config' && chmod 0666 '$targetDir/overport.config'; ")
+            overportCmds.append(
+                "mkdir -p ${sh(targetDir)} && printf '%s' ${sh(ovrJson)} > ${sh("$targetDir/overport.config")} " +
+                    "&& chmod 0644 ${sh("$targetDir/overport.config")}; "
+            )
         }
 
         val cmd = """
             mkdir -p $BASE_DIR $LOGS_DIR $LEGACY_BASE_DIR &&
-            chmod 0777 $BASE_DIR $LOGS_DIR 2>/dev/null;
-            printf '%s' '$escaped' > $CONFIG_FILE &&
-            printf '%s' '$escaped' > $LEGACY_CONFIG_FILE &&
-            printf '%s' '$libDir' > $BASE_DIR/lib_dir.txt &&
-            chmod 0666 $CONFIG_FILE &&
-            chmod 0644 $LEGACY_CONFIG_FILE $BASE_DIR/lib_dir.txt &&
+            chmod 1777 $BASE_DIR 2>/dev/null;
+            chmod 0777 $LOGS_DIR 2>/dev/null;
+            printf '%s' $escaped > $CONFIG_FILE &&
+            printf '%s' $escaped > $LEGACY_CONFIG_FILE &&
+            printf '%s' $escapedLibDir > $BASE_DIR/lib_dir.txt &&
+            chown 0:0 $CONFIG_FILE $BASE_DIR/lib_dir.txt 2>/dev/null;
+            chmod 0644 $CONFIG_FILE $BASE_DIR/lib_dir.txt &&
+            chmod 0644 $LEGACY_CONFIG_FILE &&
             chcon -R u:object_r:system_file:s0 $BASE_DIR 2>/dev/null;
             chmod 0644 /data/data/com.picoquest.bridge/shared_prefs/${XposedConfigReader.PREFS_NAME}.xml 2>/dev/null || true;
             $overportCmds

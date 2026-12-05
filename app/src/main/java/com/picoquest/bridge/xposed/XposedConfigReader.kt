@@ -15,6 +15,10 @@ object XposedConfigReader {
     // hooks, so it is only a last-resort fallback.
     const val PRIMARY_CONFIG_PATH = "/data/local/tmp/pico_quest_bridge/enabled_packages.json"
     const val FALLBACK_CONFIG_PATH = "/data/adb/pico_quest_bridge/enabled_packages.json"
+    const val PRIMARY_FILE_LOG_PATH = "/data/local/tmp/pico_quest_bridge/file_log_enabled"
+    const val FALLBACK_FILE_LOG_PATH = "/data/adb/pico_quest_bridge/file_log_enabled"
+    const val PRIMARY_DISABLE_PATH = "/data/local/tmp/pico_quest_bridge/disable"
+    const val FALLBACK_DISABLE_PATH = "/data/adb/pico_quest_bridge/disable"
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -38,7 +42,20 @@ object XposedConfigReader {
     fun enabledPackages(): Set<String> =
         loadAll()?.filterValues { it.enabled }?.keys ?: emptySet()
 
+    fun isModuleDisabled(): Boolean =
+        File(PRIMARY_DISABLE_PATH).exists() || File(FALLBACK_DISABLE_PATH).exists()
+
     fun isFileLogEnabled(): Boolean {
+        for (path in listOf(PRIMARY_FILE_LOG_PATH, FALLBACK_FILE_LOG_PATH)) {
+            try {
+                val f = File(path)
+                if (f.canRead()) {
+                    val content = f.readText().trim()
+                    if (content.isNotEmpty()) return content != "0"
+                }
+            } catch (_: Throwable) {
+            }
+        }
         return try {
             val prefs = XSharedPreferences("com.picoquest.bridge", PREFS_NAME)
             prefs.reload()

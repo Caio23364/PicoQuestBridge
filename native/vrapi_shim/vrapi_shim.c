@@ -652,19 +652,36 @@ extern ovrResult vrapi_GetCurrentInputState(
         __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_GetCurrentInputState");
     }
 
+static ovrResult copy_extensions_out(const char** names, uint32_t count,
+                                     char* extensionNames, uint32_t* extensionNamesSize) {
+    uint32_t capacity = extensionNamesSize ? *extensionNamesSize : 0;
+    uint32_t written = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!names[i]) continue;
+        size_t len = strlen(names[i]) + 1;
+        if (extensionNames && written + len <= capacity) {
+            memcpy(extensionNames + written, names[i], len);
+        }
+        written += (uint32_t) len;
+    }
+    if (extensionNamesSize) *extensionNamesSize = written;
+    if (extensionNames && written > capacity) return ovrError_InvalidParameter;
+    return ovrSuccess;
+}
+
 extern ovrResult
 vrapi_GetDeviceExtensionsVulkan(char* extensionNames, uint32_t* extensionNamesSize) {
     __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_GetDeviceExtensionVulkan");
 
-    int ret = Pxr_GetDeviceExtensionsVk((const char **)extensionNames, extensionNamesSize);
+    uint32_t count = extensionNamesSize ? *extensionNamesSize : 0;
+    const char* names[64];
+    if (count > 64) count = 64;
+    int ret = Pxr_GetDeviceExtensionsVk(names, &count);
 
     __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_GetDeviceExtensionVulkan");
 
-    if (ret == 0) {
-        return ovrSuccess;
-    }
-
-    return ovrError_InvalidParameter;
+    if (ret != 0) return ovrError_InvalidParameter;
+    return copy_extensions_out(names, count, extensionNames, extensionNamesSize);
 }
 
 typedef enum ovrHandedness_ {
@@ -820,15 +837,15 @@ extern ovrResult
 vrapi_GetInstanceExtensionsVulkan(char* extensionNames, uint32_t* extensionNamesSize) {
     __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_GetInstanceExtensionsVulkan");
 
-    int ret = Pxr_GetInstanceExtensionsVk((const char **)extensionNames, extensionNamesSize);
+    uint32_t count = extensionNamesSize ? *extensionNamesSize : 0;
+    const char* names[64];
+    if (count > 64) count = 64;
+    int ret = Pxr_GetInstanceExtensionsVk(names, &count);
 
     __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_GetInstanceExtensionsVulkan");
 
-    if (ret == 0) {
-        return ovrSuccess;
-    }
-
-    return ovrError_Unavailable;
+    if (ret != 0) return ovrError_Unavailable;
+    return copy_extensions_out(names, count, extensionNames, extensionNamesSize);
 }
 
 extern double vrapi_GetPredictedDisplayTime(ovrMobile* ovr, long long frameIndex) {
@@ -1317,7 +1334,7 @@ extern unsigned int vrapi_GetTextureSwapChainHandle(
 extern double vrapi_GetTimeInSeconds() {
     __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_GetTimeInSeconds");
 
-    double time = now_ms();
+    double time = now_ms() / 1000.0;
     __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "Time: %f", time);
 
     __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_GetTimeInSeconds");
@@ -1337,6 +1354,7 @@ typedef enum ovrTrackingSpace_ {
 /// Returns the current tracking space
 extern ovrTrackingSpace vrapi_GetTrackingSpace(ovrMobile* ovr) {
     __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_GetTrackingSpace");
+    return VRAPI_TRACKING_SPACE_LOCAL_FLOOR;
 }
 
 /// The TrackingTransform API has been deprecated because it was superceded by the
@@ -1419,6 +1437,10 @@ typedef struct ovrEventHeader_ {
 /// If no events are pending the event header EventType will be VRAPI_EVENT_NONE.
 extern ovrResult vrapi_PollEvent(ovrEventHeader* event) {
     __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_PollEvent");
+    if (event) {
+        event->EventType = VRAPI_EVENT_NONE;
+    }
+    return ovrSuccess_EventUnavailable;
 }
 
 /// Can be called from any thread while in VR mode. Recenters the tracked remote to the current yaw

@@ -2,6 +2,7 @@
 #include "logger.hpp"
 
 #include <android/dlext.h>
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <dlfcn.h>
@@ -25,9 +26,10 @@ PackageConfig g_config;
 // /system/lib64 overlay copy is absent.
 std::string g_native_lib_dir;
 std::mutex g_cache_mutex;
+std::mutex g_preload_mutex;
 std::unordered_map<std::string, void*> g_handle_cache;
-bool g_ovrport_preloaded = false;
-bool g_pxr_loaded = false;
+std::atomic<bool> g_ovrport_preloaded{false};
+std::atomic<bool> g_pxr_loaded{false};
 thread_local bool g_in_redirect = false;
 bool g_hooks_installed = false;
 
@@ -181,18 +183,22 @@ void* dlopen_from_fd(const std::string& path, const char* soname, int flags,
 }
 
 void ensure_pxr_preloaded(const android_dlextinfo* orig_ext) {
-    if (g_pxr_loaded) return;
+    if (g_pxr_loaded.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lock(g_preload_mutex);
+    if (g_pxr_loaded.load(std::memory_order_relaxed)) return;
     std::string pxr_path = resolve_shim_path("libpxr_api.so");
     if (dlopen_from_fd(pxr_path, "libpxr_api.so", RTLD_NOW | RTLD_GLOBAL, orig_ext)) {
-        g_pxr_loaded = true;
+        g_pxr_loaded.store(true, std::memory_order_release);
     }
 }
 
 void preload_ovrport_into_namespace(const android_dlextinfo* extinfo) {
-    if (g_ovrport_preloaded) return;
+    if (g_ovrport_preloaded.load(std::memory_order_acquire)) return;
     if (extinfo && (extinfo->flags & ANDROID_DLEXT_USE_NAMESPACE) == 0) return;
 
-    g_ovrport_preloaded = true;
+    std::lock_guard<std::mutex> lock(g_preload_mutex);
+    if (g_ovrport_preloaded.load(std::memory_order_relaxed)) return;
+
     PQB_INFO(TAG, "Preloading OVRPort 3.3.0 + PicoXR runtime libraries into namespace");
 
     struct Preload {
@@ -207,9 +213,15 @@ void preload_ovrport_into_namespace(const android_dlextinfo* extinfo) {
         {"libpqb_ovrplatform_meta_q1.so", "libovrplatformloader_meta_q1.so"},
         {"libpqb_ovrplatform.so", "libovrplatformloader.so"},
     };
+    bool all_loaded = true;
     for (const auto& p : kPreloads) {
-        dlopen_from_fd(resolve_shim_path(p.basename), p.soname,
-                       RTLD_NOW | RTLD_GLOBAL, extinfo);
+        if (!dlopen_from_fd(resolve_shim_path(p.basename), p.soname,
+                            RTLD_NOW | RTLD_GLOBAL, extinfo)) {
+            all_loaded = false;
+        }
+    }
+    if (all_loaded) {
+        g_ovrport_preloaded.store(true, std::memory_order_release);
     }
 }
 
@@ -269,6 +281,11 @@ void* install_first_available(const std::vector<SymbolHook>& candidates) {
 
 } // namespace
 
+void shadowhook_init_only() {
+    int init_ret = shadowhook_init(SHADOWHOOK_MODE_SHARED, true);
+    PQB_INFO(TAG, "shadowhook_init=%d (0=ok, errno=%d)", init_ret, shadowhook_get_init_errno());
+}
+
 void install_dlopen_hooks(const PackageConfig& config, const std::string& shim_lib_dir) {
     if (g_hooks_installed) return;
     g_config = config;
@@ -276,13 +293,7 @@ void install_dlopen_hooks(const PackageConfig& config, const std::string& shim_l
     PQB_INFO(TAG, "Runtime shim dir (fallback): %s", shim_lib_dir.empty() ? "(empty)" : shim_lib_dir.c_str());
     PQB_INFO(TAG, "Public shim dir: %s", kSystemLibDir);
 
-    // Inline hooking only: no PLT/GOT rewriting, so Zygisk's lsplt state stays intact.
-    int init_ret = shadowhook_init(SHADOWHOOK_MODE_UNIQUE, false);
-    PQB_INFO(TAG, "shadowhook_init=%d (0=ok, errno=%d)", init_ret, shadowhook_get_init_errno());
-
-    // Hook the libdl.so exports that all libraries call. Inline hooking patches
-    // the function body itself, so every caller is intercepted regardless of
-    // PLT/GOT state. libdl.so is stable across Android versions.
+    g_in_redirect = true;
     void* s1 = install_first_available({
         {"libdl.so", "dlopen", reinterpret_cast<void*>(hooked_dlopen)},
         {"libc.so", "dlopen", reinterpret_cast<void*>(hooked_dlopen)},
@@ -290,8 +301,9 @@ void install_dlopen_hooks(const PackageConfig& config, const std::string& shim_l
     void* s2 = install_first_available({
         {"libdl.so", "android_dlopen_ext", reinterpret_cast<void*>(hooked_android_dlopen_ext)},
     });
+    g_in_redirect = false;
 
-    g_hooks_installed = true;
+    g_hooks_installed = (s1 != nullptr && s2 != nullptr);
     PQB_INFO(TAG, "inline hooks dlopen=%d android_dlopen_ext=%d", s1 != nullptr, s2 != nullptr);
 }
 
