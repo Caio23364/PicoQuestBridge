@@ -29,11 +29,16 @@ libpqb_ovrplatform_meta.so
 libpqb_ovrplatform_meta_q1.so
 libpqb_pxrplatform.so
 libpico_vrapi_shim.so
-libpxr_api.so
+libpqb_pxr_api.so
 libpico_openxr_layer.so"
 
 PUBLIC_SRC=""
-for cand in /system/etc/public.libraries.txt /system_root/system/etc/public.libraries.txt; do
+for cand in \
+  /sbin/.magisk/mirror/system/etc/public.libraries.txt \
+  /sbin/.magisk/mirror/system_root/system/etc/public.libraries.txt \
+  /debug_ramdisk/.magisk/mirror/system/etc/public.libraries.txt \
+  /system_root/system/etc/public.libraries.txt \
+  /system/etc/public.libraries.txt; do
   if [ -f "$cand" ] && grep -qxF "libc.so" "$cand" 2>/dev/null; then
     PUBLIC_SRC="$cand"
     break
@@ -44,7 +49,7 @@ PUBLIC_DST="$MODPATH/system/etc/public.libraries.txt"
 mkdir -p "$MODPATH/system/etc"
 
 if [ -n "$PUBLIC_SRC" ]; then
-  cat "$PUBLIC_SRC" > "$PUBLIC_DST"
+  grep -vE '^(libpqb_[^[:space:]]+|libpico_vrapi_shim\.so|libpico_openxr_layer\.so|libpxr_api\.so)([[:space:]]|$)' "$PUBLIC_SRC" > "$PUBLIC_DST"
   printf '\n' >> "$PUBLIC_DST"
 else
   abort "! /system/etc/public.libraries.txt original invalido ou nao encontrado."

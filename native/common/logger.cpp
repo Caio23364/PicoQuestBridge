@@ -15,7 +15,7 @@ namespace {
 std::mutex g_log_mutex;
 int g_companion_fd = -1;
 std::string g_pkg_name;
-} // namespace
+}
 
 void init_logger_fd(int companion_fd, const std::string& package_name) {
     std::lock_guard<std::mutex> lock(g_log_mutex);
@@ -36,7 +36,7 @@ static const char* level_to_str(LogLevel level) {
 static int level_to_android(LogLevel level) {
     switch (level) {
         case LogLevel::INFO: return ANDROID_LOG_INFO;
-        case LogLevel::HOOK: return ANDROID_LOG_DEBUG;
+        case LogLevel::HOOK: return ANDROID_LOG_INFO;
         case LogLevel::MISSING_SYMBOL: return ANDROID_LOG_WARN;
         case LogLevel::ERROR: return ANDROID_LOG_ERROR;
     }
@@ -80,4 +80,4 @@ void log_msg(LogLevel level, const char* tag, const char* fmt, ...) {
     }
 }
 
-} // namespace pqb
+}

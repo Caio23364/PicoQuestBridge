@@ -42,6 +42,10 @@ std::atomic<bool> g_hooks_installed{false};
 
 void* g_old_dlopen = nullptr;
 void* g_old_android_dlopen_ext = nullptr;
+using LoaderDlopenFn = void* (*)(const char*, int, const void*);
+using LoaderAndroidDlopenExtFn = void* (*)(const char*, int, const android_dlextinfo*, const void*);
+LoaderDlopenFn g_loader_dlopen = nullptr;
+LoaderAndroidDlopenExtFn g_loader_android_dlopen_ext = nullptr;
 
 const char* const kZygiskInitTargets[] = {
     "libnativeloader.so", "libart.so", "libopenjdk.so", "libandroid_runtime.so",
@@ -145,6 +149,16 @@ void* call_orig_android_dlopen_ext(const char* filename, int flags, const androi
         return reinterpret_cast<void* (*)(const char*, int, const android_dlextinfo*)>(g_old_android_dlopen_ext)(filename, flags, extinfo);
     }
     return android_dlopen_ext(filename, flags, extinfo);
+}
+
+void* call_orig_dlopen_with_caller(const char* filename, int flags, const void* caller_addr) {
+    if (g_loader_dlopen && caller_addr) return g_loader_dlopen(filename, flags, caller_addr);
+    return call_orig_dlopen(filename, flags);
+}
+
+void* call_orig_android_dlopen_ext_with_caller(const char* filename, int flags, const android_dlextinfo* extinfo, const void* caller_addr) {
+    if (g_loader_android_dlopen_ext && caller_addr) return g_loader_android_dlopen_ext(filename, flags, extinfo, caller_addr);
+    return call_orig_android_dlopen_ext(filename, flags, extinfo);
 }
 
 void* hook_dlopen(const char* filename, int flags);
@@ -311,7 +325,7 @@ void* load_shim(const std::string& basename, const char* orig_name, int flags) {
         auto it = g_handle_cache.find(basename);
         if (it != g_handle_cache.end() && it->second != nullptr) return it->second;
 
-        int load_flags = flags | RTLD_GLOBAL;
+        int load_flags = (flags & ~RTLD_GLOBAL) | RTLD_LOCAL;
         bool prev = g_in_redirect;
         g_in_redirect = true;
 
@@ -351,7 +365,7 @@ void preload_all_shims() {
         PQB_INFO(TAG, "Preloading PicoXR + OVRPort runtime shims (once per process)");
         struct Preload { const char* basename; const char* orig; };
         static const Preload kPreloads[] = {
-            {"libpxr_api.so", "libpxr_api.so"},
+            {"libpqb_pxr_api.so", "libpxr_api.so"},
             {"libpqb_openxr_pico.so", "libopenxr_loader_pico.so"},
             {"libpqb_ovrport_openxr.so", "libopenxr_loader.so"},
             {"libpqb_pxrplatform.so", "libpxrplatformloader.so"},
@@ -366,37 +380,41 @@ void preload_all_shims() {
 }
 
 void* hook_dlopen(const char* filename, int flags) {
+    const void* caller = __builtin_return_address(0);
     if (!g_in_redirect && !is_system_library(filename)) {
         RedirectTarget target;
         if (resolve_redirect(filename, target)) {
             PQB_INFO(TAG, "dlopen intercepted: %s -> %s", filename, target.shim_basename.c_str());
             preload_all_shims();
-            if (target.preload_pxr) load_shim("libpxr_api.so", "libpxr_api.so", RTLD_NOW);
+            if (target.preload_pxr) load_shim("libpqb_pxr_api.so", "libpxr_api.so", RTLD_NOW);
             void* handle = load_shim(target.shim_basename, filename, flags);
             if (handle) return handle;
         }
     }
-    void* handle = call_orig_dlopen(filename, flags);
+    void* handle = call_orig_dlopen_with_caller(filename, flags, caller);
     if (handle && !g_in_redirect && is_elf_patch_target(filename)) {
+        PQB_INFO(TAG, "target dlopen loaded: %s handle=%p", filename, handle);
         patch_loaded_target_elfs();
     }
     return handle;
 }
 
 void* hook_android_dlopen_ext(const char* filename, int flags, const android_dlextinfo* extinfo) {
+    const void* caller = __builtin_return_address(0);
     if (!g_in_redirect && !is_system_library(filename)) {
         if (filename && std::strstr(filename, "/data/app/")) preload_all_shims();
         RedirectTarget target;
         if (resolve_redirect(filename, target)) {
             PQB_INFO(TAG, "android_dlopen_ext intercepted: %s -> %s", filename, target.shim_basename.c_str());
             preload_all_shims();
-            if (target.preload_pxr) load_shim("libpxr_api.so", "libpxr_api.so", RTLD_NOW);
+            if (target.preload_pxr) load_shim("libpqb_pxr_api.so", "libpxr_api.so", RTLD_NOW);
             void* handle = load_shim(target.shim_basename, filename, flags);
             if (handle) return handle;
         }
     }
-    void* handle = call_orig_android_dlopen_ext(filename, flags, extinfo);
+    void* handle = call_orig_android_dlopen_ext_with_caller(filename, flags, extinfo, caller);
     if (handle && !g_in_redirect && is_elf_patch_target(filename)) {
+        PQB_INFO(TAG, "target android_dlopen_ext loaded: %s handle=%p", filename, handle);
         patch_loaded_target_elfs();
     }
     return handle;
@@ -408,6 +426,8 @@ void install_plt_hooks(void* api_ptr, const PackageConfig& config, const std::st
     if (g_hooks_installed.load()) return;
     g_config = config;
     g_native_lib_dir = shim_lib_dir;
+    g_loader_dlopen = reinterpret_cast<LoaderDlopenFn>(dlsym(RTLD_DEFAULT, "__loader_dlopen"));
+    g_loader_android_dlopen_ext = reinterpret_cast<LoaderAndroidDlopenExtFn>(dlsym(RTLD_DEFAULT, "__loader_android_dlopen_ext"));
 
     zygisk::Api* api = static_cast<zygisk::Api*>(api_ptr);
     if (!api) {

@@ -70,6 +70,7 @@ NEEDED_MAP=(
   "libovrplatformloader_meta_q1.so=libpqb_ovrplatform_meta_q1.so"
   "libpxrplatformloader.so=libpqb_pxrplatform.so"
   "libvrapi.so=libpico_vrapi_shim.so"
+  "libpxr_api.so=libpqb_pxr_api.so"
 )
 
 stage_shim() {
@@ -91,7 +92,8 @@ python3 "$ROOT_DIR/tools/patch_soname.py" "$JNI_LIBS_DIR/libpico_vrapi_shim.so" 
 
 HELPER_DEX="$ROOT_DIR/dist/pico_helpers.dex"
 python3 "$ROOT_DIR/tools/build_helpers.py" "$ROOT_DIR/tools/helpers_src" "$HELPER_DEX"
-cp "$ROOT_DIR/native/vrapi_shim/libpxr_api.so" "$JNI_LIBS_DIR/libpxr_api.so"
+cp "$ROOT_DIR/native/vrapi_shim/libpxr_api.so" "$JNI_LIBS_DIR/libpqb_pxr_api.so"
+python3 "$ROOT_DIR/tools/patch_soname.py" "$JNI_LIBS_DIR/libpqb_pxr_api.so" libpqb_pxr_api.so
 
 echo "--- Validando SONAME único de cada biblioteca em jniLibs ---"
 for f in "$JNI_LIBS_DIR"/*.so; do

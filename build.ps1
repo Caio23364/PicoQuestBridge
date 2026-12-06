@@ -69,7 +69,7 @@ $sonameMap = [ordered]@{
     "libpxrplatformloader.so"         = "libpqb_pxrplatform.so"
     "libOVRPlugin.so"                 = "libpqb_ovrplugin.so"
 }
-$neededMap = @("libopenxr_loader.so=libpqb_ovrport_openxr.so", "libopenxr_loader_pico.so=libpqb_openxr_pico.so", "libovrplatformloader.so=libpqb_ovrplatform.so", "libovrplatformloader_meta.so=libpqb_ovrplatform_meta.so", "libovrplatformloader_meta_q1.so=libpqb_ovrplatform_meta_q1.so", "libpxrplatformloader.so=libpqb_pxrplatform.so", "libvrapi.so=libpico_vrapi_shim.so")
+$neededMap = @("libopenxr_loader.so=libpqb_ovrport_openxr.so", "libopenxr_loader_pico.so=libpqb_openxr_pico.so", "libovrplatformloader.so=libpqb_ovrplatform.so", "libovrplatformloader_meta.so=libpqb_ovrplatform_meta.so", "libovrplatformloader_meta_q1.so=libpqb_ovrplatform_meta_q1.so", "libpxrplatformloader.so=libpqb_pxrplatform.so", "libvrapi.so=libpico_vrapi_shim.so", "libpxr_api.so=libpqb_pxr_api.so")
 
 foreach ($src in $sonameMap.Keys) {
     $srcPath = Join-Path $ovrportLibs $src
@@ -83,7 +83,9 @@ foreach ($src in $sonameMap.Keys) {
 
 Copy-Item (Join-Path $NativeBuild "libpico_vrapi_shim.so") (Join-Path $JniLibs "libpico_vrapi_shim.so") -Force
 python (Join-Path $Root "tools\patch_soname.py") (Join-Path $JniLibs "libpico_vrapi_shim.so") "libpico_vrapi_shim.so" @neededMap | Out-Null
-Copy-Item (Join-Path $Root "native\vrapi_shim\libpxr_api.so") (Join-Path $JniLibs "libpxr_api.so") -Force
+Copy-Item (Join-Path $Root "native\vrapi_shim\libpxr_api.so") (Join-Path $JniLibs "libpqb_pxr_api.so") -Force
+python (Join-Path $Root "tools\patch_soname.py") (Join-Path $JniLibs "libpqb_pxr_api.so") "libpqb_pxr_api.so" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "SONAME patch failed for libpqb_pxr_api.so" }
 
 python (Join-Path $Root "tools\build_helpers.py") (Join-Path $Root "tools\helpers_src") $HelperDex
 if ($LASTEXITCODE -ne 0) { throw "helper dex build failed" }
