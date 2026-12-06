@@ -19,6 +19,7 @@ $Stage = Join-Path $Root "dist\stage"
 $Version = "0.0.9"
 $OutZip = Join-Path $Root "PicoQuestBridge-v$Version.zip"
 $OutApk = Join-Path $Root "PicoQuestBridge-v$Version.apk"
+$HelperDex = Join-Path $Root "dist\pico_helpers.dex"
 $OvrportVersion = if ($env:OVRPORT_VERSION) { $env:OVRPORT_VERSION } else { "3.3.0" }
 
 function Find-OvrportLibs {
@@ -59,28 +60,33 @@ Write-Host "OVRPort libs: $ovrportLibs"
 if (Test-Path $JniLibs) { Remove-Item -Recurse -Force $JniLibs }
 New-Item -ItemType Directory -Force -Path $JniLibs | Out-Null
 
-$sonameMap = @{
-    "libopenxr_loader.so"           = @{ dest = "libpqb_ovrport_openxr.so";       soname = "libopenxr_loader.so" }
-    "libopenxr_loader_pico.so"      = @{ dest = "libpqb_openxr_pico.so";          soname = "libopenxr_loader_pico.so" }
-    "libovrplatformloader.so"       = @{ dest = "libpqb_ovrplatform.so";          soname = "libovrplatformloader.so" }
-    "libovrplatformloader_meta.so"  = @{ dest = "libpqb_ovrplatform_meta.so";     soname = "libovrplatformloader_meta.so" }
-    "libovrplatformloader_meta_q1.so" = @{ dest = "libpqb_ovrplatform_meta_q1.so"; soname = "libovrplatformloader_meta_q1.so" }
-    "libpxrplatformloader.so"       = @{ dest = "libpqb_pxrplatform.so";          soname = "libpxrplatformloader.so" }
-    "libOVRPlugin.so"               = @{ dest = "libpqb_ovrplugin.so";            soname = "libOVRPlugin.so" }
+$sonameMap = [ordered]@{
+    "libopenxr_loader.so"             = "libpqb_ovrport_openxr.so"
+    "libopenxr_loader_pico.so"        = "libpqb_openxr_pico.so"
+    "libovrplatformloader.so"         = "libpqb_ovrplatform.so"
+    "libovrplatformloader_meta.so"    = "libpqb_ovrplatform_meta.so"
+    "libovrplatformloader_meta_q1.so" = "libpqb_ovrplatform_meta_q1.so"
+    "libpxrplatformloader.so"         = "libpqb_pxrplatform.so"
+    "libOVRPlugin.so"                 = "libpqb_ovrplugin.so"
 }
+$neededMap = @("libopenxr_loader.so=libpqb_ovrport_openxr.so", "libopenxr_loader_pico.so=libpqb_openxr_pico.so", "libovrplatformloader.so=libpqb_ovrplatform.so", "libovrplatformloader_meta.so=libpqb_ovrplatform_meta.so", "libovrplatformloader_meta_q1.so=libpqb_ovrplatform_meta_q1.so", "libpxrplatformloader.so=libpqb_pxrplatform.so", "libvrapi.so=libpico_vrapi_shim.so")
 
 foreach ($src in $sonameMap.Keys) {
     $srcPath = Join-Path $ovrportLibs $src
     if (-not (Test-Path $srcPath)) { throw "missing $src in $ovrportLibs" }
-    $destPath = Join-Path $JniLibs $sonameMap[$src].dest
+    $dest = $sonameMap[$src]
+    $destPath = Join-Path $JniLibs $dest
     Copy-Item $srcPath $destPath -Force
-    python (Join-Path $Root "tools\patch_soname.py") $destPath $sonameMap[$src].soname | Out-Null
+    python (Join-Path $Root "tools\patch_soname.py") $destPath $dest @neededMap | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "SONAME patch failed for $destPath" }
 }
 
 Copy-Item (Join-Path $NativeBuild "libpico_vrapi_shim.so") (Join-Path $JniLibs "libpico_vrapi_shim.so") -Force
-python (Join-Path $Root "tools\patch_soname.py") (Join-Path $JniLibs "libpico_vrapi_shim.so") "libvrapi.so" | Out-Null
+python (Join-Path $Root "tools\patch_soname.py") (Join-Path $JniLibs "libpico_vrapi_shim.so") "libpico_vrapi_shim.so" @neededMap | Out-Null
 Copy-Item (Join-Path $Root "native\vrapi_shim\libpxr_api.so") (Join-Path $JniLibs "libpxr_api.so") -Force
+
+python (Join-Path $Root "tools\build_helpers.py") (Join-Path $Root "tools\helpers_src") $HelperDex
+if ($LASTEXITCODE -ne 0) { throw "helper dex build failed" }
 
 Write-Host "--- SONAME validation ---"
 foreach ($f in Get-ChildItem (Join-Path $JniLibs "*.so")) {
@@ -108,12 +114,15 @@ if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
 if (Test-Path $OutZip) { Remove-Item -Force $OutZip }
 New-Item -ItemType Directory -Force -Path (Join-Path $Stage "zygisk") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $Stage "system\lib64") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $Stage "system\framework") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $Stage "system\etc") | Out-Null
 
 Copy-Item (Join-Path $Root "magisk\*") $Stage -Recurse -Force
 Copy-Item (Join-Path $NativeBuild "libzygisk_pico_quest.so") (Join-Path $Stage "zygisk\arm64-v8a.so") -Force
 Copy-Item $apkPath (Join-Path $Stage "PicoQuestBridge.apk") -Force
 Copy-Item $apkPath $OutApk -Force
 Copy-Item (Join-Path $JniLibs "*.so") (Join-Path $Stage "system\lib64") -Force
+Copy-Item $HelperDex (Join-Path $Stage "system\framework\pico_quest_helpers.dex") -Force
 
 python (Join-Path $Root "tools\make_zip.py") $OutZip $Stage `
     "module.prop" "customize.sh" "post-fs-data.sh" "service.sh" `

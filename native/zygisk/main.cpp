@@ -24,7 +24,6 @@ constexpr const char* kLiveLogPath = "/data/local/tmp/pico_quest_bridge/logs/pic
 constexpr const char* kPublicLogPath = "/data/media/0/Download/PicoQuestBridge_log.txt";
 constexpr const char* kHeartbeatPath = "/data/local/tmp/pico_quest_bridge/zygisk_loaded";
 
-// Legacy restricted locations, read only by the root companion as a fallback.
 constexpr const char* kLegacyDisableFlagPath = "/data/adb/pico_quest_bridge/disable";
 constexpr const char* kLegacyFileLogFlagPath = "/data/adb/pico_quest_bridge/file_log_enabled";
 constexpr const char* kLegacyLibDirPath = "/data/adb/pico_quest_bridge/lib_dir.txt";
@@ -173,9 +172,6 @@ void companion_handler(int client_fd) {
     reply.file_log_enabled = is_file_logging_enabled() ? 1 : 0;
 
     if (!flag_present(kDisableFlagPath, kLegacyDisableFlagPath)) {
-        // Parse the config here, in the root companion, so the sandboxed app
-        // process never opens a restricted path at runtime. The parsed struct
-        // is sent back and kept in memory by the module.
         if (pqb::load_package_config(pkg, reply.config)) {
             reply.enabled = 1;
             std::string dir = read_lib_dir();
@@ -219,7 +215,7 @@ bool is_protected_system_package(const std::string& pkg) {
            pkg.rfind("com.qti.", 0) == 0;
 }
 
-} // namespace
+}
 
 class PicoQuestBridgeModule : public zygisk::ModuleBase {
 public:
@@ -246,8 +242,6 @@ public:
             return;
         }
 
-        // Config is fetched here (privileged phase) via the root companion and
-        // kept in memory, so no restricted file is read during game runtime.
         int cfd = api_->connectCompanion();
         if (cfd < 0) {
             PQB_ERROR("Zygisk", "connectCompanion failed for %s", pkg_name_.c_str());
@@ -292,10 +286,6 @@ public:
                  config_.swap_grip_trigger ? 1 : 0,
                  config_.target_refresh_rate);
 
-        // Stage 1: PLT hooks via Zygisk API
-        // Collect (dev,inode) from /proc/self/maps for loader libs
-        // (simplified: register for libnativeloader, libart, libopenjdk, libandroid_runtime)
-        // We do a basic registration; full implementation in install_plt_hooks
         pqb::install_plt_hooks(api_, config_, lib_dir_);
         pqb::openxr_apply_config(config_);
     }

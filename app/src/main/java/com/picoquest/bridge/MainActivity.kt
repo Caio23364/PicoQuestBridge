@@ -58,6 +58,7 @@ fun PicoQuestBridgeApp(onLaunchPackage: (String) -> Unit) {
         RootBridge.syncLibDir(context)
         val loadedConfigs = RootBridge.loadConfigs()
         configs = loadedConfigs
+        RootBridge.syncXposedPrefs(context, loadedConfigs)
         fileLogEnabled = RootBridge.isFileLogEnabled()
         bridgeEnabled = RootBridge.isBridgeEnabled()
         apps = RootBridge.loadInstalledApps(context, loadedConfigs)

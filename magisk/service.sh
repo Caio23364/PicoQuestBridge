@@ -2,7 +2,6 @@
 MODDIR=${0%/*}
 
 (
-  # Wait up to 120s for boot + PackageManager readiness without ever blocking boot
   i=0
   while [ "$i" -lt 60 ]; do
     if [ "$(getprop sys.boot_completed)" = "1" ] && pm path android >/dev/null 2>&1; then
@@ -12,7 +11,6 @@ MODDIR=${0%/*}
     i=$((i + 1))
   done
 
-  # Re-assert the public, traversable runtime dir after every boot.
   BASE=/data/local/tmp/pico_quest_bridge
   mkdir -p "$BASE/logs" 2>/dev/null || true
   chmod 0771 /data/local/tmp 2>/dev/null || true

@@ -5,7 +5,6 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# ShadowHook removido: usa Zygisk pltHookRegister + patcher ELF64 direcionado.
 
 add_library(pqb_common STATIC
     common/logger.cpp

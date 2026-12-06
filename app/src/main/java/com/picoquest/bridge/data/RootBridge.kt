@@ -18,8 +18,6 @@ import java.util.Locale
 import java.util.zip.ZipFile
 
 object RootBridge {
-    // App-facing state lives in a world-traversable location. /data/adb is 0700
-    // (adb_data_file) and cannot be crossed by untrusted_app or Xposed hooks.
     private const val BASE_DIR = "/data/local/tmp/pico_quest_bridge"
     private const val LEGACY_BASE_DIR = "/data/adb/pico_quest_bridge"
     private const val CONFIG_FILE = "$BASE_DIR/enabled_packages.json"
@@ -96,6 +94,9 @@ object RootBridge {
     }
 
     suspend fun setBridgeEnabled(context: Context, enabled: Boolean): Boolean = withContext(Dispatchers.IO) {
+        getXposedPrefs(context).edit()
+            .putBoolean(XposedConfigReader.KEY_BRIDGE_DISABLED, !enabled)
+            .commit()
         val command = if (enabled) {
             "rm -f $DISABLE_FLAG $LEGACY_DISABLE_FLAG"
         } else {
@@ -170,12 +171,7 @@ object RootBridge {
         )
     }
 
-    // Resolve the Activity to launch: LAUNCHER first, then the Quest/OpenXR VR
-    // categories, then a declared-activity fallback (UnityPlayerActivity or the
-    // first exported activity). Without this the Intent often targets nothing.
     private fun resolveLauncherComponent(pm: PackageManager, packageName: String): String? {
-        // Prefer VR entry points so PICO OS opens the app in immersive VR instead
-        // of a 2D panel. Fall back to LAUNCHER only when no VR category exists.
         for (category in listOf(
             "com.oculus.intent.category.VR",
             "org.khronos.openxr.intent.category.IMMERSIVE_HMD",
@@ -270,14 +266,21 @@ object RootBridge {
         )
     }
 
+    fun syncXposedPrefs(context: Context, configs: Map<String, PackageConfig>) {
+        val sanitized = configs.filterValues { it.enabled }.filterKeys { isValidPackageName(it) }
+        val serialized = json.encodeToString(sanitized)
+        getXposedPrefs(context).edit()
+            .putString(XposedConfigReader.KEY_CONFIGS_JSON, serialized)
+            .putStringSet(XposedConfigReader.KEY_ENABLED_PACKAGES, sanitized.keys.toSet())
+            .commit()
+    }
+
     suspend fun saveConfigs(context: Context, configs: Map<String, PackageConfig>): Boolean = withContext(Dispatchers.IO) {
         val enabledOnly = configs.filterValues { it.enabled }
         val sanitized = enabledOnly.filterKeys { isValidPackageName(it) }
         val serialized = json.encodeToString(sanitized)
 
-        getXposedPrefs(context).edit()
-            .putString(XposedConfigReader.KEY_CONFIGS_JSON, serialized)
-            .commit()
+        syncXposedPrefs(context, configs)
 
         val libDir = context.applicationInfo.nativeLibraryDir ?: ""
         val escaped = sh(serialized)

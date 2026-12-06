@@ -6,6 +6,8 @@
 #include <android/dlext.h>
 #include <atomic>
 #include <cerrno>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
 #include <elf.h>
@@ -13,12 +15,13 @@
 #include <link.h>
 #include <mutex>
 #include <set>
-#include <unordered_map>
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace pqb {
@@ -30,15 +33,43 @@ constexpr const char* TAG = "NativeHooks";
 PackageConfig g_config;
 std::string g_native_lib_dir;
 std::mutex g_cache_mutex;
-std::mutex g_preload_mutex;
+std::mutex g_patch_mutex;
+std::once_flag g_preload_once;
 std::unordered_map<std::string, void*> g_handle_cache;
-std::atomic<bool> g_ovrport_preloaded{false};
-std::atomic<bool> g_pxr_loaded{false};
+std::unordered_set<uintptr_t> g_patched_bases;
 thread_local bool g_in_redirect = false;
-bool g_hooks_installed = false;
+std::atomic<bool> g_hooks_installed{false};
 
-void* orig_dlopen = nullptr;
-void* orig_android_dlopen_ext = nullptr;
+void* g_old_dlopen = nullptr;
+void* g_old_android_dlopen_ext = nullptr;
+
+const char* const kZygiskInitTargets[] = {
+    "libnativeloader.so", "libart.so", "libopenjdk.so", "libandroid_runtime.so",
+    "libunity.so", "libmain.so", "libil2cpp.so", "libUnityOpenXR.so",
+    "libOVRPlugin.so", "libUE4.so", "libUnreal.so",
+};
+
+const char* const kElfPatchTargets[] = {
+    "libunity.so", "libmain.so", "libil2cpp.so", "libUnityOpenXR.so",
+    "libOVRPlugin.so", "libUE4.so", "libUnreal.so",
+    "libpqb_ovrport_openxr.so", "libpqb_ovrplatform.so", "libpqb_ovrplugin.so",
+    "libpico_vrapi_shim.so",
+};
+
+bool ends_with(const char* str, const char* suffix) {
+    if (!str || !suffix) return false;
+    size_t ls = std::strlen(str);
+    size_t lu = std::strlen(suffix);
+    if (lu > ls) return false;
+    return std::strcmp(str + ls - lu, suffix) == 0;
+}
+
+bool match_library_name(const char* filename, const char* target_soname) {
+    if (!filename || !target_soname) return false;
+    if (std::strcmp(filename, target_soname) == 0) return true;
+    std::string slash = std::string("/") + target_soname;
+    return ends_with(filename, slash.c_str());
+}
 
 bool is_system_library(const char* filename) {
     if (!filename) return true;
@@ -58,159 +89,323 @@ bool is_system_library(const char* filename) {
     return false;
 }
 
-bool ends_with(const char* str, const char* suffix) {
-    if (!str || !suffix) return false;
-    size_t ls = std::strlen(str);
-    size_t lu = std::strlen(suffix);
-    if (lu > ls) return false;
-    return std::strcmp(str + ls - lu, suffix) == 0;
+bool matches_list(const char* path, const char* const* list, size_t count) {
+    if (!path || path[0] == '\0') return false;
+    for (size_t i = 0; i < count; ++i) {
+        if (match_library_name(path, list[i])) return true;
+    }
+    return false;
 }
 
-bool match_library_name(const char* filename, const char* target_soname) {
-    if (!filename || !target_soname) return false;
-    if (std::strcmp(filename, target_soname) == 0) return true;
-    std::string slash = std::string("/") + target_soname;
-    return ends_with(filename, slash.c_str());
+bool is_zygisk_init_target(const char* path) {
+    return matches_list(path, kZygiskInitTargets, sizeof(kZygiskInitTargets) / sizeof(kZygiskInitTargets[0]));
+}
+
+bool is_elf_patch_target(const char* path) {
+    return matches_list(path, kElfPatchTargets, sizeof(kElfPatchTargets) / sizeof(kElfPatchTargets[0]));
 }
 
 struct RedirectTarget {
     std::string shim_basename;
-    const char* soname = nullptr;
     bool preload_pxr = false;
     bool preload_ovrplugin_deps = false;
 };
 
 bool resolve_redirect(const char* filename, RedirectTarget& out) {
     if (!filename) return false;
-    if (match_library_name(filename, "libopenxr_loader.so")) { out.shim_basename = "libpqb_ovrport_openxr.so"; out.soname = "libopenxr_loader.so"; return true; }
-    if (match_library_name(filename, "libopenxr_loader_pico.so")) { out.shim_basename = "libpqb_openxr_pico.so"; out.soname = "libopenxr_loader_pico.so"; return true; }
-    if (match_library_name(filename, "libovrplatformloader.so")) { out.shim_basename = "libpqb_ovrplatform.so"; out.soname = "libovrplatformloader.so"; return true; }
-    if (match_library_name(filename, "libovrplatformloader_meta.so")) { out.shim_basename = "libpqb_ovrplatform_meta.so"; out.soname = "libovrplatformloader_meta.so"; return true; }
-    if (match_library_name(filename, "libovrplatformloader_meta_q1.so")) { out.shim_basename = "libpqb_ovrplatform_meta_q1.so"; out.soname = "libovrplatformloader_meta_q1.so"; return true; }
-    if (match_library_name(filename, "libpxrplatformloader.so")) { out.shim_basename = "libpqb_pxrplatform.so"; out.soname = "libpxrplatformloader.so"; return true; }
-    if (match_library_name(filename, "libOVRPlugin.so")) { out.shim_basename = "libpqb_ovrplugin.so"; out.soname = "libOVRPlugin.so"; out.preload_ovrplugin_deps = true; return true; }
-    if (match_library_name(filename, "libvrapi.so")) { out.shim_basename = "libpico_vrapi_shim.so"; out.soname = "libvrapi.so"; out.preload_pxr = true; return true; }
+    struct Entry { const char* orig; const char* shim; bool pxr; bool deps; };
+    static const Entry kEntries[] = {
+        {"libopenxr_loader.so", "libpqb_ovrport_openxr.so", false, false},
+        {"libopenxr_loader_pico.so", "libpqb_openxr_pico.so", false, false},
+        {"libovrplatformloader.so", "libpqb_ovrplatform.so", false, false},
+        {"libovrplatformloader_meta.so", "libpqb_ovrplatform_meta.so", false, false},
+        {"libovrplatformloader_meta_q1.so", "libpqb_ovrplatform_meta_q1.so", false, false},
+        {"libpxrplatformloader.so", "libpqb_pxrplatform.so", false, false},
+        {"libOVRPlugin.so", "libpqb_ovrplugin.so", false, true},
+        {"libvrapi.so", "libpico_vrapi_shim.so", true, false},
+    };
+    for (const auto& e : kEntries) {
+        if (match_library_name(filename, e.orig)) {
+            out.shim_basename = e.shim;
+            out.preload_pxr = e.pxr;
+            out.preload_ovrplugin_deps = e.deps;
+            return true;
+        }
+    }
     return false;
 }
 
-std::string resolve_shim_path(const std::string& basename) {
-    std::string system_path = std::string("/system/lib64/") + basename;
-    if (access(system_path.c_str(), R_OK) == 0) return system_path;
-    if (!g_native_lib_dir.empty()) {
-        std::string native_path = g_native_lib_dir + "/" + basename;
-        if (access(native_path.c_str(), R_OK) == 0) return native_path;
-    }
-    return system_path;
+void* call_orig_dlopen(const char* filename, int flags) {
+    if (g_old_dlopen) return reinterpret_cast<void* (*)(const char*, int)>(g_old_dlopen)(filename, flags);
+    return dlopen(filename, flags);
 }
 
-void* dlopen_from_fd(const std::string& path, const char* soname, int flags, const android_dlextinfo* orig_ext) {
-    std::lock_guard<std::mutex> lock(g_cache_mutex);
-    auto it = g_handle_cache.find(soname);
-    if (it != g_handle_cache.end() && it->second != nullptr) return it->second;
+void* call_orig_android_dlopen_ext(const char* filename, int flags, const android_dlextinfo* extinfo) {
+    if (g_old_android_dlopen_ext) {
+        return reinterpret_cast<void* (*)(const char*, int, const android_dlextinfo*)>(g_old_android_dlopen_ext)(filename, flags, extinfo);
+    }
+    return android_dlopen_ext(filename, flags, extinfo);
+}
 
+void* hook_dlopen(const char* filename, int flags);
+void* hook_android_dlopen_ext(const char* filename, int flags, const android_dlextinfo* extinfo);
+
+uintptr_t resolve_dyn_ptr(uintptr_t base, uintptr_t raw, uintptr_t min_addr, uintptr_t max_addr) {
+    if (raw == 0) return 0;
+    if (raw >= min_addr && raw < max_addr) return raw;
+    return base + raw;
+}
+
+int get_page_perms(uintptr_t addr) {
+    FILE* f = fopen("/proc/self/maps", "r");
+    if (!f) return PROT_READ | PROT_WRITE;
+    int perms = PROT_READ | PROT_WRITE;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long start = 0;
+        unsigned long end = 0;
+        char p[8] = {};
+        if (sscanf(line, "%lx-%lx %7s", &start, &end, p) == 3) {
+            if (addr >= start && addr < end) {
+                perms = 0;
+                if (p[0] == 'r') perms |= PROT_READ;
+                if (p[1] == 'w') perms |= PROT_WRITE;
+                if (p[2] == 'x') perms |= PROT_EXEC;
+                break;
+            }
+        }
+    }
+    fclose(f);
+    return perms;
+}
+
+bool write_got_slot(void** slot, void* replacement, void** saved_orig) {
+    if (!slot || *slot == replacement) return false;
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0) page_size = 4096;
+    uintptr_t addr = reinterpret_cast<uintptr_t>(slot);
+    uintptr_t page_start = addr & ~(static_cast<uintptr_t>(page_size) - 1);
+    int orig_perms = get_page_perms(addr);
+    if (mprotect(reinterpret_cast<void*>(page_start), static_cast<size_t>(page_size), PROT_READ | PROT_WRITE) != 0) {
+        return false;
+    }
+    if (saved_orig && !*saved_orig && *slot) {
+        *saved_orig = *slot;
+    }
+    *slot = replacement;
+    __builtin___clear_cache(reinterpret_cast<char*>(slot), reinterpret_cast<char*>(slot + 1));
+    if (orig_perms != (PROT_READ | PROT_WRITE)) {
+        mprotect(reinterpret_cast<void*>(page_start), static_cast<size_t>(page_size), orig_perms);
+    }
+    return true;
+}
+
+int patch_rela_table(uintptr_t base, const Elf64_Rela* table, size_t count, const Elf64_Sym* symtab, const char* strtab) {
+    if (!table || !symtab || !strtab || count == 0) return 0;
+    int patched = 0;
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t r_type = static_cast<uint32_t>(ELF64_R_TYPE(table[i].r_info));
+        if (r_type != R_AARCH64_JUMP_SLOT && r_type != R_AARCH64_GLOB_DAT) continue;
+        uint32_t sym_idx = static_cast<uint32_t>(ELF64_R_SYM(table[i].r_info));
+        const char* sym_name = strtab + symtab[sym_idx].st_name;
+        if (!sym_name) continue;
+        void** slot = reinterpret_cast<void**>(base + table[i].r_offset);
+        if (std::strcmp(sym_name, "dlopen") == 0) {
+            if (write_got_slot(slot, reinterpret_cast<void*>(hook_dlopen), &g_old_dlopen)) patched++;
+        } else if (std::strcmp(sym_name, "android_dlopen_ext") == 0) {
+            if (write_got_slot(slot, reinterpret_cast<void*>(hook_android_dlopen_ext), &g_old_android_dlopen_ext)) patched++;
+        }
+    }
+    return patched;
+}
+
+int patch_single_elf(dl_phdr_info* info) {
+    if (!info || !info->dlpi_name || !info->dlpi_phdr || info->dlpi_phnum == 0) return 0;
+    uintptr_t base = static_cast<uintptr_t>(info->dlpi_addr);
+    uintptr_t min_addr = UINTPTR_MAX;
+    uintptr_t max_addr = 0;
+    const Elf64_Dyn* dyn = nullptr;
+
+    for (Elf64_Half i = 0; i < info->dlpi_phnum; ++i) {
+        const Elf64_Phdr& ph = info->dlpi_phdr[i];
+        if (ph.p_type == PT_LOAD) {
+            uintptr_t seg_start = base + ph.p_vaddr;
+            uintptr_t seg_end = seg_start + ph.p_memsz;
+            if (seg_start < min_addr) min_addr = seg_start;
+            if (seg_end > max_addr) max_addr = seg_end;
+        } else if (ph.p_type == PT_DYNAMIC) {
+            dyn = reinterpret_cast<const Elf64_Dyn*>(base + ph.p_vaddr);
+        }
+    }
+    if (!dyn || min_addr >= max_addr) return 0;
+
+    uintptr_t strtab_raw = 0;
+    uintptr_t symtab_raw = 0;
+    uintptr_t jmprel_raw = 0;
+    size_t pltrelsz = 0;
+    Elf64_Sxword pltrel_type = 0;
+    uintptr_t rela_raw = 0;
+    size_t relasz = 0;
+
+    for (const Elf64_Dyn* d = dyn; d->d_tag != DT_NULL; ++d) {
+        switch (d->d_tag) {
+            case DT_STRTAB: strtab_raw = d->d_un.d_ptr; break;
+            case DT_SYMTAB: symtab_raw = d->d_un.d_ptr; break;
+            case DT_JMPREL: jmprel_raw = d->d_un.d_ptr; break;
+            case DT_PLTRELSZ: pltrelsz = d->d_un.d_val; break;
+            case DT_PLTREL: pltrel_type = static_cast<Elf64_Sxword>(d->d_un.d_val); break;
+            case DT_RELA: rela_raw = d->d_un.d_ptr; break;
+            case DT_RELASZ: relasz = d->d_un.d_val; break;
+            default: break;
+        }
+    }
+
+    const char* strtab = reinterpret_cast<const char*>(resolve_dyn_ptr(base, strtab_raw, min_addr, max_addr));
+    const Elf64_Sym* symtab = reinterpret_cast<const Elf64_Sym*>(resolve_dyn_ptr(base, symtab_raw, min_addr, max_addr));
+    if (!strtab || !symtab) return 0;
+
+    int patched = 0;
+    if (jmprel_raw && pltrelsz > 0 && pltrel_type == DT_RELA) {
+        const Elf64_Rela* jmprel = reinterpret_cast<const Elf64_Rela*>(resolve_dyn_ptr(base, jmprel_raw, min_addr, max_addr));
+        patched += patch_rela_table(base, jmprel, pltrelsz / sizeof(Elf64_Rela), symtab, strtab);
+    }
+    if (rela_raw && relasz > 0) {
+        const Elf64_Rela* rela = reinterpret_cast<const Elf64_Rela*>(resolve_dyn_ptr(base, rela_raw, min_addr, max_addr));
+        patched += patch_rela_table(base, rela, relasz / sizeof(Elf64_Rela), symtab, strtab);
+    }
+    return patched;
+}
+
+void patch_loaded_target_elfs() {
+    std::lock_guard<std::mutex> lock(g_patch_mutex);
+    dl_iterate_phdr([](dl_phdr_info* info, size_t, void*) -> int {
+        if (!info || !info->dlpi_name || info->dlpi_addr == 0) return 0;
+        if (!is_elf_patch_target(info->dlpi_name)) return 0;
+        uintptr_t base = static_cast<uintptr_t>(info->dlpi_addr);
+        if (g_patched_bases.count(base)) return 0;
+        g_patched_bases.insert(base);
+        int n = patch_single_elf(info);
+        if (n > 0) {
+            PQB_HOOK(TAG, "ELF64 PLT/GOT patched %s (slots=%d)", info->dlpi_name, n);
+        }
+        return 0;
+    }, nullptr);
+}
+
+void* load_via_fd(const std::string& path, const std::string& basename, int flags) {
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        PQB_ERROR(TAG, "open(%s) failed: errno=%d (%s)", path.c_str(), errno, std::strerror(errno));
-        return nullptr;
-    }
+    if (fd < 0) return nullptr;
     android_dlextinfo ext{};
-    if (orig_ext) {
-        ext = *orig_ext;
-        ext.flags &= ~(ANDROID_DLEXT_USE_LIBRARY_FD_OFFSET | ANDROID_DLEXT_RESERVED_ADDRESS | ANDROID_DLEXT_RESERVED_ADDRESS_HINT);
-    }
-    ext.flags |= ANDROID_DLEXT_USE_LIBRARY_FD;
+    ext.flags = ANDROID_DLEXT_USE_LIBRARY_FD;
     ext.library_fd = fd;
-    int load_flags = flags | RTLD_GLOBAL;
-    void* handle = android_dlopen_ext(soname, load_flags, &ext);
+    void* handle = call_orig_android_dlopen_ext(basename.c_str(), flags, &ext);
     close(fd);
-    if (!handle) {
-        PQB_ERROR(TAG, "android_dlopen_ext(%s -> %s) failed: %s", soname, path.c_str(), dlerror());
-    } else {
-        g_handle_cache[soname] = handle;
-        PQB_HOOK(TAG, "Loaded %s via FD (%s) -> %p", soname, path.c_str(), handle);
+    return handle;
+}
+
+void* load_shim(const std::string& basename, const char* orig_name, int flags) {
+    void* handle = nullptr;
+    bool newly_loaded = false;
+    {
+        std::lock_guard<std::mutex> lock(g_cache_mutex);
+        auto it = g_handle_cache.find(basename);
+        if (it != g_handle_cache.end() && it->second != nullptr) return it->second;
+
+        int load_flags = flags | RTLD_GLOBAL;
+        bool prev = g_in_redirect;
+        g_in_redirect = true;
+
+        handle = call_orig_dlopen(basename.c_str(), load_flags);
+        if (!handle) {
+            PQB_INFO(TAG, "public dlopen(%s) failed: %s", basename.c_str(), dlerror());
+            std::string system_path = std::string("/system/lib64/") + basename;
+            handle = call_orig_dlopen(system_path.c_str(), load_flags);
+            if (!handle) {
+                PQB_INFO(TAG, "path dlopen(%s) failed: %s", system_path.c_str(), dlerror());
+                std::string fd_path = system_path;
+                if (access(fd_path.c_str(), R_OK) != 0 && !g_native_lib_dir.empty()) {
+                    fd_path = g_native_lib_dir + "/" + basename;
+                }
+                handle = load_via_fd(fd_path, basename, load_flags);
+                if (!handle) {
+                    PQB_ERROR(TAG, "all load strategies failed for %s: %s", basename.c_str(), dlerror());
+                }
+            }
+        }
+        g_in_redirect = prev;
+
+        if (handle) {
+            g_handle_cache[basename] = handle;
+            newly_loaded = true;
+            PQB_HOOK(TAG, "Loaded %s -> %s handle=%p", orig_name ? orig_name : basename.c_str(), basename.c_str(), handle);
+        }
+    }
+    if (newly_loaded && is_elf_patch_target(basename.c_str())) {
+        patch_loaded_target_elfs();
     }
     return handle;
 }
 
-void ensure_pxr_preloaded(const android_dlextinfo* orig_ext) {
-    if (g_pxr_loaded.load(std::memory_order_acquire)) return;
-    std::lock_guard<std::mutex> lock(g_preload_mutex);
-    if (g_pxr_loaded.load(std::memory_order_relaxed)) return;
-    std::string pxr_path = resolve_shim_path("libpxr_api.so");
-    if (dlopen_from_fd(pxr_path, "libpxr_api.so", RTLD_NOW | RTLD_GLOBAL, orig_ext)) {
-        g_pxr_loaded.store(true, std::memory_order_release);
-    }
-}
-
-void preload_ovrport_into_namespace(const android_dlextinfo* extinfo) {
-    if (g_ovrport_preloaded.load(std::memory_order_acquire)) return;
-    if (extinfo && (extinfo->flags & ANDROID_DLEXT_USE_NAMESPACE) == 0) return;
-    std::lock_guard<std::mutex> lock(g_preload_mutex);
-    if (g_ovrport_preloaded.load(std::memory_order_relaxed)) return;
-    PQB_INFO(TAG, "Preloading OVRPort 3.3.0 + PicoXR runtime libraries into namespace");
-    struct Preload { const char* basename; const char* soname; };
-    static const Preload kPreloads[] = {
-        {"libpqb_openxr_pico.so", "libopenxr_loader_pico.so"},
-        {"libpqb_ovrport_openxr.so", "libopenxr_loader.so"},
-        {"libpqb_pxrplatform.so", "libpxrplatformloader.so"},
-        {"libpqb_ovrplatform_meta.so", "libovrplatformloader_meta.so"},
-        {"libpqb_ovrplatform_meta_q1.so", "libovrplatformloader_meta_q1.so"},
-        {"libpqb_ovrplatform.so", "libovrplatformloader.so"},
-    };
-    bool all_loaded = true;
-    for (const auto& p : kPreloads) {
-        if (!dlopen_from_fd(resolve_shim_path(p.basename), p.soname, RTLD_NOW | RTLD_GLOBAL, extinfo)) {
-            all_loaded = false;
+void preload_all_shims() {
+    std::call_once(g_preload_once, []() {
+        PQB_INFO(TAG, "Preloading PicoXR + OVRPort runtime shims (once per process)");
+        struct Preload { const char* basename; const char* orig; };
+        static const Preload kPreloads[] = {
+            {"libpxr_api.so", "libpxr_api.so"},
+            {"libpqb_openxr_pico.so", "libopenxr_loader_pico.so"},
+            {"libpqb_ovrport_openxr.so", "libopenxr_loader.so"},
+            {"libpqb_pxrplatform.so", "libpxrplatformloader.so"},
+            {"libpqb_ovrplatform_meta.so", "libovrplatformloader_meta.so"},
+            {"libpqb_ovrplatform_meta_q1.so", "libovrplatformloader_meta_q1.so"},
+            {"libpqb_ovrplatform.so", "libovrplatformloader.so"},
+        };
+        for (const auto& p : kPreloads) {
+            load_shim(p.basename, p.orig, RTLD_NOW);
         }
-    }
-    if (all_loaded) g_ovrport_preloaded.store(true, std::memory_order_release);
+    });
 }
 
 void* hook_dlopen(const char* filename, int flags) {
     if (!g_in_redirect && !is_system_library(filename)) {
         RedirectTarget target;
         if (resolve_redirect(filename, target)) {
-            std::string path = resolve_shim_path(target.shim_basename);
-            PQB_INFO(TAG, "dlopen intercepted: %s -> %s", filename, path.c_str());
-            if (target.preload_pxr) ensure_pxr_preloaded(nullptr);
-            if (target.preload_ovrplugin_deps) preload_ovrport_into_namespace(nullptr);
-            void* handle = dlopen_from_fd(path, target.soname, flags, nullptr);
+            PQB_INFO(TAG, "dlopen intercepted: %s -> %s", filename, target.shim_basename.c_str());
+            preload_all_shims();
+            if (target.preload_pxr) load_shim("libpxr_api.so", "libpxr_api.so", RTLD_NOW);
+            void* handle = load_shim(target.shim_basename, filename, flags);
             if (handle) return handle;
         }
     }
-    if (orig_dlopen) return ((void*(*)(const char*, int))orig_dlopen)(filename, flags);
-    return dlopen(filename, flags);
+    void* handle = call_orig_dlopen(filename, flags);
+    if (handle && !g_in_redirect && is_elf_patch_target(filename)) {
+        patch_loaded_target_elfs();
+    }
+    return handle;
 }
 
 void* hook_android_dlopen_ext(const char* filename, int flags, const android_dlextinfo* extinfo) {
     if (!g_in_redirect && !is_system_library(filename)) {
-        if (extinfo && filename && std::strstr(filename, "/data/app/")) {
-            preload_ovrport_into_namespace(extinfo);
-        }
+        if (filename && std::strstr(filename, "/data/app/")) preload_all_shims();
         RedirectTarget target;
         if (resolve_redirect(filename, target)) {
-            std::string path = resolve_shim_path(target.shim_basename);
-            PQB_INFO(TAG, "android_dlopen_ext intercepted: %s -> %s", filename, path.c_str());
-            if (target.preload_pxr) ensure_pxr_preloaded(extinfo);
-            if (target.preload_ovrplugin_deps) preload_ovrport_into_namespace(extinfo);
-            void* handle = dlopen_from_fd(path, target.soname, flags, extinfo);
+            PQB_INFO(TAG, "android_dlopen_ext intercepted: %s -> %s", filename, target.shim_basename.c_str());
+            preload_all_shims();
+            if (target.preload_pxr) load_shim("libpxr_api.so", "libpxr_api.so", RTLD_NOW);
+            void* handle = load_shim(target.shim_basename, filename, flags);
             if (handle) return handle;
         }
     }
-    if (orig_android_dlopen_ext) return ((void*(*)(const char*, int, const android_dlextinfo*))orig_android_dlopen_ext)(filename, flags, extinfo);
-    return android_dlopen_ext(filename, flags, extinfo);
+    void* handle = call_orig_android_dlopen_ext(filename, flags, extinfo);
+    if (handle && !g_in_redirect && is_elf_patch_target(filename)) {
+        patch_loaded_target_elfs();
+    }
+    return handle;
 }
 
-// ELF64 PLT/GOT patcher (direcionado)
-void patch_elf_plt(const char* lib_path) {
-    // placeholder: implementacao simplificada, apenas log
-    PQB_INFO(TAG, "patch_elf_plt called for %s (stub)", lib_path);
 }
-
-} // namespace
 
 void install_plt_hooks(void* api_ptr, const PackageConfig& config, const std::string& shim_lib_dir) {
-    if (g_hooks_installed) return;
+    if (g_hooks_installed.load()) return;
     g_config = config;
     g_native_lib_dir = shim_lib_dir;
 
@@ -220,49 +415,41 @@ void install_plt_hooks(void* api_ptr, const PackageConfig& config, const std::st
         return;
     }
 
-    // Collect (dev,inode) from /proc/self/maps for loader libs
     std::set<std::pair<dev_t, ino_t>> targets;
     FILE* f = fopen("/proc/self/maps", "r");
     if (f) {
-        char line[512];
+        char line[1024];
         while (fgets(line, sizeof(line), f)) {
-            // parse: addr perms offset dev inode pathname
-            char perms[8]; unsigned long offset; unsigned int maj, min; ino_t inode; char path[256];
+            char perms[8];
+            unsigned long offset;
+            unsigned int maj, min;
+            unsigned long inode;
+            char path[512];
             path[0] = '\0';
-            if (sscanf(line, "%*s %7s %lx %x:%x %lu %255s", perms, &offset, &maj, &min, &inode, path) >= 5) {
-                if (inode == 0) continue;
-                std::string p(path);
-                if (p.find("libnativeloader.so") != std::string::npos ||
-                    p.find("libart.so") != std::string::npos ||
-                    p.find("libopenjdk.so") != std::string::npos ||
-                    p.find("libandroid_runtime.so") != std::string::npos ||
-                    p.find("libunity.so") != std::string::npos ||
-                    p.find("libmain.so") != std::string::npos ||
-                    p.find("libil2cpp.so") != std::string::npos ||
-                    p.find("libUnityOpenXR.so") != std::string::npos ||
-                    p.find("libUE4.so") != std::string::npos ||
-                    p.find("libUnreal.so") != std::string::npos) {
-                    targets.insert({makedev(maj, min), inode});
-                }
-            }
+            if (sscanf(line, "%*s %7s %lx %x:%x %lu %511s", perms, &offset, &maj, &min, &inode, path) < 5) continue;
+            if (inode == 0 || !is_zygisk_init_target(path)) continue;
+            targets.insert({static_cast<dev_t>(makedev(maj, min)), static_cast<ino_t>(inode)});
         }
         fclose(f);
     }
 
-    int registered = 0;
+    std::vector<void*> old_dl_slots(targets.size(), nullptr);
+    std::vector<void*> old_ext_slots(targets.size(), nullptr);
+    size_t idx = 0;
     for (const auto& t : targets) {
-        void* old1 = nullptr;
-        void* old2 = nullptr;
-        api->pltHookRegister(t.first, t.second, "dlopen", (void*)hook_dlopen, &old1);
-        api->pltHookRegister(t.first, t.second, "android_dlopen_ext", (void*)hook_android_dlopen_ext, &old2);
-        if (old1) orig_dlopen = old1;
-        if (old2) orig_android_dlopen_ext = old2;
-        registered++;
+        api->pltHookRegister(t.first, t.second, "dlopen", reinterpret_cast<void*>(hook_dlopen), &old_dl_slots[idx]);
+        api->pltHookRegister(t.first, t.second, "android_dlopen_ext", reinterpret_cast<void*>(hook_android_dlopen_ext), &old_ext_slots[idx]);
+        idx++;
     }
 
     bool commit = api->pltHookCommit();
-    g_hooks_installed = commit;
-    PQB_INFO(TAG, "pltHookCommit=%d targets=%d", commit ? 1 : 0, registered);
+    for (size_t i = 0; i < targets.size(); ++i) {
+        if (old_dl_slots[i] && !g_old_dlopen) g_old_dlopen = old_dl_slots[i];
+        if (old_ext_slots[i] && !g_old_android_dlopen_ext) g_old_android_dlopen_ext = old_ext_slots[i];
+    }
+    g_hooks_installed.store(commit);
+    PQB_INFO(TAG, "pltHookCommit=%d targets=%zu", commit ? 1 : 0, targets.size());
+    patch_loaded_target_elfs();
 }
 
-} // namespace pqb
+}

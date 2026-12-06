@@ -11,16 +11,10 @@ STAGE_DIR="$ROOT_DIR/dist/stage"
 VERSION="0.0.9"
 OUT_ZIP="$ROOT_DIR/PicoQuestBridge-v${VERSION}.zip"
 
-# OVRPort runtime libraries are not vendored (they are GPL-licensed build
-# artifacts). When OVRPORT_LIBS is not pointing at an existing directory, the
-# official release archive is fetched and unpacked into .ovrport-cache/.
-# Index: https://ovrp.crx.moe/api/v1/releases/index
 OVRPORT_VERSION="${OVRPORT_VERSION:-3.3.0}"
 OVRPORT_CACHE="$ROOT_DIR/.ovrport-cache"
 OVRPORT_LIBS="${OVRPORT_LIBS:-}"
 
-# Offline-first: use the reference clones kept next to the project (refs/ or
-# ../_refs/) before falling back to the network archive.
 if [ -z "$OVRPORT_LIBS" ]; then
   for refroot in "$ROOT_DIR/refs" "$ROOT_DIR/../_refs"; do
     for cand in "$refroot/ovrport-libs/$OVRPORT_VERSION/lib/arm64-v8a" \
@@ -68,30 +62,35 @@ echo "=== [3/4] Preparando shims OVRPort 3.3.0 + PicoXR (corrigindo SONAMEs) e c
 rm -rf "$JNI_LIBS_DIR"
 mkdir -p "$JNI_LIBS_DIR"
 
-cp "$OVRPORT_LIBS/libopenxr_loader.so" "$JNI_LIBS_DIR/libpqb_ovrport_openxr.so"
-patchelf --set-soname libopenxr_loader.so "$JNI_LIBS_DIR/libpqb_ovrport_openxr.so"
+NEEDED_MAP=(
+  "libopenxr_loader.so=libpqb_ovrport_openxr.so"
+  "libopenxr_loader_pico.so=libpqb_openxr_pico.so"
+  "libovrplatformloader.so=libpqb_ovrplatform.so"
+  "libovrplatformloader_meta.so=libpqb_ovrplatform_meta.so"
+  "libovrplatformloader_meta_q1.so=libpqb_ovrplatform_meta_q1.so"
+  "libpxrplatformloader.so=libpqb_pxrplatform.so"
+  "libvrapi.so=libpico_vrapi_shim.so"
+)
 
-cp "$OVRPORT_LIBS/libopenxr_loader_pico.so" "$JNI_LIBS_DIR/libpqb_openxr_pico.so"
-patchelf --set-soname libopenxr_loader_pico.so "$JNI_LIBS_DIR/libpqb_openxr_pico.so"
+stage_shim() {
+  local src="$1" dest="$2"
+  cp "$OVRPORT_LIBS/$src" "$JNI_LIBS_DIR/$dest"
+  python3 "$ROOT_DIR/tools/patch_soname.py" "$JNI_LIBS_DIR/$dest" "$dest" "${NEEDED_MAP[@]}"
+}
 
-cp "$OVRPORT_LIBS/libovrplatformloader.so" "$JNI_LIBS_DIR/libpqb_ovrplatform.so"
-patchelf --set-soname libovrplatformloader.so "$JNI_LIBS_DIR/libpqb_ovrplatform.so"
-
-cp "$OVRPORT_LIBS/libovrplatformloader_meta.so" "$JNI_LIBS_DIR/libpqb_ovrplatform_meta.so"
-patchelf --set-soname libovrplatformloader_meta.so "$JNI_LIBS_DIR/libpqb_ovrplatform_meta.so"
-
-cp "$OVRPORT_LIBS/libovrplatformloader_meta_q1.so" "$JNI_LIBS_DIR/libpqb_ovrplatform_meta_q1.so"
-patchelf --set-soname libovrplatformloader_meta_q1.so "$JNI_LIBS_DIR/libpqb_ovrplatform_meta_q1.so"
-
-cp "$OVRPORT_LIBS/libpxrplatformloader.so" "$JNI_LIBS_DIR/libpqb_pxrplatform.so"
-patchelf --set-soname libpxrplatformloader.so "$JNI_LIBS_DIR/libpqb_pxrplatform.so"
-
-cp "$OVRPORT_LIBS/libOVRPlugin.so" "$JNI_LIBS_DIR/libpqb_ovrplugin.so"
-patchelf --set-soname libOVRPlugin.so "$JNI_LIBS_DIR/libpqb_ovrplugin.so"
+stage_shim libopenxr_loader.so libpqb_ovrport_openxr.so
+stage_shim libopenxr_loader_pico.so libpqb_openxr_pico.so
+stage_shim libovrplatformloader.so libpqb_ovrplatform.so
+stage_shim libovrplatformloader_meta.so libpqb_ovrplatform_meta.so
+stage_shim libovrplatformloader_meta_q1.so libpqb_ovrplatform_meta_q1.so
+stage_shim libpxrplatformloader.so libpqb_pxrplatform.so
+stage_shim libOVRPlugin.so libpqb_ovrplugin.so
 
 cp "$BUILD_NATIVE/libpico_vrapi_shim.so" "$JNI_LIBS_DIR/libpico_vrapi_shim.so"
-patchelf --set-soname libvrapi.so "$JNI_LIBS_DIR/libpico_vrapi_shim.so"
+python3 "$ROOT_DIR/tools/patch_soname.py" "$JNI_LIBS_DIR/libpico_vrapi_shim.so" libpico_vrapi_shim.so "${NEEDED_MAP[@]}"
 
+HELPER_DEX="$ROOT_DIR/dist/pico_helpers.dex"
+python3 "$ROOT_DIR/tools/build_helpers.py" "$ROOT_DIR/tools/helpers_src" "$HELPER_DEX"
 cp "$ROOT_DIR/native/vrapi_shim/libpxr_api.so" "$JNI_LIBS_DIR/libpxr_api.so"
 
 echo "--- Validando SONAME único de cada biblioteca em jniLibs ---"
@@ -110,18 +109,17 @@ fi
 
 echo "=== [4/4] Empacotando módulo Magisk/KernelSU com overlay /system/lib64 (+ zygisk) ==="
 rm -rf "$STAGE_DIR" "$OUT_ZIP"
-mkdir -p "$STAGE_DIR/zygisk" "$STAGE_DIR/system/lib64"
+mkdir -p "$STAGE_DIR/zygisk" "$STAGE_DIR/system/lib64" "$STAGE_DIR/system/framework" "$STAGE_DIR/system/etc"
 
 cp -r "$ROOT_DIR/magisk/"* "$STAGE_DIR/"
 cp "$BUILD_NATIVE/libzygisk_pico_quest.so" "$STAGE_DIR/zygisk/arm64-v8a.so"
 cp "$APK_PATH" "$STAGE_DIR/PicoQuestBridge.apk"
 cp "$APK_PATH" "$ROOT_DIR/PicoQuestBridge-v${VERSION}.apk"
 
-# Install every shim into the public linker namespace via the Magisk /system/lib64
-# overlay (u:object_r:system_lib_file:s0, 0644). This is what makes them loadable
-# by untrusted_app without traversing /data/adb.
 cp "$JNI_LIBS_DIR"/*.so "$STAGE_DIR/system/lib64/"
 chmod 0644 "$STAGE_DIR/system/lib64"/*.so
+cp "$HELPER_DEX" "$STAGE_DIR/system/framework/pico_quest_helpers.dex"
+chmod 0644 "$STAGE_DIR/system/framework/pico_quest_helpers.dex"
 
 cd "$STAGE_DIR"
 zip -r9 "$OUT_ZIP" .
