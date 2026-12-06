@@ -1,4 +1,4 @@
-# ---- Android / Gradle build outputs ----
+# ---- Android / Gradle build outputs & release artifacts ----
 build/
 app/build/
 native/build/
@@ -10,21 +10,59 @@ captures/
 .cxx/
 *.iml
 .idea/
+PicoQuestBridge-*.apk
+PicoQuestBridge-*.zip
+*.apk
+*.zip
+*.ap_
+*.aab
 
-# ---- Local machine config ----
+# ---- Regenerated native shims in APK (not vendored) ----
+app/src/main/jniLibs/
+
+# ---- Local machine & sensitive files ----
 local.properties
+keystore.properties
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+.env
+.env.*
+*secret*
+*credentials*
 
-# ---- Native build intermediates ----
-native/build/
+# ---- Logs & dumps ----
+*.log
+*_log.txt
+*logcat*.txt
+*.hprof
+*.prof
+*.tmp
+
+# ---- Reference / firmware dumps ----
+refs/
+_refs/
+q2_*/
+*.vdex
+*.odex
+*.bin
+
+# ---- Native intermediates & Python caches ----
 _deps/
 .ovrport-cache/
 *.o
 *.a
+__pycache__/
+*.pyc
+.venv/
 
-# ---- Agent tooling ----
+# ---- Agent & editor tooling / OS junk ----
 .commandcode/
-
-# ---- OS junk ----
+.vscode/
+.cursor/
+.claude/
 .DS_Store
 Thumbs.db
 *.swp

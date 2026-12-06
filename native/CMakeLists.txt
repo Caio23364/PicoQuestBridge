@@ -17,6 +17,8 @@ add_library(zygisk_pico_quest SHARED
     zygisk/main.cpp
     zygisk/dlopen_hook.cpp
     openxr_layer/openxr_layer.cpp
+    openxr_layer/controller_mesh.cpp
+    openxr_layer/vk_overlay.cpp
 )
 target_include_directories(zygisk_pico_quest PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/zygisk

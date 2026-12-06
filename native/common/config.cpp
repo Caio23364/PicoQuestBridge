@@ -81,6 +81,33 @@ std::string extract_string(const std::string& block, const char* key, const std:
     return block.substr(q1 + 1, q2 - q1 - 1);
 }
 
+ControllerInputSource parse_input_source(const std::string& val) {
+    if (val == "TRIGGER") return ControllerInputSource::TRIGGER;
+    if (val == "GRIP") return ControllerInputSource::GRIP;
+    if (val == "PRIMARY_AX") return ControllerInputSource::PRIMARY_AX;
+    if (val == "SECONDARY_BY") return ControllerInputSource::SECONDARY_BY;
+    if (val == "THUMBSTICK_CLICK") return ControllerInputSource::THUMBSTICK_CLICK;
+    if (val == "MENU") return ControllerInputSource::MENU;
+    return ControllerInputSource::DEFAULT;
+}
+
+std::string extract_object(const std::string& block, const char* key) {
+    std::string pattern = std::string("\"") + key + "\"";
+    auto pos = block.find(pattern);
+    if (pos == std::string::npos) return {};
+    auto brace_start = block.find('{', pos + pattern.size());
+    if (brace_start == std::string::npos) return {};
+    int depth = 0;
+    for (size_t i = brace_start; i < block.size(); ++i) {
+        if (block[i] == '{') ++depth;
+        else if (block[i] == '}') {
+            --depth;
+            if (depth == 0) return block.substr(brace_start, i - brace_start + 1);
+        }
+    }
+    return {};
+}
+
 } // namespace
 
 bool parse_package_config(const std::string& json, const std::string& package_name,
@@ -129,6 +156,32 @@ bool parse_package_config(const std::string& json, const std::string& package_na
     out_config.target_refresh_rate = extract_int(block, "targetRefreshRate", 0);
     out_config.emulate_foveation = extract_bool(block, "emulateFoveation", true);
     out_config.ignore_unsupported_fb_ext = extract_bool(block, "ignoreUnsupportedFbExt", true);
+    out_config.simulate_meta_services = extract_bool(block, "simulateMetaServices", true);
+
+    std::string render_mode = extract_string(block, "controllerRenderMode", "NATIVE_ONLY");
+    if (render_mode == "FB_RENDER_MODEL") {
+        out_config.controller_render_mode = ControllerRenderMode::FB_RENDER_MODEL;
+    } else if (render_mode == "OVERLAY_3D") {
+        out_config.controller_render_mode = ControllerRenderMode::OVERLAY_3D;
+    } else if (render_mode == "BOTH") {
+        out_config.controller_render_mode = ControllerRenderMode::BOTH;
+    } else {
+        out_config.controller_render_mode = ControllerRenderMode::NATIVE_ONLY;
+    }
+
+    std::string remap = extract_object(block, "inputRemap");
+    if (!remap.empty()) {
+        out_config.input_remap.swap_hands = extract_bool(remap, "swapHands", false);
+        out_config.input_remap.swap_thumbsticks = extract_bool(remap, "swapThumbsticks", false);
+        out_config.input_remap.invert_thumbstick_y = extract_bool(remap, "invertThumbstickY", false);
+        out_config.input_remap.trigger_source = parse_input_source(extract_string(remap, "triggerSource", "DEFAULT"));
+        out_config.input_remap.grip_source = parse_input_source(extract_string(remap, "gripSource", "DEFAULT"));
+        out_config.input_remap.primary_ax_source = parse_input_source(extract_string(remap, "primaryAxSource", "DEFAULT"));
+        out_config.input_remap.secondary_by_source = parse_input_source(extract_string(remap, "secondaryBySource", "DEFAULT"));
+        out_config.input_remap.thumbstick_click_source = parse_input_source(extract_string(remap, "thumbstickClickSource", "DEFAULT"));
+        out_config.input_remap.menu_source = parse_input_source(extract_string(remap, "menuSource", "DEFAULT"));
+        out_config.input_remap.bridge_trigger_to_touch = extract_bool(remap, "bridgeTriggerToTouch", false);
+    }
 
     return true;
 }

@@ -69,7 +69,7 @@ fun AppListScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (bridgeEnabled) "Bridge ATIVA" else "Bridge DESATIVADA",
+                        text = if (bridgeEnabled) "Bridge ACTIVE" else "Bridge DISABLED",
                         style = MaterialTheme.typography.titleSmall,
                         color = if (bridgeEnabled)
                             MaterialTheme.colorScheme.secondary
@@ -78,9 +78,9 @@ fun AppListScreen(
                     )
                     Text(
                         text = if (bridgeEnabled)
-                            "Hooks permitidos. Desligar nao altera nada no sistema: apenas impede novos hooks."
+                            "Hooks allowed. Turning off does not alter system files: it only prevents new hooks."
                         else
-                            "Nenhum hook e aplicado. Reversivel a qualquer momento.",
+                            "No hooks are applied. Reversible at any time.",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -103,7 +103,7 @@ fun AppListScreen(
                 )
             ) {
                 Text(
-                    text = "Vector/Xposed inativo: ative o PicoQuestBridge no Vector e marque os jogos desejados no escopo para ativar o spoof Java/Entitlement.",
+                    text = "Vector/Xposed inactive: enable PicoQuestBridge in Vector and select target games in its scope to enable Java/Entitlement spoofing.",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.tertiary,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
@@ -120,7 +120,7 @@ fun AppListScreen(
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
-                placeholder = { Text("Buscar app ou pacote...", style = MaterialTheme.typography.bodySmall) },
+                placeholder = { Text("Search app or package...", style = MaterialTheme.typography.bodySmall) },
                 singleLine = true,
                 textStyle = MaterialTheme.typography.bodySmall,
                 modifier = Modifier
@@ -220,7 +220,7 @@ fun AppListScreen(
                             ) {
                                 Icon(
                                     Icons.Default.Settings,
-                                    contentDescription = "Configurar",
+                                    contentDescription = "Configure",
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
@@ -230,7 +230,7 @@ fun AppListScreen(
                             ) {
                                 Icon(
                                     Icons.Default.PlayArrow,
-                                    contentDescription = "Abrir em VR",
+                                    contentDescription = "Launch in VR",
                                     modifier = Modifier.size(18.dp)
                                 )
                             }

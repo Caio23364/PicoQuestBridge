@@ -13,8 +13,8 @@ android {
         applicationId = "com.picoquest.bridge"
         minSdk = 29
         targetSdk = 34
-        versionCode = 9
-        versionName = "0.0.9"
+        versionCode = 18
+        versionName = "0.0.18"
     }
 
     buildTypes {
@@ -59,4 +59,6 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
+
+    testImplementation("junit:junit:4.13.2")
 }

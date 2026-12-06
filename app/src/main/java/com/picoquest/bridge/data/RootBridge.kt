@@ -6,15 +6,16 @@ import android.content.pm.PackageManager
 import com.picoquest.bridge.xposed.XposedConfigReader
 import com.picoquest.bridge.xposed.XposedStatus
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import java.util.zip.ZipFile
 
 object RootBridge {
@@ -31,29 +32,101 @@ object RootBridge {
     private const val MODULE_DIR = "/data/adb/modules/pico_quest_bridge"
     private const val HEARTBEAT_FILE = "$BASE_DIR/zygisk_loaded"
 
-    private val json = Json {
-        prettyPrint = true
-        ignoreUnknownKeys = true
-        encodeDefaults = true
-    }
+    private val writeMutex = Mutex()
 
-    private val packageNamePattern = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)*$")
-
-    private fun isValidPackageName(name: String): Boolean =
-        name.length in 3..255 && packageNamePattern.matches(name)
+    private fun isValidPackageName(name: String): Boolean = ConfigContract.isValidPackageName(name)
 
     private fun sh(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 
-    private fun runSu(command: String): Pair<Int, String> {
+    private fun runSu(command: String, timeoutSeconds: Long = 15L): Pair<Int, String> {
+        var process: Process? = null
         return try {
-            val process = ProcessBuilder("su", "-c", command)
+            process = ProcessBuilder("su", "-c", command)
                 .redirectErrorStream(true)
                 .start()
-            val output = BufferedReader(InputStreamReader(process.inputStream)).use { it.readText() }
-            val code = process.waitFor()
-            code to output.trim()
+            val outputBuilder = StringBuilder()
+            val readerThread = Thread {
+                try {
+                    BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
+                        val buf = CharArray(4096)
+                        var n: Int
+                        while (reader.read(buf).also { n = it } != -1) {
+                            outputBuilder.append(buf, 0, n)
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }.apply {
+                isDaemon = true
+                start()
+            }
+            val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+                readerThread.join(500)
+                return -1 to "su timed out after ${timeoutSeconds}s"
+            }
+            readerThread.join(1000)
+            process.exitValue() to outputBuilder.toString().trim()
         } catch (e: Exception) {
             -1 to (e.message ?: "su failed")
+        } finally {
+            try {
+                if (process != null && process.isAlive) {
+                    process.destroyForcibly()
+                }
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun runSuSilent(command: String, timeoutSeconds: Long = 15L): Boolean {
+        var process: Process? = null
+        return try {
+            val builder = ProcessBuilder("su", "-c", command)
+            val devNull = File("/dev/null")
+            if (devNull.exists()) {
+                builder.redirectOutput(devNull)
+                builder.redirectError(devNull)
+            } else {
+                builder.redirectErrorStream(true)
+            }
+            process = builder.start()
+            val drainThread = if (!devNull.exists()) {
+                Thread {
+                    try {
+                        process.inputStream.use { input ->
+                            val buf = ByteArray(4096)
+                            while (input.read(buf) != -1) {
+                                // discard
+                            }
+                        }
+                    } catch (_: Exception) {
+                    }
+                }.apply {
+                    isDaemon = true
+                    start()
+                }
+            } else {
+                null
+            }
+            val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+                drainThread?.join(500)
+                return false
+            }
+            drainThread?.join(1000)
+            process.exitValue() == 0
+        } catch (_: Exception) {
+            false
+        } finally {
+            try {
+                if (process != null && process.isAlive) {
+                    process.destroyForcibly()
+                }
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -74,11 +147,18 @@ object RootBridge {
             mCode == 0 && hCode == 0
         } else false
         val (_, picoVer) = runSu("getprop ro.build.display.id")
+        val (genCode, genOut) = if (hasRoot) {
+            runSu("settings get global ${ConfigContract.SETTING_GENERATION} 2>/dev/null")
+        } else {
+            -1 to ""
+        }
+        val settingsGen = if (genCode == 0 && genOut.isNotBlank() && genOut != "null") genOut.trim() else ""
         SystemStatus(
             hasRoot = hasRoot,
             zygiskModuleActive = moduleActive,
             xposedModuleActive = XposedStatus.isModuleActive(),
-            picoOsVersion = picoVer.ifEmpty { android.os.Build.DISPLAY }
+            picoOsVersion = picoVer.ifEmpty { android.os.Build.DISPLAY },
+            settingsSyncGeneration = settingsGen
         )
     }
 
@@ -94,39 +174,51 @@ object RootBridge {
     }
 
     suspend fun setBridgeEnabled(context: Context, enabled: Boolean): Boolean = withContext(Dispatchers.IO) {
-        getXposedPrefs(context).edit()
-            .putBoolean(XposedConfigReader.KEY_BRIDGE_DISABLED, !enabled)
-            .commit()
-        val command = if (enabled) {
-            "rm -f $DISABLE_FLAG $LEGACY_DISABLE_FLAG"
-        } else {
-            "mkdir -p $BASE_DIR $LEGACY_BASE_DIR && chmod 1777 $BASE_DIR 2>/dev/null; " +
-                "printf '1\\n' > $DISABLE_FLAG && chown 0:0 $DISABLE_FLAG 2>/dev/null; " +
-                "chmod 0644 $DISABLE_FLAG && printf '1\\n' > $LEGACY_DISABLE_FLAG 2>/dev/null; " +
-                "chcon -R u:object_r:system_file:s0 $BASE_DIR 2>/dev/null || true"
+        val ok = writeMutex.withLock {
+            getXposedPrefs(context).edit()
+                .putBoolean(XposedConfigReader.KEY_BRIDGE_DISABLED, !enabled)
+                .commit()
+            val disabledVal = if (enabled) "0" else "1"
+            val gen = System.currentTimeMillis().toString()
+            val fileCmd = if (enabled) {
+                "rm -f $DISABLE_FLAG $LEGACY_DISABLE_FLAG"
+            } else {
+                "mkdir -p $BASE_DIR $LEGACY_BASE_DIR && chmod 1777 $BASE_DIR 2>/dev/null; " +
+                    "printf '1\\n' > $DISABLE_FLAG.tmp.$$ && chown 0:0 $DISABLE_FLAG.tmp.$$ 2>/dev/null; " +
+                    "chmod 0644 $DISABLE_FLAG.tmp.$$ && mv -f $DISABLE_FLAG.tmp.$$ $DISABLE_FLAG && " +
+                    "printf '1\\n' > $LEGACY_DISABLE_FLAG.tmp.$$ 2>/dev/null && chmod 0644 $LEGACY_DISABLE_FLAG.tmp.$$ 2>/dev/null && " +
+                    "mv -f $LEGACY_DISABLE_FLAG.tmp.$$ $LEGACY_DISABLE_FLAG 2>/dev/null || true; " +
+                    "chcon -R u:object_r:system_file:s0 $BASE_DIR 2>/dev/null || true"
+            }
+            val command = "$fileCmd; rc=$?; " +
+                "settings put global ${ConfigContract.SETTING_DISABLED} $disabledVal >/dev/null 2>&1 || true; " +
+                "settings put global ${ConfigContract.SETTING_GENERATION} ${sh(gen)} >/dev/null 2>&1 || true; " +
+                "exit ${'$'}rc"
+            runSuSilent(command)
         }
-        val (code, _) = runSu(command)
-        if (code == 0) {
+        if (ok) {
             appendLocalLog(
                 context,
                 "INFO",
-                if (enabled) "Bridge GLOBAL ATIVADA (hooks reaplicam no proximo launch)"
-                else "Bridge GLOBAL DESATIVADA (nenhum hook ativo em novos processos)"
+                if (enabled) "GLOBAL Bridge ENABLED (hooks reapply within 400ms / next launch)"
+                else "GLOBAL Bridge DISABLED (active hooks stop within 400ms)"
             )
         }
-        code == 0
+        ok
     }
 
     suspend fun setFileLogEnabled(context: Context, enabled: Boolean): Boolean = withContext(Dispatchers.IO) {
-        getXposedPrefs(context).edit().putBoolean(XposedConfigReader.KEY_FILE_LOG_ENABLED, enabled).apply()
-        val value = if (enabled) "1" else "0"
-        val (code, _) = runSu(
-            "mkdir -p $BASE_DIR $LOGS_DIR && chmod 1777 $BASE_DIR 2>/dev/null && chmod 0777 $LOGS_DIR 2>/dev/null && " +
-                "printf '%s\\n' '$value' > $FILE_LOG_FLAG && chown 0:0 $FILE_LOG_FLAG 2>/dev/null; " +
-                "chmod 0644 $FILE_LOG_FLAG && " +
-                "chcon -R u:object_r:system_file:s0 $BASE_DIR 2>/dev/null || true"
-        )
-        code == 0
+        writeMutex.withLock {
+            getXposedPrefs(context).edit().putBoolean(XposedConfigReader.KEY_FILE_LOG_ENABLED, enabled).apply()
+            val value = if (enabled) "1" else "0"
+            runSuSilent(
+                "mkdir -p $BASE_DIR $LOGS_DIR && chmod 1777 $BASE_DIR 2>/dev/null && chmod 0777 $LOGS_DIR 2>/dev/null && " +
+                    "printf '%s\\n' '$value' > $FILE_LOG_FLAG.tmp.$$ && chown 0:0 $FILE_LOG_FLAG.tmp.$$ 2>/dev/null; " +
+                    "chmod 0644 $FILE_LOG_FLAG.tmp.$$ && mv -f $FILE_LOG_FLAG.tmp.$$ $FILE_LOG_FLAG && " +
+                    "chcon -R u:object_r:system_file:s0 $BASE_DIR 2>/dev/null || true; " +
+                    "settings put global ${ConfigContract.SETTING_FILE_LOG} $value >/dev/null 2>&1 || true"
+            )
+        }
     }
 
     suspend fun appendLocalLog(context: Context, level: String, message: String) = withContext(Dispatchers.IO) {
@@ -155,11 +247,7 @@ object RootBridge {
             }
         }
         if (code != 0 || content.isBlank()) return@withContext emptyMap()
-        return@withContext try {
-            json.decodeFromString<Map<String, PackageConfig>>(content)
-        } catch (_: Exception) {
-            emptyMap()
-        }
+        return@withContext ConfigContract.decodeValidated(content) ?: emptyMap()
     }
 
     suspend fun syncLibDir(context: Context) = withContext(Dispatchers.IO) {
@@ -213,13 +301,17 @@ object RootBridge {
         return null
     }
 
-    suspend fun launchQuestApp(context: Context, packageName: String): String = withContext(Dispatchers.IO) {
+    suspend fun launchQuestApp(
+        context: Context,
+        packageName: String,
+        useVrLaunch: Boolean = true
+    ): String = withContext(Dispatchers.IO) {
         val pm = context.packageManager
         val componentName = resolveLauncherComponent(pm, packageName)
 
         if (componentName == null) {
-            appendLocalLog(context, "ERROR", "Nenhuma Activity encontrada para $packageName")
-            return@withContext "Activity não encontrada"
+            appendLocalLog(context, "ERROR", "No Activity found for $packageName")
+            return@withContext "Activity not found"
         }
 
         val abiInfo = try {
@@ -240,16 +332,22 @@ object RootBridge {
         } catch (_: Exception) {
             "ABI=unknown"
         }
-        appendLocalLog(context, "INFO", "Launch $packageName ($abiInfo)")
 
-        val (code, out) = runSu(
+        val launchCmd = if (useVrLaunch) {
+            appendLocalLog(context, "INFO", "Launch $packageName ($abiInfo)")
             "am force-stop ${sh(packageName)} && sleep 0.2 && " +
                 "(am start --display 0 --user 0 --activity-clear-task -W -a android.intent.action.MAIN -c com.oculus.intent.category.VR -n ${sh(componentName)} " +
                 "|| am start --display 0 --user 0 --activity-clear-task -W -n ${sh(componentName)})"
-        )
+        } else {
+            appendLocalLog(context, "INFO", "Launch $packageName (mode=NORMAL/2D, bridge/app OFF, $abiInfo)")
+            "am force-stop ${sh(packageName)} && sleep 0.2 && " +
+                "am start --user 0 --activity-clear-task -W -n ${sh(componentName)}"
+        }
+
+        val (code, out) = runSu(launchCmd)
         appendLocalLog(context, if (code == 0) "INFO" else "ERROR", "am start $componentName -> rc=$code $out")
         dumpLogcatToFile(packageName)
-        if (code == 0) "Iniciado: $componentName" else "Erro ($code): $out"
+        if (code == 0) "Launched: $componentName" else "Error ($code): $out"
     }
 
     private fun dumpLogcatToFile(focusPkg: String? = null) {
@@ -267,52 +365,89 @@ object RootBridge {
     }
 
     fun syncXposedPrefs(context: Context, configs: Map<String, PackageConfig>) {
-        val sanitized = configs.filterValues { it.enabled }.filterKeys { isValidPackageName(it) }
-        val serialized = json.encodeToString(sanitized)
+        val sanitized = ConfigContract.sanitizeEnabled(configs)
+        val serialized = ConfigContract.encodeCompact(sanitized)
         getXposedPrefs(context).edit()
             .putString(XposedConfigReader.KEY_CONFIGS_JSON, serialized)
             .putStringSet(XposedConfigReader.KEY_ENABLED_PACKAGES, sanitized.keys.toSet())
             .commit()
     }
 
-    suspend fun saveConfigs(context: Context, configs: Map<String, PackageConfig>): Boolean = withContext(Dispatchers.IO) {
-        val enabledOnly = configs.filterValues { it.enabled }
-        val sanitized = enabledOnly.filterKeys { isValidPackageName(it) }
-        val serialized = json.encodeToString(sanitized)
-
-        syncXposedPrefs(context, configs)
-
-        val libDir = context.applicationInfo.nativeLibraryDir ?: ""
-        val escaped = sh(serialized)
-        val escapedLibDir = sh(libDir)
-
-        val overportCmds = StringBuilder()
-        for (pkg in sanitized.keys) {
-            val ovrJson =
-                """{"version":1,"disable_controller_offset":0,"force_passthrough":0,"disable_space_warp":1,"verbose_logging":1}"""
-            val targetDir = "/sdcard/Android/data/$pkg/files"
-            overportCmds.append(
-                "mkdir -p ${sh(targetDir)} && printf '%s' ${sh(ovrJson)} > ${sh("$targetDir/overport.config")} " +
-                    "&& chmod 0644 ${sh("$targetDir/overport.config")}; "
-            )
+    suspend fun syncSettingsMirror(
+        context: Context,
+        configs: Map<String, PackageConfig>,
+        bridgeEnabled: Boolean,
+        fileLogEnabled: Boolean
+    ): Boolean = withContext(Dispatchers.IO) {
+        writeMutex.withLock {
+            val sanitized = ConfigContract.sanitizeEnabled(configs)
+            val compact = ConfigContract.encodeCompact(sanitized)
+            if (compact.toByteArray(Charsets.UTF_8).size > ConfigContract.MAX_CONFIG_BYTES) {
+                return@withLock false
+            }
+            val disabledVal = if (bridgeEnabled) "0" else "1"
+            val fileLogVal = if (fileLogEnabled) "1" else "0"
+            val gen = System.currentTimeMillis().toString()
+            val cmd = "settings put global ${ConfigContract.SETTING_CONFIG} ${sh(compact)} >/dev/null 2>&1 || true; " +
+                "settings put global ${ConfigContract.SETTING_DISABLED} $disabledVal >/dev/null 2>&1 || true; " +
+                "settings put global ${ConfigContract.SETTING_FILE_LOG} $fileLogVal >/dev/null 2>&1 || true; " +
+                "settings put global ${ConfigContract.SETTING_GENERATION} ${sh(gen)} >/dev/null 2>&1 || true"
+            runSuSilent(cmd)
         }
+    }
 
-        val cmd = """
-            mkdir -p $BASE_DIR $LOGS_DIR $LEGACY_BASE_DIR &&
-            chmod 1777 $BASE_DIR 2>/dev/null;
-            chmod 0777 $LOGS_DIR 2>/dev/null;
-            printf '%s' $escaped > $CONFIG_FILE &&
-            printf '%s' $escaped > $LEGACY_CONFIG_FILE &&
-            printf '%s' $escapedLibDir > $BASE_DIR/lib_dir.txt &&
-            chown 0:0 $CONFIG_FILE $BASE_DIR/lib_dir.txt 2>/dev/null;
-            chmod 0644 $CONFIG_FILE $BASE_DIR/lib_dir.txt &&
-            chmod 0644 $LEGACY_CONFIG_FILE &&
-            chcon -R u:object_r:system_file:s0 $BASE_DIR 2>/dev/null;
-            chmod 0644 /data/data/com.picoquest.bridge/shared_prefs/${XposedConfigReader.PREFS_NAME}.xml 2>/dev/null || true;
-            $overportCmds
-        """.trimIndent()
-        val (code, _) = runSu(cmd)
-        code == 0
+    suspend fun saveConfigs(context: Context, configs: Map<String, PackageConfig>): Boolean = withContext(Dispatchers.IO) {
+        writeMutex.withLock {
+            val sanitized = ConfigContract.sanitizeEnabled(configs)
+            val pretty = ConfigContract.encodePretty(sanitized)
+            val compact = ConfigContract.encodeCompact(sanitized)
+            if (compact.toByteArray(Charsets.UTF_8).size > ConfigContract.MAX_CONFIG_BYTES) {
+                return@withLock false
+            }
+
+            syncXposedPrefs(context, sanitized)
+
+            val libDir = context.applicationInfo.nativeLibraryDir ?: ""
+            val escapedPretty = sh(pretty)
+            val escapedLibDir = sh(libDir)
+            val gen = System.currentTimeMillis().toString()
+
+            val overportCmds = StringBuilder()
+            for (pkg in sanitized.keys) {
+                val ovrJson =
+                    """{"version":1,"disable_controller_offset":0,"force_passthrough":0,"disable_space_warp":1,"verbose_logging":1}"""
+                val targetDir = "/sdcard/Android/data/$pkg/files"
+                overportCmds.append(
+                    "mkdir -p ${sh(targetDir)} && printf '%s' ${sh(ovrJson)} > ${sh("$targetDir/overport.config")} " +
+                        "&& chmod 0644 ${sh("$targetDir/overport.config")}; "
+                )
+            }
+
+            val cmd = """
+                mkdir -p $BASE_DIR $LOGS_DIR $LEGACY_BASE_DIR &&
+                chmod 1777 $BASE_DIR 2>/dev/null;
+                chmod 0777 $LOGS_DIR 2>/dev/null;
+                printf '%s' $escapedPretty > $CONFIG_FILE.tmp.$$ &&
+                chown 0:0 $CONFIG_FILE.tmp.$$ 2>/dev/null;
+                chmod 0644 $CONFIG_FILE.tmp.$$ &&
+                mv -f $CONFIG_FILE.tmp.$$ $CONFIG_FILE
+                rc=$?
+                printf '%s' $escapedPretty > $LEGACY_CONFIG_FILE.tmp.$$ 2>/dev/null &&
+                chmod 0644 $LEGACY_CONFIG_FILE.tmp.$$ 2>/dev/null &&
+                mv -f $LEGACY_CONFIG_FILE.tmp.$$ $LEGACY_CONFIG_FILE 2>/dev/null || true
+                printf '%s' $escapedLibDir > $BASE_DIR/lib_dir.txt.tmp.$$ 2>/dev/null &&
+                chown 0:0 $BASE_DIR/lib_dir.txt.tmp.$$ 2>/dev/null;
+                chmod 0644 $BASE_DIR/lib_dir.txt.tmp.$$ 2>/dev/null &&
+                mv -f $BASE_DIR/lib_dir.txt.tmp.$$ $BASE_DIR/lib_dir.txt 2>/dev/null || true
+                chcon -R u:object_r:system_file:s0 $BASE_DIR 2>/dev/null || true
+                chmod 0644 /data/data/com.picoquest.bridge/shared_prefs/${XposedConfigReader.PREFS_NAME}.xml 2>/dev/null || true
+                settings put global ${ConfigContract.SETTING_CONFIG} ${sh(compact)} >/dev/null 2>&1 || true
+                settings put global ${ConfigContract.SETTING_GENERATION} ${sh(gen)} >/dev/null 2>&1 || true
+                $overportCmds
+                exit ${'$'}rc
+            """.trimIndent()
+            runSuSilent(cmd)
+        }
     }
 
     suspend fun loadInstalledApps(context: Context, configs: Map<String, PackageConfig>): List<AppEntry> =
@@ -409,6 +544,11 @@ object RootBridge {
                 raw = line
             )
         }.reversed()
+    }
+
+    suspend fun forceStopPackage(packageName: String): Boolean = withContext(Dispatchers.IO) {
+        if (!isValidPackageName(packageName)) return@withContext false
+        runSuSilent("am force-stop ${sh(packageName)}")
     }
 
     suspend fun clearLogs(context: Context): Boolean = withContext(Dispatchers.IO) {

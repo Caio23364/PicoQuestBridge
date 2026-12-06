@@ -16,6 +16,7 @@ import com.picoquest.bridge.data.AppEntry
 import com.picoquest.bridge.data.PackageConfig
 import com.picoquest.bridge.data.RootBridge
 import com.picoquest.bridge.data.SystemStatus
+import com.picoquest.bridge.ui.PicoHaptics
 import com.picoquest.bridge.ui.screens.AppListScreen
 import com.picoquest.bridge.ui.screens.DiagnosticsScreen
 import com.picoquest.bridge.ui.screens.GameConfigSheet
@@ -61,13 +62,14 @@ fun PicoQuestBridgeApp(onLaunchPackage: (String) -> Unit) {
         RootBridge.syncXposedPrefs(context, loadedConfigs)
         fileLogEnabled = RootBridge.isFileLogEnabled()
         bridgeEnabled = RootBridge.isBridgeEnabled()
+        RootBridge.syncSettingsMirror(context, loadedConfigs, bridgeEnabled, fileLogEnabled)
         apps = RootBridge.loadInstalledApps(context, loadedConfigs)
         systemStatus = RootBridge.getSystemStatus()
         logs = RootBridge.readLogs()
         RootBridge.appendLocalLog(
             context,
             "INFO",
-            "Manager aberto (root=${systemStatus.hasRoot}, zygisk=${systemStatus.zygiskModuleActive}, vector=${systemStatus.xposedModuleActive})"
+            "Manager opened (root=${systemStatus.hasRoot}, zygisk=${systemStatus.zygiskModuleActive}, vector=${systemStatus.xposedModuleActive})"
         )
         isLoading = false
     }
@@ -145,15 +147,21 @@ fun PicoQuestBridgeApp(onLaunchPackage: (String) -> Unit) {
                     isLoading = isLoading,
                     bridgeEnabled = bridgeEnabled,
                     onToggleBridge = { enabled ->
+                        PicoHaptics.toggle(enabled)
                         bridgeEnabled = enabled
                         scope.launch {
                             if (!RootBridge.setBridgeEnabled(context, enabled)) {
                                 bridgeEnabled = !enabled
+                            } else if (!enabled) {
+                                configs.filterValues { it.enabled }.keys.forEach { pkg ->
+                                    RootBridge.forceStopPackage(pkg)
+                                }
                             }
                             logs = RootBridge.readLogs()
                         }
                     },
                     onToggleApp = { app, enabled ->
+                        PicoHaptics.toggle(enabled)
                         val updatedCfg = app.config.copy(enabled = enabled)
                         val newConfigs = configs.toMutableMap().apply { put(app.packageName, updatedCfg) }
                         configs = newConfigs
@@ -162,18 +170,26 @@ fun PicoQuestBridgeApp(onLaunchPackage: (String) -> Unit) {
                         }
                         scope.launch {
                             RootBridge.saveConfigs(context, newConfigs)
+                            if (!enabled) {
+                                RootBridge.forceStopPackage(app.packageName)
+                            }
                             RootBridge.appendLocalLog(
                                 context,
                                 "INFO",
-                                "Bridge ${if (enabled) "ATIVADO" else "DESATIVADO"} para ${app.packageName} (spoof=${updatedCfg.spoofProfile.name})"
+                                "Bridge ${if (enabled) "ENABLED" else "DISABLED"} for ${app.packageName} (spoof=${updatedCfg.spoofProfile.name})"
                             )
                         }
                     },
                     onOpenConfig = { editingApp = it },
                     onLaunchApp = { app ->
+                        PicoHaptics.click()
                         scope.launch {
                             RootBridge.saveConfigs(context, configs)
-                            RootBridge.launchQuestApp(context, app.packageName)
+                            RootBridge.launchQuestApp(
+                                context,
+                                app.packageName,
+                                useVrLaunch = bridgeEnabled && app.config.enabled
+                            )
                         }
                     }
                 )
@@ -187,7 +203,7 @@ fun PicoQuestBridgeApp(onLaunchPackage: (String) -> Unit) {
                         scope.launch {
                             RootBridge.setFileLogEnabled(context, enabled)
                             if (enabled) {
-                                RootBridge.appendLocalLog(context, "INFO", "Gravação em .txt local ATIVADA")
+                                RootBridge.appendLocalLog(context, "INFO", "Local .txt logging ENABLED")
                                 logs = RootBridge.readLogs()
                             }
                         }
@@ -215,6 +231,7 @@ fun PicoQuestBridgeApp(onLaunchPackage: (String) -> Unit) {
             app = app,
             onDismiss = { editingApp = null },
             onSave = { newCfg ->
+                PicoHaptics.click()
                 val newConfigs = configs.toMutableMap().apply { put(app.packageName, newCfg) }
                 configs = newConfigs
                 apps = apps.map {
@@ -226,7 +243,7 @@ fun PicoQuestBridgeApp(onLaunchPackage: (String) -> Unit) {
                     RootBridge.appendLocalLog(
                         context,
                         "INFO",
-                        "Config salva para ${app.packageName}: spoof=${newCfg.spoofProfile.name}, hz=${newCfg.targetRefreshRate}"
+                        "Config saved for ${app.packageName}: spoof=${newCfg.spoofProfile.name}, hz=${newCfg.targetRefreshRate}"
                     )
                 }
             }

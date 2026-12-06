@@ -8,16 +8,23 @@ READELF_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
 BUILD_NATIVE="$ROOT_DIR/native/build"
 JNI_LIBS_DIR="$ROOT_DIR/app/src/main/jniLibs/arm64-v8a"
 STAGE_DIR="$ROOT_DIR/dist/stage"
-VERSION="0.0.9"
+VERSION_FILE="$ROOT_DIR/build.version"
+if [ -f "$VERSION_FILE" ]; then
+  VERSION="$(tr -d '[:space:]' < "$VERSION_FILE")"
+else
+  VERSION="0.0.17"
+fi
 OUT_ZIP="$ROOT_DIR/PicoQuestBridge-v${VERSION}.zip"
 
-OVRPORT_VERSION="${OVRPORT_VERSION:-3.3.0}"
+OVRPORT_VERSION="${OVRPORT_VERSION:-3.4.3-aa54c3f}"
 OVRPORT_CACHE="$ROOT_DIR/.ovrport-cache"
 OVRPORT_LIBS="${OVRPORT_LIBS:-}"
 
 if [ -z "$OVRPORT_LIBS" ]; then
   for refroot in "$ROOT_DIR/refs" "$ROOT_DIR/../_refs"; do
-    for cand in "$refroot/ovrport-libs/$OVRPORT_VERSION/lib/arm64-v8a" \
+    for cand in "$refroot/ovrport-libs/ex-$OVRPORT_VERSION/lib/arm64-v8a" \
+                "$refroot/ovrport-libs/$OVRPORT_VERSION/lib/arm64-v8a" \
+                "$refroot/ovrport-libs/extracted-3.4.2/lib/arm64-v8a" \
                 "$refroot/ovrport-libs/extracted/lib/arm64-v8a"; do
       if [ -d "$cand" ]; then
         OVRPORT_LIBS="$cand"
@@ -31,18 +38,18 @@ if [ -z "$OVRPORT_LIBS" ]; then
   OVRPORT_LIBS="$OVRPORT_CACHE/$OVRPORT_VERSION/lib/arm64-v8a"
   if [ ! -d "$OVRPORT_LIBS" ]; then
     OVRPORT_URL="https://files.crx.moe/ovrport/tracker/releases/download/${OVRPORT_VERSION}/libraries.zip"
-    echo "=== Baixando libs OVRPort $OVRPORT_VERSION de $OVRPORT_URL ==="
+    echo "=== Downloading OVRPort $OVRPORT_VERSION libs from $OVRPORT_URL ==="
     mkdir -p "$OVRPORT_CACHE"
     curl -fsSL "$OVRPORT_URL" -o "$OVRPORT_CACHE/libraries-$OVRPORT_VERSION.zip"
     unzip -oq "$OVRPORT_CACHE/libraries-$OVRPORT_VERSION.zip" -d "$OVRPORT_CACHE/$OVRPORT_VERSION"
   fi
 fi
 if [ ! -d "$OVRPORT_LIBS" ]; then
-  echo "ERRO: libs OVRPort não encontradas em $OVRPORT_LIBS (defina OVRPORT_LIBS)"
+  echo "ERROR: OVRPort libs not found in $OVRPORT_LIBS (set OVRPORT_LIBS)"
   exit 1
 fi
 
-echo "=== [1/4] Compilando bibliotecas nativas (arm64-v8a) ==="
+echo "=== [1/4] Building native libraries (arm64-v8a) ==="
 cmake -S "$ROOT_DIR/native" \
   -B "$BUILD_NATIVE" \
   -G Ninja \
@@ -52,13 +59,13 @@ cmake -S "$ROOT_DIR/native" \
   -DCMAKE_BUILD_TYPE=Release
 cmake --build "$BUILD_NATIVE" -j"$(nproc)"
 
-echo "=== [2/4] Verificando símbolos indefinidos (nm -D -u) ==="
+echo "=== [2/4] Checking undefined symbols (nm -D -u) ==="
 for lib in libzygisk_pico_quest.so libpico_vrapi_shim.so; do
   echo "--- $lib ---"
   "$NM_BIN" -D -u "$BUILD_NATIVE/$lib" | head -n 20 || true
 done
 
-echo "=== [3/4] Preparando shims OVRPort 3.3.0 + PicoXR (corrigindo SONAMEs) e compilando APK ==="
+echo "=== [3/4] Staging OVRPort $OVRPORT_VERSION + PicoXR shims (patching SONAMEs) and building APK ==="
 rm -rf "$JNI_LIBS_DIR"
 mkdir -p "$JNI_LIBS_DIR"
 
@@ -95,7 +102,7 @@ python3 "$ROOT_DIR/tools/build_helpers.py" "$ROOT_DIR/tools/helpers_src" "$HELPE
 cp "$ROOT_DIR/native/vrapi_shim/libpxr_api.so" "$JNI_LIBS_DIR/libpqb_pxr_api.so"
 python3 "$ROOT_DIR/tools/patch_soname.py" "$JNI_LIBS_DIR/libpqb_pxr_api.so" libpqb_pxr_api.so
 
-echo "--- Validando SONAME único de cada biblioteca em jniLibs ---"
+echo "--- Validating unique SONAME for each library in jniLibs ---"
 for f in "$JNI_LIBS_DIR"/*.so; do
   echo "$(basename "$f"): $("$READELF_BIN" -d "$f" | grep SONAME | tr -s ' ')"
 done
@@ -105,11 +112,11 @@ gradle assembleRelease
 
 APK_PATH="$ROOT_DIR/app/build/outputs/apk/release/app-release.apk"
 if [ ! -f "$APK_PATH" ]; then
-  echo "ERRO: APK não encontrado em $APK_PATH"
+  echo "ERROR: APK not found at $APK_PATH"
   exit 1
 fi
 
-echo "=== [4/4] Empacotando módulo Magisk/KernelSU com overlay /system/lib64 (+ zygisk) ==="
+echo "=== [4/4] Packing Magisk/KernelSU module with /system/lib64 overlay (+ zygisk) ==="
 rm -rf "$STAGE_DIR" "$OUT_ZIP"
 mkdir -p "$STAGE_DIR/zygisk" "$STAGE_DIR/system/lib64" "$STAGE_DIR/system/framework" "$STAGE_DIR/system/etc"
 
@@ -126,4 +133,4 @@ chmod 0644 "$STAGE_DIR/system/framework/pico_quest_helpers.dex"
 cd "$STAGE_DIR"
 zip -r9 "$OUT_ZIP" .
 
-echo "=== Concluído: $OUT_ZIP e $ROOT_DIR/PicoQuestBridge-v${VERSION}.apk ==="
+echo "=== Done: $OUT_ZIP and $ROOT_DIR/PicoQuestBridge-v${VERSION}.apk ==="

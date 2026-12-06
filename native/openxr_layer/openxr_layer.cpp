@@ -1,13 +1,20 @@
 #include "openxr_hooks.hpp"
+#include "controller_mesh.hpp"
+#include "vk_overlay.hpp"
 #include "logger.hpp"
 
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <dlfcn.h>
-#include <link.h>
+#include <jni.h>
 #include <mutex>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace pqb {
 
@@ -17,19 +24,30 @@ constexpr const char* TAG = "OpenXRHooks";
 
 using XrResult = int32_t;
 using XrInstance = uint64_t;
+using XrSession = uint64_t;
 using XrSpace = uint64_t;
+using XrAction = uint64_t;
+using XrActionSet = uint64_t;
 using XrPath = uint64_t;
 using XrTime = int64_t;
 using XrStructureType = int32_t;
+using XrSessionState = int32_t;
 using XrSpaceLocationFlags = uint64_t;
+using XrBool32 = uint32_t;
 
 constexpr XrResult XR_SUCCESS = 0;
-constexpr XrResult XR_ERROR_FUNCTION_UNSUPPORTED = -7;
+constexpr XrResult XR_EVENT_UNAVAILABLE = 4;
 constexpr XrResult XR_ERROR_VALIDATION_FAILURE = -1;
+constexpr XrResult XR_ERROR_FUNCTION_UNSUPPORTED = -7;
+
+constexpr XrStructureType XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED = 18;
+constexpr XrStructureType XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED = 52;
+constexpr XrSessionState XR_SESSION_STATE_FOCUSED = 5;
 
 constexpr XrSpaceLocationFlags XR_SPACE_LOCATION_ORIENTATION_VALID_BIT = 0x00000001ULL;
 constexpr XrSpaceLocationFlags XR_SPACE_LOCATION_POSITION_VALID_BIT = 0x00000002ULL;
 
+struct XrVector2f { float x, y; };
 struct XrVector3f { float x, y, z; };
 struct XrQuaternionf { float x, y, z, w; };
 
@@ -58,28 +76,236 @@ struct XrInteractionProfileSuggestedBinding {
     const XrActionSuggestedBinding* suggestedBindings;
 };
 
+struct XrInteractionProfileState {
+    XrStructureType type;
+    void* next;
+    XrPath interactionProfile;
+};
+
+struct XrActionSpaceCreateInfo {
+    XrStructureType type;
+    const void* next;
+    XrAction action;
+    XrPath subactionPath;
+    XrPosef poseInActionSpace;
+};
+
+struct XrSessionActionSetsAttachInfo {
+    XrStructureType type;
+    const void* next;
+    uint32_t countActionSets;
+    const XrActionSet* actionSets;
+};
+
+struct XrEventDataBuffer {
+    XrStructureType type;
+    const void* next;
+    uint8_t varying[4000];
+};
+
+struct XrEventDataSessionStateChanged {
+    XrStructureType type;
+    const void* next;
+    XrSession session;
+    XrSessionState state;
+    XrTime time;
+};
+
+struct XrEventDataInteractionProfileChanged {
+    XrStructureType type;
+    const void* next;
+    XrSession session;
+};
+
+struct XrActionsSyncInfo {
+    XrStructureType type;
+    const void* next;
+    uint32_t countActiveActionSets;
+    const void* activeActionSets;
+};
+
+struct XrActionStateGetInfo {
+    XrStructureType type;
+    const void* next;
+    XrAction action;
+    XrPath subactionPath;
+};
+
+struct XrActionStatePose {
+    XrStructureType type;
+    void* next;
+    XrBool32 isActive;
+};
+
+struct XrActionStateBoolean {
+    XrStructureType type;
+    void* next;
+    XrBool32 currentState;
+    XrBool32 changedSinceLastSync;
+    XrTime lastChangeTime;
+    XrBool32 isActive;
+};
+
+struct XrActionStateFloat {
+    XrStructureType type;
+    void* next;
+    float currentState;
+    XrBool32 changedSinceLastSync;
+    XrTime lastChangeTime;
+    XrBool32 isActive;
+};
+
+struct XrActionStateVector2f {
+    XrStructureType type;
+    void* next;
+    XrVector2f currentState;
+    XrBool32 changedSinceLastSync;
+    XrTime lastChangeTime;
+    XrBool32 isActive;
+};
+
+using PFN_xrVoidFunction = void (*)(void);
+using PFN_xrGetInstanceProcAddr = XrResult (*)(XrInstance, const char*, PFN_xrVoidFunction*);
+using PFN_xrCreateInstance = XrResult (*)(const void*, XrInstance*);
+using PFN_xrDestroyInstance = XrResult (*)(XrInstance);
 using PFN_xrPathToString = XrResult (*)(XrInstance, XrPath, uint32_t, uint32_t*, char*);
 using PFN_xrStringToPath = XrResult (*)(XrInstance, const char*, XrPath*);
 using PFN_xrSuggestInteractionProfileBindings =
     XrResult (*)(XrInstance, const XrInteractionProfileSuggestedBinding*);
+using PFN_xrGetCurrentInteractionProfile =
+    XrResult (*)(XrSession, XrPath, XrInteractionProfileState*);
+using PFN_xrCreateActionSpace =
+    XrResult (*)(XrSession, const XrActionSpaceCreateInfo*, XrSpace*);
+using PFN_xrDestroySpace = XrResult (*)(XrSpace);
 using PFN_xrLocateSpace = XrResult (*)(XrSpace, XrSpace, XrTime, XrSpaceLocation*);
+using PFN_xrAttachSessionActionSets =
+    XrResult (*)(XrSession, const XrSessionActionSetsAttachInfo*);
+using PFN_xrPollEvent = XrResult (*)(XrInstance, XrEventDataBuffer*);
+using PFN_xrSyncActions = XrResult (*)(XrSession, const XrActionsSyncInfo*);
+using PFN_xrGetActionStatePose =
+    XrResult (*)(XrSession, const XrActionStateGetInfo*, XrActionStatePose*);
+using PFN_xrGetActionStateBoolean =
+    XrResult (*)(XrSession, const XrActionStateGetInfo*, XrActionStateBoolean*);
+using PFN_xrGetActionStateFloat =
+    XrResult (*)(XrSession, const XrActionStateGetInfo*, XrActionStateFloat*);
+using PFN_xrGetActionStateVector2f =
+    XrResult (*)(XrSession, const XrActionStateGetInfo*, XrActionStateVector2f*);
 
-constexpr const char* kLoaderSoname = "libopenxr_loader.so";
-constexpr const char* kOculusProfilePath = "/interaction_profiles/oculus/touch_controller";
-constexpr uint32_t kMaxRemappedBindings = 64;
+constexpr const char* kOculusTouchProfile = "/interaction_profiles/oculus/touch_controller";
+constexpr const char* kPicoNeo3Profile = "/interaction_profiles/bytedance/pico_neo3_controller";
+constexpr const char* kPico4Profile = "/interaction_profiles/bytedance/pico4_controller";
+constexpr const char* kPico4sProfile = "/interaction_profiles/bytedance/pico4s_controller";
+constexpr const char* kPicoLegacyNeo3Profile = "/interaction_profiles/pico/neo3_controller";
 
 std::atomic<int32_t> g_pitch_milli{0};
 std::atomic<int32_t> g_yaw_milli{0};
 std::atomic<int32_t> g_pos_y_micro{0};
 std::atomic<int32_t> g_pos_z_micro{0};
 std::atomic<bool> g_swap_grip_trigger{false};
+std::atomic<int> g_controller_render_mode{0};
+
+std::atomic<bool> g_remap_swap_hands{false};
+std::atomic<bool> g_remap_swap_sticks{false};
+std::atomic<bool> g_remap_invert_y{false};
+std::atomic<bool> g_remap_bridge_touch{false};
+std::atomic<int> g_remap_trigger_src{0};
+std::atomic<int> g_remap_grip_src{0};
+std::atomic<int> g_remap_primary_ax_src{0};
+std::atomic<int> g_remap_secondary_by_src{0};
+std::atomic<int> g_remap_stick_click_src{0};
+std::atomic<int> g_remap_menu_src{0};
+
+std::atomic<JavaVM*> g_java_vm{nullptr};
+std::mutex g_jni_bridge_mutex;
+jclass g_input_bridge_cls = nullptr;
+jmethodID g_input_bridge_on_trigger = nullptr;
+jmethodID g_input_bridge_on_key = nullptr;
+bool g_input_bridge_lookup_done = false;
+
+std::atomic<bool> g_bridge_trigger_down{false};
+std::atomic<bool> g_bridge_secondary_down{false};
+std::atomic<int> g_bridge_stick_mask{0}; // bit0=up, bit1=down, bit2=left, bit3=right
+
+using PFN_xrEndFrame = XrResult (*)(XrSession, const void*);
+using PFN_xrCreateSession = XrResult (*)(XrInstance, const void*, XrSession*);
+using PFN_xrDestroySession = XrResult (*)(XrSession);
+using PFN_xrEnumerateInstanceExtensionProperties = XrResult (*)(const char*, uint32_t, uint32_t*, void*);
+std::atomic<PFN_xrEndFrame> g_orig_end_frame{nullptr};
+std::atomic<PFN_xrCreateSession> g_orig_create_session{nullptr};
+std::atomic<PFN_xrDestroySession> g_orig_destroy_session{nullptr};
+std::atomic<PFN_xrEnumerateInstanceExtensionProperties> g_orig_enumerate_exts{nullptr};
+std::atomic<uint64_t> g_end_frame_count{0};
+
+std::mutex g_overlay_pose_mutex;
+OverlayPose g_left_overlay_pose{};
+OverlayPose g_right_overlay_pose{};
+XrSpace g_overlay_base_space = 0;
+XrSpace g_left_action_space = 0;
+XrSpace g_right_action_space = 0;
+XrSpace g_left_aim_space = 0;
+XrSpace g_right_aim_space = 0;
+
+std::mutex g_action_meta_mutex;
+std::unordered_set<uint64_t> g_aim_actions;
+std::unordered_set<uint64_t> g_trigger_actions;
+std::unordered_set<uint64_t> g_primary_actions;
+std::unordered_set<uint64_t> g_secondary_actions;
+
+XrPath g_fb_left_model_path = 0;
+XrPath g_fb_right_model_path = 0;
+std::mutex g_fb_glb_mutex;
+std::vector<uint8_t> g_fb_glb_left;
+std::vector<uint8_t> g_fb_glb_right;
 std::atomic<bool> g_hooks_installed{false};
 
-std::mutex g_hook_mutex;
-PFN_xrSuggestInteractionProfileBindings g_prev_suggest = nullptr;
-PFN_xrLocateSpace g_prev_locate = nullptr;
+std::atomic<PFN_xrGetInstanceProcAddr> g_orig_get_proc_addr{nullptr};
+std::atomic<PFN_xrCreateInstance> g_orig_create_instance{nullptr};
+std::atomic<PFN_xrDestroyInstance> g_orig_destroy_instance{nullptr};
+std::atomic<PFN_xrSuggestInteractionProfileBindings> g_orig_suggest{nullptr};
+std::atomic<PFN_xrGetCurrentInteractionProfile> g_orig_get_current_profile{nullptr};
+std::atomic<PFN_xrCreateActionSpace> g_orig_create_action_space{nullptr};
+std::atomic<PFN_xrDestroySpace> g_orig_destroy_space{nullptr};
+std::atomic<PFN_xrLocateSpace> g_orig_locate_space{nullptr};
+std::atomic<PFN_xrAttachSessionActionSets> g_orig_attach_action_sets{nullptr};
+std::atomic<PFN_xrPollEvent> g_orig_poll_event{nullptr};
+std::atomic<PFN_xrSyncActions> g_orig_sync_actions{nullptr};
+std::atomic<PFN_xrGetActionStatePose> g_orig_get_state_pose{nullptr};
+std::atomic<PFN_xrGetActionStateBoolean> g_orig_get_state_bool{nullptr};
+std::atomic<PFN_xrGetActionStateFloat> g_orig_get_state_float{nullptr};
+std::atomic<PFN_xrGetActionStateVector2f> g_orig_get_state_vec2{nullptr};
+
+std::atomic<uint32_t> g_log_sync_count{0};
+std::atomic<uint32_t> g_log_pose_state_count{0};
+std::atomic<uint32_t> g_log_locate_count{0};
+std::atomic<uint32_t> g_log_locate_valid_count{0};
+std::atomic<uint32_t> g_log_bool_count{0};
+std::atomic<uint32_t> g_log_float_count{0};
+std::atomic<uint32_t> g_log_vec2_count{0};
+std::atomic<uint32_t> g_log_event_count{0};
+
+std::mutex g_state_mutex;
+void* g_loader_handle = nullptr;
+XrInstance g_active_instance = 0;
+XrInstance g_paths_instance = 0;
 PFN_xrPathToString g_path_to_string = nullptr;
 PFN_xrStringToPath g_string_to_path = nullptr;
+
+XrPath g_oculus_touch_path = 0;
+XrPath g_pico_neo3_path = 0;
+XrPath g_pico4_path = 0;
+XrPath g_pico4s_path = 0;
+XrPath g_pico_legacy_neo3_path = 0;
+
+XrPath g_suggested_quest_profile = 0;
+XrSession g_attached_session = 0;
+bool g_session_focused = false;
+bool g_runtime_emitted_profile_event = false;
+bool g_synth_profile_event_pending = false;
+std::unordered_set<uint64_t> g_logged_profile_rewrites;
+
+std::mutex g_spaces_mutex;
+// value: 0 = unknown, 1 = left hand, 2 = right hand
+std::unordered_map<XrSpace, int> g_action_spaces;
 
 float read_milli(const std::atomic<int32_t>& slot) {
     return static_cast<float>(slot.load(std::memory_order_relaxed)) / 1000.0f;
@@ -107,142 +333,1352 @@ XrQuaternionf mul_quat(const XrQuaternionf& a, const XrQuaternionf& b) {
     };
 }
 
+void reset_instance_state_locked() {
+    g_active_instance = 0;
+    g_paths_instance = 0;
+    g_path_to_string = nullptr;
+    g_string_to_path = nullptr;
+    g_oculus_touch_path = 0;
+    g_pico_neo3_path = 0;
+    g_pico4_path = 0;
+    g_pico4s_path = 0;
+    g_pico_legacy_neo3_path = 0;
+    g_suggested_quest_profile = 0;
+    g_attached_session = 0;
+    g_session_focused = false;
+    g_runtime_emitted_profile_event = false;
+    g_synth_profile_event_pending = false;
+    g_logged_profile_rewrites.clear();
+    g_log_sync_count.store(0, std::memory_order_relaxed);
+    g_log_pose_state_count.store(0, std::memory_order_relaxed);
+    g_log_locate_count.store(0, std::memory_order_relaxed);
+    g_log_locate_valid_count.store(0, std::memory_order_relaxed);
+    g_log_bool_count.store(0, std::memory_order_relaxed);
+    g_log_float_count.store(0, std::memory_order_relaxed);
+    g_log_vec2_count.store(0, std::memory_order_relaxed);
+    g_log_event_count.store(0, std::memory_order_relaxed);
+
+    g_fb_left_model_path = 0;
+    g_fb_right_model_path = 0;
+    {
+        std::lock_guard<std::mutex> flock(g_fb_glb_mutex);
+        g_fb_glb_left.clear();
+        g_fb_glb_left.shrink_to_fit();
+        g_fb_glb_right.clear();
+        g_fb_glb_right.shrink_to_fit();
+    }
+    {
+        std::lock_guard<std::mutex> olock(g_overlay_pose_mutex);
+        g_left_overlay_pose = OverlayPose{};
+        g_right_overlay_pose = OverlayPose{};
+        g_overlay_base_space = 0;
+        g_left_action_space = 0;
+        g_right_action_space = 0;
+        g_left_aim_space = 0;
+        g_right_aim_space = 0;
+    }
+    {
+        std::lock_guard<std::mutex> mlock(g_action_meta_mutex);
+        g_aim_actions.clear();
+        g_trigger_actions.clear();
+        g_primary_actions.clear();
+        g_secondary_actions.clear();
+    }
+    g_bridge_trigger_down.store(false, std::memory_order_relaxed);
+    g_bridge_secondary_down.store(false, std::memory_order_relaxed);
+    g_bridge_stick_mask.store(0, std::memory_order_relaxed);
+
+    std::lock_guard<std::mutex> slock(g_spaces_mutex);
+    g_action_spaces.clear();
+}
+
+void resolve_path_helpers_locked(XrInstance instance) {
+    if (instance == 0) return;
+    if (g_paths_instance == instance && g_path_to_string && g_string_to_path) return;
+
+    auto orig_gipa = g_orig_get_proc_addr.load(std::memory_order_acquire);
+    PFN_xrVoidFunction fn_p2s = nullptr;
+    PFN_xrVoidFunction fn_s2p = nullptr;
+    if (orig_gipa) {
+        orig_gipa(instance, "xrPathToString", &fn_p2s);
+        orig_gipa(instance, "xrStringToPath", &fn_s2p);
+    }
+    if (!fn_p2s && g_loader_handle) {
+        fn_p2s = reinterpret_cast<PFN_xrVoidFunction>(dlsym(g_loader_handle, "xrPathToString"));
+    }
+    if (!fn_s2p && g_loader_handle) {
+        fn_s2p = reinterpret_cast<PFN_xrVoidFunction>(dlsym(g_loader_handle, "xrStringToPath"));
+    }
+
+    g_path_to_string = reinterpret_cast<PFN_xrPathToString>(fn_p2s);
+    g_string_to_path = reinterpret_cast<PFN_xrStringToPath>(fn_s2p);
+    if (!g_path_to_string || !g_string_to_path) return;
+
+    g_paths_instance = instance;
+    g_oculus_touch_path = 0;
+    g_pico_neo3_path = 0;
+    g_pico4_path = 0;
+    g_pico4s_path = 0;
+    g_pico_legacy_neo3_path = 0;
+
+    g_string_to_path(instance, kOculusTouchProfile, &g_oculus_touch_path);
+    g_string_to_path(instance, kPicoNeo3Profile, &g_pico_neo3_path);
+    g_string_to_path(instance, kPico4Profile, &g_pico4_path);
+    g_string_to_path(instance, kPico4sProfile, &g_pico4s_path);
+    g_string_to_path(instance, kPicoLegacyNeo3Profile, &g_pico_legacy_neo3_path);
+    g_string_to_path(instance, "/model_fb/controller/left", &g_fb_left_model_path);
+    g_string_to_path(instance, "/model_fb/controller/right", &g_fb_right_model_path);
+}
+
+std::string path_to_string(PFN_xrPathToString p2s, XrInstance instance, XrPath path) {
+    if (!p2s || instance == 0 || path == 0) return {};
+    char buf[256] = {};
+    uint32_t out_len = 0;
+    if (p2s(instance, path, sizeof(buf), &out_len, buf) != XR_SUCCESS) {
+        return {};
+    }
+    return std::string(buf);
+}
+
+bool is_quest_touch_profile(const std::string& profile) {
+    return profile == kOculusTouchProfile ||
+           profile == "/interaction_profiles/meta/touch_controller_quest_2" ||
+           profile == "/interaction_profiles/meta/touch_controller_quest_1_rift_s" ||
+           profile == "/interaction_profiles/meta/touch_plus_controller" ||
+           profile == "/interaction_profiles/meta/touch_pro_controller";
+}
+
+bool is_supported_pico_neo3_binding(const std::string& path) {
+    if (path.empty()) return false;
+    // Pico Neo 3 libpxrruntime.so natively supports /thumbrest/touch, /grip_surface/pose,
+    // /palm_ext/pose, /poke_ext/pose, /pinch_ext/pose. Only drop Meta/FB-only paths.
+    if (path.find("_fb") != std::string::npos) return false;
+    if (path.find("/force") != std::string::npos) return false;
+    if (path.find("/thumb_resting_surfaces/") != std::string::npos) return false;
+    if (path.find("/trigger_curl/") != std::string::npos) return false;
+    if (path.find("/trigger_slide/") != std::string::npos) return false;
+    if (path.find("/proximity") != std::string::npos) return false;
+    return true;
+}
+
+bool ensure_input_bridge_jni_locked(JNIEnv* env) {
+    if (g_input_bridge_cls && g_input_bridge_on_trigger && g_input_bridge_on_key) return true;
+    if (g_input_bridge_lookup_done) return false;
+    g_input_bridge_lookup_done = true;
+
+    jclass cls = env->FindClass("com/picoquest/bridge/InputBridge");
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (!cls) {
+        // Resolve via ActivityThread.currentApplication().getClassLoader() (where helper dex is injected)
+        jclass at_cls = env->FindClass("android/app/ActivityThread");
+        if (at_cls) {
+            jmethodID cur_app = env->GetStaticMethodID(at_cls, "currentApplication", "()Landroid/app/Application;");
+            jobject app = cur_app ? env->CallStaticObjectMethod(at_cls, cur_app) : nullptr;
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            if (app) {
+                jclass app_cls = env->GetObjectClass(app);
+                jmethodID get_cl = app_cls ? env->GetMethodID(app_cls, "getClassLoader", "()Ljava/lang/ClassLoader;") : nullptr;
+                jobject cl = get_cl ? env->CallObjectMethod(app, get_cl) : nullptr;
+                if (env->ExceptionCheck()) env->ExceptionClear();
+                if (cl) {
+                    jclass cl_cls = env->GetObjectClass(cl);
+                    jmethodID load_cls = cl_cls ? env->GetMethodID(cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;") : nullptr;
+                    if (load_cls) {
+                        jstring jname = env->NewStringUTF("com.picoquest.bridge.InputBridge");
+                        cls = reinterpret_cast<jclass>(env->CallObjectMethod(cl, load_cls, jname));
+                        if (env->ExceptionCheck()) { env->ExceptionClear(); cls = nullptr; }
+                        env->DeleteLocalRef(jname);
+                    }
+                    if (cl_cls) env->DeleteLocalRef(cl_cls);
+                    env->DeleteLocalRef(cl);
+                }
+                if (app_cls) env->DeleteLocalRef(app_cls);
+                env->DeleteLocalRef(app);
+            }
+            env->DeleteLocalRef(at_cls);
+        }
+    }
+    if (!cls) {
+        PQB_INFO(TAG, "InputBridge class not yet available; will retry lazily");
+        g_input_bridge_lookup_done = false;
+        return false;
+    }
+
+    jmethodID m_trig = env->GetStaticMethodID(cls, "onTrigger", "(Z)V");
+    jmethodID m_key = env->GetStaticMethodID(cls, "onKey", "(IZ)V");
+    if (env->ExceptionCheck() || !m_trig || !m_key) {
+        env->ExceptionClear();
+        env->DeleteLocalRef(cls);
+        return false;
+    }
+
+    g_input_bridge_cls = reinterpret_cast<jclass>(env->NewGlobalRef(cls));
+    g_input_bridge_on_trigger = m_trig;
+    g_input_bridge_on_key = m_key;
+    env->DeleteLocalRef(cls);
+    PQB_HOOK(TAG, "InputBridge JNI attached (OpenXR -> Android Touch/Gamepad bridge ready)");
+    return true;
+}
+
+void call_input_bridge_trigger(bool down) {
+    JavaVM* vm = g_java_vm.load(std::memory_order_acquire);
+    if (!vm) return;
+    JNIEnv* env = nullptr;
+    bool attached = false;
+    if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
+        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) return;
+        attached = true;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_jni_bridge_mutex);
+        if (ensure_input_bridge_jni_locked(env)) {
+            env->CallStaticVoidMethod(g_input_bridge_cls, g_input_bridge_on_trigger, down ? JNI_TRUE : JNI_FALSE);
+            if (env->ExceptionCheck()) env->ExceptionClear();
+        }
+    }
+    if (attached) vm->DetachCurrentThread();
+}
+
+void call_input_bridge_key(int keycode, bool down) {
+    JavaVM* vm = g_java_vm.load(std::memory_order_acquire);
+    if (!vm) return;
+    JNIEnv* env = nullptr;
+    bool attached = false;
+    if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
+        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) return;
+        attached = true;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_jni_bridge_mutex);
+        if (ensure_input_bridge_jni_locked(env)) {
+            env->CallStaticVoidMethod(g_input_bridge_cls, g_input_bridge_on_key, keycode, down ? JNI_TRUE : JNI_FALSE);
+            if (env->ExceptionCheck()) env->ExceptionClear();
+        }
+    }
+    if (attached) vm->DetachCurrentThread();
+}
+
+std::string make_source_subpath(ControllerInputSource src, bool is_left, bool prefer_value) {
+    switch (src) {
+        case ControllerInputSource::TRIGGER:
+            return prefer_value ? "/input/trigger/value" : "/input/trigger/value";
+        case ControllerInputSource::GRIP:
+            return prefer_value ? "/input/squeeze/value" : "/input/squeeze/value";
+        case ControllerInputSource::PRIMARY_AX:
+            return is_left ? "/input/x/click" : "/input/a/click";
+        case ControllerInputSource::SECONDARY_BY:
+            return is_left ? "/input/y/click" : "/input/b/click";
+        case ControllerInputSource::THUMBSTICK_CLICK:
+            return "/input/thumbstick/click";
+        case ControllerInputSource::MENU:
+            return is_left ? "/input/menu/click" : "/input/b/click";
+        case ControllerInputSource::DEFAULT:
+        default:
+            return {};
+    }
+}
+
+std::string apply_input_remap(std::string path) {
+    if (path.empty()) return path;
+
+    const bool swap_hands = g_remap_swap_hands.load(std::memory_order_relaxed);
+    const bool swap_sticks = g_remap_swap_sticks.load(std::memory_order_relaxed);
+    const bool legacy_swap_grip = g_swap_grip_trigger.load(std::memory_order_relaxed);
+    const auto trig_src = static_cast<ControllerInputSource>(g_remap_trigger_src.load(std::memory_order_relaxed));
+    const auto grip_src = static_cast<ControllerInputSource>(g_remap_grip_src.load(std::memory_order_relaxed));
+    const auto ax_src = static_cast<ControllerInputSource>(g_remap_primary_ax_src.load(std::memory_order_relaxed));
+    const auto by_src = static_cast<ControllerInputSource>(g_remap_secondary_by_src.load(std::memory_order_relaxed));
+    const auto sc_src = static_cast<ControllerInputSource>(g_remap_stick_click_src.load(std::memory_order_relaxed));
+    const auto menu_src = static_cast<ControllerInputSource>(g_remap_menu_src.load(std::memory_order_relaxed));
+
+    // 1. Hand swap (mirror left <-> right + face buttons x<->a, y<->b)
+    if (swap_hands) {
+        if (path.rfind("/user/hand/left/", 0) == 0) {
+            path.replace(0, 16, "/user/hand/right/");
+            auto p = path.find("/input/x/");
+            if (p != std::string::npos) path.replace(p, 9, "/input/a/");
+            p = path.find("/input/y/");
+            if (p != std::string::npos) path.replace(p, 9, "/input/b/");
+        } else if (path.rfind("/user/hand/right/", 0) == 0) {
+            path.replace(0, 17, "/user/hand/left/");
+            auto p = path.find("/input/a/");
+            if (p != std::string::npos) path.replace(p, 9, "/input/x/");
+            p = path.find("/input/b/");
+            if (p != std::string::npos) path.replace(p, 9, "/input/y/");
+        }
+    }
+
+    // 2. Thumbstick swap (left <-> right for thumbstick 2D axis)
+    if (swap_sticks && path.find("/input/thumbstick") != std::string::npos &&
+        path.find("/click") == std::string::npos) {
+        if (path.rfind("/user/hand/left/", 0) == 0) {
+            path.replace(0, 16, "/user/hand/right/");
+        } else if (path.rfind("/user/hand/right/", 0) == 0) {
+            path.replace(0, 17, "/user/hand/left/");
+        }
+    }
+
+    const bool is_left = (path.rfind("/user/hand/left/", 0) == 0);
+    const std::string hand_prefix = is_left ? "/user/hand/left" : "/user/hand/right";
+    if (!is_left && path.rfind("/user/hand/right/", 0) != 0) {
+        return path;
+    }
+
+    // 3. Per-button/trigger source remap (falls back to legacy swapGripTrigger)
+    auto effective_trig = trig_src;
+    auto effective_grip = grip_src;
+    if (legacy_swap_grip && effective_trig == ControllerInputSource::DEFAULT &&
+        effective_grip == ControllerInputSource::DEFAULT) {
+        effective_trig = ControllerInputSource::GRIP;
+        effective_grip = ControllerInputSource::TRIGGER;
+    }
+
+    if (path.find("/input/trigger/") != std::string::npos && effective_trig != ControllerInputSource::DEFAULT) {
+        return hand_prefix + make_source_subpath(effective_trig, is_left, true);
+    }
+    if (path.find("/input/squeeze/") != std::string::npos && effective_grip != ControllerInputSource::DEFAULT) {
+        return hand_prefix + make_source_subpath(effective_grip, is_left, true);
+    }
+    if ((path.find("/input/a/click") != std::string::npos || path.find("/input/x/click") != std::string::npos) &&
+        ax_src != ControllerInputSource::DEFAULT) {
+        return hand_prefix + make_source_subpath(ax_src, is_left, false);
+    }
+    if ((path.find("/input/b/click") != std::string::npos || path.find("/input/y/click") != std::string::npos) &&
+        by_src != ControllerInputSource::DEFAULT) {
+        return hand_prefix + make_source_subpath(by_src, is_left, false);
+    }
+    if (path.find("/input/thumbstick/click") != std::string::npos &&
+        sc_src != ControllerInputSource::DEFAULT) {
+        return hand_prefix + make_source_subpath(sc_src, is_left, false);
+    }
+    if (path.find("/input/menu/click") != std::string::npos &&
+        menu_src != ControllerInputSource::DEFAULT) {
+        return hand_prefix + make_source_subpath(menu_src, is_left, false);
+    }
+    return path;
+}
+
+bool is_pico_profile_path_locked(XrInstance instance, XrPath profile_path) {
+    if (profile_path == 0) return false;
+    if (profile_path == g_pico_neo3_path ||
+        profile_path == g_pico4_path ||
+        profile_path == g_pico4s_path ||
+        profile_path == g_pico_legacy_neo3_path) {
+        return true;
+    }
+    if (g_path_to_string && instance != 0) {
+        std::string s = path_to_string(g_path_to_string, instance, profile_path);
+        if (s == kPicoNeo3Profile || s == kPico4Profile ||
+            s == kPico4sProfile || s == kPicoLegacyNeo3Profile) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct XrExtensionPropertiesRaw {
+    XrStructureType type;
+    void* next;
+    char extensionName[128];
+    uint32_t extensionVersion;
+};
+
+struct XrApplicationInfoRaw {
+    char applicationName[128];
+    uint32_t applicationVersion;
+    char engineName[128];
+    uint32_t engineVersion;
+    uint64_t apiVersion;
+};
+
+struct XrInstanceCreateInfoRaw {
+    XrStructureType type;
+    const void* next;
+    uint64_t createFlags;
+    XrApplicationInfoRaw applicationInfo;
+    uint32_t enabledApiLayerCount;
+    const char* const* enabledApiLayerNames;
+    uint32_t enabledExtensionCount;
+    const char* const* enabledExtensionNames;
+};
+
+bool is_fb_render_model_enabled() {
+    const int mode = g_controller_render_mode.load(std::memory_order_relaxed);
+    return mode == static_cast<int>(ControllerRenderMode::FB_RENDER_MODEL) ||
+           mode == static_cast<int>(ControllerRenderMode::BOTH);
+}
+
+XrResult hooked_xrEnumerateInstanceExtensionProperties(
+    const char* layerName,
+    uint32_t propertyCapacityInput,
+    uint32_t* propertyCountOutput,
+    void* properties) {
+    auto orig = g_orig_enumerate_exts.load(std::memory_order_acquire);
+    if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
+
+    if (!is_fb_render_model_enabled() || (layerName && layerName[0] != '\0')) {
+        return orig(layerName, propertyCapacityInput, propertyCountOutput, properties);
+    }
+
+    uint32_t base_count = 0;
+    const XrResult count_res = orig(layerName, 0, &base_count, nullptr);
+    if (count_res != XR_SUCCESS || !propertyCountOutput) {
+        return orig(layerName, propertyCapacityInput, propertyCountOutput, properties);
+    }
+
+    std::vector<XrExtensionPropertiesRaw> tmp(base_count);
+    for (auto& p : tmp) {
+        p.type = 2; // XR_TYPE_EXTENSION_PROPERTIES
+        p.next = nullptr;
+    }
+    uint32_t filled = base_count;
+    const XrResult fill_res = orig(layerName, base_count, &filled, tmp.data());
+    if (fill_res != XR_SUCCESS) {
+        return fill_res;
+    }
+    tmp.resize(filled);
+
+    bool already_present = false;
+    for (const auto& p : tmp) {
+        if (std::strcmp(p.extensionName, "XR_FB_render_model") == 0) {
+            already_present = true;
+            break;
+        }
+    }
+    if (!already_present) {
+        XrExtensionPropertiesRaw fb{};
+        fb.type = 2;
+        fb.next = nullptr;
+        std::strncpy(fb.extensionName, "XR_FB_render_model", sizeof(fb.extensionName) - 1);
+        fb.extensionVersion = 1;
+        tmp.push_back(fb);
+    }
+
+    *propertyCountOutput = static_cast<uint32_t>(tmp.size());
+    if (propertyCapacityInput == 0 || !properties) {
+        return XR_SUCCESS;
+    }
+    if (propertyCapacityInput < tmp.size()) {
+        return -4; // XR_ERROR_SIZE_INSUFFICIENT
+    }
+    auto* out = reinterpret_cast<XrExtensionPropertiesRaw*>(properties);
+    for (size_t i = 0; i < tmp.size(); ++i) {
+        out[i] = tmp[i];
+    }
+    return XR_SUCCESS;
+}
+
+XrResult hooked_xrCreateInstance(const void* createInfo, XrInstance* instance) {
+    auto orig = g_orig_create_instance.load(std::memory_order_acquire);
+    if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
+
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        reset_instance_state_locked();
+    }
+
+    const void* effective_ci = createInfo;
+    XrInstanceCreateInfoRaw filtered_ci{};
+    std::vector<const char*> filtered_exts;
+    if (createInfo && is_fb_render_model_enabled()) {
+        const auto* raw = reinterpret_cast<const XrInstanceCreateInfoRaw*>(createInfo);
+        if (raw->enabledExtensionCount > 0 && raw->enabledExtensionNames) {
+            bool stripped = false;
+            filtered_exts.reserve(raw->enabledExtensionCount);
+            for (uint32_t i = 0; i < raw->enabledExtensionCount; ++i) {
+                const char* ext = raw->enabledExtensionNames[i];
+                if (ext && std::strcmp(ext, "XR_FB_render_model") == 0) {
+                    stripped = true;
+                    continue;
+                }
+                filtered_exts.push_back(ext);
+            }
+            if (stripped) {
+                filtered_ci = *raw;
+                filtered_ci.enabledExtensionCount = static_cast<uint32_t>(filtered_exts.size());
+                filtered_ci.enabledExtensionNames = filtered_exts.empty() ? nullptr : filtered_exts.data();
+                effective_ci = &filtered_ci;
+                PQB_HOOK(TAG, "Emulating XR_FB_render_model (stripped from runtime xrCreateInstance)");
+            }
+        }
+    }
+
+    const XrResult res = orig(effective_ci, instance);
+    if (res == XR_SUCCESS && instance && *instance != 0) {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        g_active_instance = *instance;
+        resolve_path_helpers_locked(*instance);
+        PQB_HOOK(TAG, "xrCreateInstance ok inst=0x%llx (picoNeo3=0x%llx oculusTouch=0x%llx)",
+                 static_cast<unsigned long long>(*instance),
+                 static_cast<unsigned long long>(g_pico_neo3_path),
+                 static_cast<unsigned long long>(g_oculus_touch_path));
+    }
+    return res;
+}
+
+XrResult hooked_xrDestroyInstance(XrInstance instance) {
+    auto orig = g_orig_destroy_instance.load(std::memory_order_acquire);
+    if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
+
+    const XrResult res = orig(instance);
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        if (g_active_instance == instance || g_paths_instance == instance || instance != 0) {
+            reset_instance_state_locked();
+        }
+    }
+    PQB_HOOK(TAG, "xrDestroyInstance inst=0x%llx res=%d",
+             static_cast<unsigned long long>(instance), res);
+    return res;
+}
+
 XrResult hooked_xrSuggestInteractionProfileBindings(
     XrInstance instance,
     const XrInteractionProfileSuggestedBinding* suggestedBindings) {
-    if (!g_prev_suggest) return XR_ERROR_FUNCTION_UNSUPPORTED;
+    auto orig_suggest = g_orig_suggest.load(std::memory_order_acquire);
+    if (!orig_suggest) return XR_ERROR_FUNCTION_UNSUPPORTED;
     if (!suggestedBindings) return XR_ERROR_VALIDATION_FAILURE;
 
-    if (!g_swap_grip_trigger.load(std::memory_order_relaxed) ||
-        !g_path_to_string || !g_string_to_path) {
-        return g_prev_suggest(instance, suggestedBindings);
+    PFN_xrPathToString p2s = nullptr;
+    PFN_xrStringToPath s2p = nullptr;
+    XrPath pico_neo3_path = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        if (g_active_instance == 0 && instance != 0) {
+            g_active_instance = instance;
+        }
+        resolve_path_helpers_locked(instance);
+        p2s = g_path_to_string;
+        s2p = g_string_to_path;
+        pico_neo3_path = g_pico_neo3_path;
+    }
+
+    if (!p2s || !s2p) {
+        return orig_suggest(instance, suggestedBindings);
+    }
+
+    const std::string profile_str = path_to_string(p2s, instance, suggestedBindings->interactionProfile);
+    PQB_HOOK(TAG, "xrSuggestInteractionProfileBindings profile=%s count=%u",
+             profile_str.empty() ? "<unknown>" : profile_str.c_str(),
+             suggestedBindings->countSuggestedBindings);
+
+    if (!is_quest_touch_profile(profile_str) ||
+        suggestedBindings->countSuggestedBindings == 0 ||
+        !suggestedBindings->suggestedBindings) {
+        return orig_suggest(instance, suggestedBindings);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        g_suggested_quest_profile = suggestedBindings->interactionProfile;
     }
 
     const uint32_t count = suggestedBindings->countSuggestedBindings;
-    if (count == 0 || count > kMaxRemappedBindings || !suggestedBindings->suggestedBindings) {
-        return g_prev_suggest(instance, suggestedBindings);
-    }
 
-    char profile_buf[256] = {};
-    uint32_t out_len = 0;
-    if (g_path_to_string(instance, suggestedBindings->interactionProfile,
-                         sizeof(profile_buf), &out_len, profile_buf) != XR_SUCCESS ||
-        std::strcmp(profile_buf, kOculusProfilePath) != 0) {
-        return g_prev_suggest(instance, suggestedBindings);
-    }
+    std::vector<XrActionSuggestedBinding> pico_sanitized;
+    std::vector<std::string> pico_sanitized_paths;
+    pico_sanitized.reserve(count);
+    pico_sanitized_paths.reserve(count);
 
-    XrActionSuggestedBinding remapped[kMaxRemappedBindings];
-    std::memcpy(remapped, suggestedBindings->suggestedBindings,
-                count * sizeof(XrActionSuggestedBinding));
+    uint32_t dropped_count = 0;
+    uint32_t swapped_count = 0;
 
-    uint32_t swapped = 0;
     for (uint32_t i = 0; i < count; ++i) {
-        char path_str[256] = {};
-        uint32_t plen = 0;
-        if (g_path_to_string(instance, remapped[i].binding,
-                             sizeof(path_str), &plen, path_str) != XR_SUCCESS) {
-            continue;
+        XrActionSuggestedBinding b = suggestedBindings->suggestedBindings[i];
+        std::string bpath = path_to_string(p2s, instance, b.binding);
+
+        if (!bpath.empty()) {
+            // Classify action intent before remapping so aim/bridge hooks stay accurate
+            {
+                std::lock_guard<std::mutex> mlock(g_action_meta_mutex);
+                if (bpath.find("/input/aim/pose") != std::string::npos) {
+                    g_aim_actions.insert(b.action);
+                } else if (bpath.find("/input/trigger/") != std::string::npos) {
+                    g_trigger_actions.insert(b.action);
+                } else if (bpath.find("/input/a/click") != std::string::npos ||
+                           bpath.find("/input/x/click") != std::string::npos) {
+                    g_primary_actions.insert(b.action);
+                } else if (bpath.find("/input/b/click") != std::string::npos ||
+                           bpath.find("/input/y/click") != std::string::npos ||
+                           bpath.find("/input/menu/click") != std::string::npos) {
+                    g_secondary_actions.insert(b.action);
+                }
+            }
+
+            std::string remapped = apply_input_remap(bpath);
+            if (remapped != bpath) {
+                XrPath new_path = 0;
+                if (s2p(instance, remapped.c_str(), &new_path) == XR_SUCCESS && new_path != 0) {
+                    b.binding = new_path;
+                    bpath = std::move(remapped);
+                    ++swapped_count;
+                }
+            }
         }
-        std::string s(path_str);
-        bool changed = false;
-        auto pos = s.find("/squeeze/");
-        if (pos != std::string::npos) {
-            s.replace(pos, 9, "/trigger/");
-            changed = true;
-        } else if ((pos = s.find("/trigger/")) != std::string::npos) {
-            s.replace(pos, 9, "/squeeze/");
-            changed = true;
-        }
-        if (changed && g_string_to_path(instance, s.c_str(), &remapped[i].binding) == XR_SUCCESS) {
-            ++swapped;
+
+        if (is_supported_pico_neo3_binding(bpath)) {
+            pico_sanitized.push_back(b);
+            pico_sanitized_paths.push_back(std::move(bpath));
+        } else {
+            ++dropped_count;
+            PQB_INFO(TAG, "Dropped Quest-only binding[%u]: %s", i, bpath.c_str());
         }
     }
 
-    if (swapped == 0) {
-        return g_prev_suggest(instance, suggestedBindings);
+    if (swapped_count > 0) {
+        PQB_HOOK(TAG, "Swapped grip/trigger on %u bindings", swapped_count);
     }
 
-    XrInteractionProfileSuggestedBinding modified = *suggestedBindings;
-    modified.suggestedBindings = remapped;
-    PQB_HOOK(TAG, "Swapped grip/trigger on %u bindings for %s", swapped, kOculusProfilePath);
-    return g_prev_suggest(instance, &modified);
+    // Delegate primary translation to OVRPort (3.4.3 handles Oculus Touch -> Pico Neo 3/4/4S
+    // and controller pose offsets natively). Only fall back to direct pico_neo3_controller
+    // suggest if OVRPort did not succeed, avoiding double-suggest overwrite.
+    XrInteractionProfileSuggestedBinding oculus_binding = *suggestedBindings;
+    oculus_binding.countSuggestedBindings = static_cast<uint32_t>(pico_sanitized.size());
+    oculus_binding.suggestedBindings = pico_sanitized.data();
+    const XrResult oculus_res = !pico_sanitized.empty()
+        ? orig_suggest(instance, &oculus_binding)
+        : orig_suggest(instance, suggestedBindings);
+
+    if (oculus_res == XR_SUCCESS) {
+        PQB_HOOK(TAG, "OVRPort accepted %zu/%u bindings (dropped=%u, swapped=%u) for %s",
+                 pico_sanitized.size(), count, dropped_count, swapped_count, profile_str.c_str());
+        return XR_SUCCESS;
+    }
+
+    XrResult pico_res = XR_ERROR_VALIDATION_FAILURE;
+    size_t pico_submitted = 0;
+
+    if (pico_neo3_path != 0 && !pico_sanitized.empty()) {
+        XrInteractionProfileSuggestedBinding pico_binding = *suggestedBindings;
+        pico_binding.interactionProfile = pico_neo3_path;
+        pico_binding.countSuggestedBindings = static_cast<uint32_t>(pico_sanitized.size());
+        pico_binding.suggestedBindings = pico_sanitized.data();
+
+        pico_res = orig_suggest(instance, &pico_binding);
+        pico_submitted = pico_sanitized.size();
+
+        if (pico_res != XR_SUCCESS) {
+            PQB_INFO(TAG, "Pico Neo 3 bulk suggest failed (res=%d); probing %zu bindings individually",
+                     pico_res, pico_sanitized.size());
+            std::vector<XrActionSuggestedBinding> valid_bindings;
+            valid_bindings.reserve(pico_sanitized.size());
+
+            for (size_t i = 0; i < pico_sanitized.size(); ++i) {
+                XrInteractionProfileSuggestedBinding probe = *suggestedBindings;
+                probe.interactionProfile = pico_neo3_path;
+                probe.countSuggestedBindings = 1;
+                probe.suggestedBindings = &pico_sanitized[i];
+                const XrResult probe_res = orig_suggest(instance, &probe);
+                if (probe_res == XR_SUCCESS) {
+                    valid_bindings.push_back(pico_sanitized[i]);
+                } else {
+                    PQB_INFO(TAG, "Dropped failing Pico Neo 3 binding[%zu]: %s (res=%d)",
+                             i, pico_sanitized_paths[i].c_str(), probe_res);
+                }
+            }
+
+            if (!valid_bindings.empty()) {
+                XrInteractionProfileSuggestedBinding final_pico = *suggestedBindings;
+                final_pico.interactionProfile = pico_neo3_path;
+                final_pico.countSuggestedBindings = static_cast<uint32_t>(valid_bindings.size());
+                final_pico.suggestedBindings = valid_bindings.data();
+                pico_res = orig_suggest(instance, &final_pico);
+                pico_submitted = valid_bindings.size();
+            } else {
+                pico_submitted = 0;
+            }
+        }
+    }
+
+    PQB_HOOK(TAG, "Mapped %zu/%u bindings (dropped=%u) %s -> pico_neo3_controller (res=%d, orig_res=%d)",
+             pico_submitted, count, dropped_count, profile_str.c_str(), pico_res, oculus_res);
+
+    if (pico_res == XR_SUCCESS) {
+        return XR_SUCCESS;
+    }
+    return oculus_res;
 }
 
-XrResult hooked_xrLocateSpace(XrSpace space, XrSpace baseSpace, XrTime time,
-                              XrSpaceLocation* location) {
-    if (!g_prev_locate) return XR_ERROR_FUNCTION_UNSUPPORTED;
-    const XrResult res = g_prev_locate(space, baseSpace, time, location);
+XrResult hooked_xrGetCurrentInteractionProfile(
+    XrSession session,
+    XrPath topLevelUserPath,
+    XrInteractionProfileState* interactionProfile) {
+    auto orig = g_orig_get_current_profile.load(std::memory_order_acquire);
+    if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
+
+    const XrResult res = orig(session, topLevelUserPath, interactionProfile);
+    if (res != XR_SUCCESS || !interactionProfile) return res;
+
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    const XrPath orig_profile = interactionProfile->interactionProfile;
+
+    if (orig_profile != 0 && is_pico_profile_path_locked(g_active_instance, orig_profile)) {
+        const XrPath target = (g_suggested_quest_profile != 0)
+            ? g_suggested_quest_profile
+            : g_oculus_touch_path;
+        if (target != 0) {
+            interactionProfile->interactionProfile = target;
+
+            const uint64_t log_key = topLevelUserPath ^ (target * 0x9e3779b97f4a7c15ULL);
+            if (g_logged_profile_rewrites.insert(log_key).second) {
+                std::string user_str = path_to_string(g_path_to_string, g_active_instance, topLevelUserPath);
+                std::string from_str = path_to_string(g_path_to_string, g_active_instance, orig_profile);
+                std::string to_str = path_to_string(g_path_to_string, g_active_instance, target);
+                PQB_HOOK(TAG, "xrGetCurrentInteractionProfile(%s): %s -> %s",
+                         user_str.empty() ? "?" : user_str.c_str(),
+                         from_str.empty() ? "pico" : from_str.c_str(),
+                         to_str.empty() ? "oculus" : to_str.c_str());
+            }
+        }
+    } else {
+        const uint64_t log_key = topLevelUserPath ^ ((orig_profile + 1ULL) * 0x517cc1b727220a95ULL);
+        if (g_logged_profile_rewrites.insert(log_key).second) {
+            std::string user_str = path_to_string(g_path_to_string, g_active_instance, topLevelUserPath);
+            std::string prof_str = orig_profile == 0
+                ? "XR_NULL_PATH"
+                : path_to_string(g_path_to_string, g_active_instance, orig_profile);
+            PQB_INFO(TAG, "xrGetCurrentInteractionProfile(%s): %s",
+                     user_str.empty() ? "?" : user_str.c_str(),
+                     prof_str.empty() ? "<unknown>" : prof_str.c_str());
+        }
+    }
+    return res;
+}
+
+XrResult hooked_xrAttachSessionActionSets(
+    XrSession session,
+    const XrSessionActionSetsAttachInfo* attachInfo) {
+    auto orig = g_orig_attach_action_sets.load(std::memory_order_acquire);
+    if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
+
+    const XrResult res = orig(session, attachInfo);
+    if (res == XR_SUCCESS) {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        g_attached_session = session;
+        g_synth_profile_event_pending = true;
+        PQB_HOOK(TAG, "xrAttachSessionActionSets ok session=0x%llx",
+                 static_cast<unsigned long long>(session));
+    }
+    return res;
+}
+
+XrResult hooked_xrPollEvent(XrInstance instance, XrEventDataBuffer* eventData) {
+    auto orig = g_orig_poll_event.load(std::memory_order_acquire);
+    if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
+
+    const XrResult res = orig(instance, eventData);
+    if (res == XR_SUCCESS && eventData) {
+        if (g_log_event_count.fetch_add(1, std::memory_order_relaxed) < 20) {
+            PQB_INFO(TAG, "xrPollEvent type=%d", eventData->type);
+        }
+        if (eventData->type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) {
+            std::lock_guard<std::mutex> lock(g_state_mutex);
+            g_runtime_emitted_profile_event = true;
+            g_synth_profile_event_pending = false;
+        } else if (eventData->type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
+            const auto* state_ev = reinterpret_cast<const XrEventDataSessionStateChanged*>(eventData);
+            if (state_ev->state == XR_SESSION_STATE_FOCUSED) {
+                std::lock_guard<std::mutex> lock(g_state_mutex);
+                g_session_focused = true;
+            }
+        }
+        return res;
+    }
+
+    if (res == XR_EVENT_UNAVAILABLE && eventData) {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        if (g_session_focused &&
+            g_attached_session != 0 &&
+            g_synth_profile_event_pending &&
+            !g_runtime_emitted_profile_event &&
+            g_suggested_quest_profile != 0) {
+            auto* out_ev = reinterpret_cast<XrEventDataInteractionProfileChanged*>(eventData);
+            out_ev->type = XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED;
+            out_ev->next = nullptr;
+            out_ev->session = g_attached_session;
+            g_synth_profile_event_pending = false;
+            PQB_HOOK(TAG, "Synthesized XrEventDataInteractionProfileChanged for session=0x%llx",
+                     static_cast<unsigned long long>(g_attached_session));
+            return XR_SUCCESS;
+        }
+    }
+
+    return res;
+}
+
+XrResult hooked_xrCreateActionSpace(
+    XrSession session,
+    const XrActionSpaceCreateInfo* createInfo,
+    XrSpace* space) {
+    auto orig = g_orig_create_action_space.load(std::memory_order_acquire);
+    if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
+
+    const XrResult res = orig(session, createInfo, space);
+    int hand_kind = 0;
+    if (createInfo) {
+        std::string sub_str;
+        {
+            std::lock_guard<std::mutex> lock(g_state_mutex);
+            sub_str = path_to_string(g_path_to_string, g_active_instance, createInfo->subactionPath);
+        }
+        if (sub_str.find("/left") != std::string::npos) {
+            hand_kind = 1;
+        } else if (sub_str.find("/right") != std::string::npos) {
+            hand_kind = 2;
+        }
+        PQB_INFO(TAG, "xrCreateActionSpace action=0x%llx sub=%s hand=%d space=0x%llx res=%d",
+                 static_cast<unsigned long long>(createInfo->action),
+                 sub_str.empty() ? "null" : sub_str.c_str(),
+                 hand_kind,
+                 space ? static_cast<unsigned long long>(*space) : 0ULL,
+                 res);
+    }
+    if (res == XR_SUCCESS && space && *space != 0) {
+        {
+            std::lock_guard<std::mutex> lock(g_spaces_mutex);
+            g_action_spaces[*space] = hand_kind;
+        }
+        if (hand_kind == 1 || hand_kind == 2) {
+            bool is_aim = false;
+            if (createInfo) {
+                std::lock_guard<std::mutex> mlock(g_action_meta_mutex);
+                is_aim = g_aim_actions.count(createInfo->action) > 0;
+            }
+            std::lock_guard<std::mutex> olock(g_overlay_pose_mutex);
+            if (is_aim) {
+                if (hand_kind == 1 && g_left_aim_space == 0) g_left_aim_space = *space;
+                else if (hand_kind == 2 && g_right_aim_space == 0) g_right_aim_space = *space;
+            } else {
+                if (hand_kind == 1 && g_left_action_space == 0) g_left_action_space = *space;
+                else if (hand_kind == 2 && g_right_action_space == 0) g_right_action_space = *space;
+            }
+        }
+    }
+    return res;
+}
+
+XrResult hooked_xrSyncActions(XrSession session, const XrActionsSyncInfo* syncInfo) {
+    auto orig = g_orig_sync_actions.load(std::memory_order_acquire);
+    if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
+
+    const XrResult res = orig(session, syncInfo);
+    const uint32_t n = g_log_sync_count.fetch_add(1, std::memory_order_relaxed);
+    if (n < 3 || res != XR_SUCCESS) {
+        if (n < 10) {
+            PQB_INFO(TAG, "xrSyncActions[%u] count=%u res=%d",
+                     n, syncInfo ? syncInfo->countActiveActionSets : 0U, res);
+        }
+    }
+    return res;
+}
+
+XrResult hooked_xrGetActionStatePose(
+    XrSession session,
+    const XrActionStateGetInfo* getInfo,
+    XrActionStatePose* state) {
+    auto orig = g_orig_get_state_pose.load(std::memory_order_acquire);
+    if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
+
+    const XrResult res = orig(session, getInfo, state);
+    const uint32_t n = g_log_pose_state_count.fetch_add(1, std::memory_order_relaxed);
+    if (n < 8) {
+        PQB_INFO(TAG, "xrGetActionStatePose[%u] act=0x%llx sub=0x%llx active=%u res=%d",
+                 n,
+                 getInfo ? static_cast<unsigned long long>(getInfo->action) : 0ULL,
+                 getInfo ? static_cast<unsigned long long>(getInfo->subactionPath) : 0ULL,
+                 state ? state->isActive : 0U,
+                 res);
+    }
+    return res;
+}
+
+XrResult hooked_xrGetActionStateBoolean(
+    XrSession session,
+    const XrActionStateGetInfo* getInfo,
+    XrActionStateBoolean* state) {
+    auto orig = g_orig_get_state_bool.load(std::memory_order_acquire);
+    if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
+
+    const XrResult res = orig(session, getInfo, state);
+    if (res == XR_SUCCESS && getInfo && state && state->isActive &&
+        g_remap_bridge_touch.load(std::memory_order_relaxed)) {
+        bool is_trig_or_prim = false;
+        bool is_sec = false;
+        {
+            std::lock_guard<std::mutex> mlock(g_action_meta_mutex);
+            is_trig_or_prim = (g_trigger_actions.count(getInfo->action) > 0 ||
+                               g_primary_actions.count(getInfo->action) > 0);
+            is_sec = g_secondary_actions.count(getInfo->action) > 0;
+        }
+        const bool pressed = (state->currentState != 0);
+        if (is_trig_or_prim) {
+            bool prev = g_bridge_trigger_down.load(std::memory_order_relaxed);
+            if (pressed != prev && g_bridge_trigger_down.compare_exchange_strong(prev, pressed)) {
+                call_input_bridge_trigger(pressed);
+            }
+        } else if (is_sec) {
+            bool prev = g_bridge_secondary_down.load(std::memory_order_relaxed);
+            if (pressed != prev && g_bridge_secondary_down.compare_exchange_strong(prev, pressed)) {
+                call_input_bridge_key(97 /* KEYCODE_BUTTON_B */, pressed);
+            }
+        }
+    }
+    const uint32_t n = g_log_bool_count.fetch_add(1, std::memory_order_relaxed);
+    if (n < 4) {
+        PQB_INFO(TAG, "xrGetActionStateBoolean[%u] act=0x%llx active=%u val=%u res=%d",
+                 n,
+                 getInfo ? static_cast<unsigned long long>(getInfo->action) : 0ULL,
+                 state ? state->isActive : 0U,
+                 state ? state->currentState : 0U,
+                 res);
+    }
+    return res;
+}
+
+XrResult hooked_xrGetActionStateFloat(
+    XrSession session,
+    const XrActionStateGetInfo* getInfo,
+    XrActionStateFloat* state) {
+    auto orig = g_orig_get_state_float.load(std::memory_order_acquire);
+    if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
+
+    const XrResult res = orig(session, getInfo, state);
+    if (res == XR_SUCCESS && getInfo && state && state->isActive &&
+        g_remap_bridge_touch.load(std::memory_order_relaxed)) {
+        bool is_trig = false;
+        {
+            std::lock_guard<std::mutex> mlock(g_action_meta_mutex);
+            is_trig = g_trigger_actions.count(getInfo->action) > 0;
+        }
+        if (is_trig) {
+            const bool pressed = (state->currentState > 0.55f);
+            bool prev = g_bridge_trigger_down.load(std::memory_order_relaxed);
+            if (pressed != prev && g_bridge_trigger_down.compare_exchange_strong(prev, pressed)) {
+                call_input_bridge_trigger(pressed);
+            }
+        }
+    }
+    const uint32_t n = g_log_float_count.fetch_add(1, std::memory_order_relaxed);
+    if (n < 4) {
+        PQB_INFO(TAG, "xrGetActionStateFloat[%u] act=0x%llx active=%u val=%.3f res=%d",
+                 n,
+                 getInfo ? static_cast<unsigned long long>(getInfo->action) : 0ULL,
+                 state ? state->isActive : 0U,
+                 state ? state->currentState : 0.0f,
+                 res);
+    }
+    return res;
+}
+
+XrResult hooked_xrGetActionStateVector2f(
+    XrSession session,
+    const XrActionStateGetInfo* getInfo,
+    XrActionStateVector2f* state) {
+    auto orig = g_orig_get_state_vec2.load(std::memory_order_acquire);
+    if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
+
+    const XrResult res = orig(session, getInfo, state);
+    if (res == XR_SUCCESS && state && state->isActive) {
+        if (g_remap_invert_y.load(std::memory_order_relaxed)) {
+            state->currentState.y = -state->currentState.y;
+        }
+        if (g_remap_bridge_touch.load(std::memory_order_relaxed)) {
+            int mask = 0;
+            if (state->currentState.y > 0.45f) mask |= 1;
+            if (state->currentState.y < -0.45f) mask |= 2;
+            if (state->currentState.x < -0.45f) mask |= 4;
+            if (state->currentState.x > 0.45f) mask |= 8;
+            int prev = g_bridge_stick_mask.load(std::memory_order_relaxed);
+            if (mask != prev && g_bridge_stick_mask.compare_exchange_strong(prev, mask)) {
+                constexpr int kKeyCodes[4][2] = {
+                    {51 /* W */, 19 /* DPAD_UP */},
+                    {47 /* S */, 20 /* DPAD_DOWN */},
+                    {29 /* A */, 21 /* DPAD_LEFT */},
+                    {32 /* D */, 22 /* DPAD_RIGHT */}
+                };
+                for (int bit = 0; bit < 4; ++bit) {
+                    const bool was = (prev & (1 << bit)) != 0;
+                    const bool now = (mask & (1 << bit)) != 0;
+                    if (was != now) {
+                        call_input_bridge_key(kKeyCodes[bit][0], now);
+                        call_input_bridge_key(kKeyCodes[bit][1], now);
+                    }
+                }
+            }
+        }
+    }
+    const uint32_t n = g_log_vec2_count.fetch_add(1, std::memory_order_relaxed);
+    if (n < 4) {
+        PQB_INFO(TAG, "xrGetActionStateVector2f[%u] act=0x%llx active=%u val=(%.3f,%.3f) res=%d",
+                 n,
+                 getInfo ? static_cast<unsigned long long>(getInfo->action) : 0ULL,
+                 state ? state->isActive : 0U,
+                 state ? state->currentState.x : 0.0f,
+                 state ? state->currentState.y : 0.0f,
+                 res);
+    }
+    return res;
+}
+
+XrResult hooked_xrDestroySpace(XrSpace space) {
+    auto orig = g_orig_destroy_space.load(std::memory_order_acquire);
+    if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
+
+    if (space != 0) {
+        {
+            std::lock_guard<std::mutex> lock(g_spaces_mutex);
+            g_action_spaces.erase(space);
+        }
+        {
+            std::lock_guard<std::mutex> olock(g_overlay_pose_mutex);
+            if (g_left_action_space == space) {
+                g_left_action_space = 0;
+                g_left_overlay_pose.valid = false;
+            }
+            if (g_right_action_space == space) {
+                g_right_action_space = 0;
+                g_right_overlay_pose.valid = false;
+            }
+            if (g_left_aim_space == space) g_left_aim_space = 0;
+            if (g_right_aim_space == space) g_right_aim_space = 0;
+        }
+    }
+    return orig(space);
+}
+
+XrResult hooked_xrLocateSpace(
+    XrSpace space,
+    XrSpace baseSpace,
+    XrTime time,
+    XrSpaceLocation* location) {
+    auto orig = g_orig_locate_space.load(std::memory_order_acquire);
+    if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
+
+    const XrResult res = orig(space, baseSpace, time, location);
     if (res != XR_SUCCESS || !location) return res;
+
+    bool is_action_space = false;
+    int hand_kind = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_spaces_mutex);
+        auto it = g_action_spaces.find(space);
+        if (it != g_action_spaces.end()) {
+            is_action_space = true;
+            hand_kind = it->second;
+        }
+    }
+    if (!is_action_space) {
+        return res;
+    }
+
+    const uint32_t loc_n = g_log_locate_count.fetch_add(1, std::memory_order_relaxed);
+    const bool has_valid = (location->locationFlags & (XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT)) != 0;
+    if (loc_n < 6 || (has_valid && g_log_locate_valid_count.fetch_add(1, std::memory_order_relaxed) < 4)) {
+        PQB_INFO(TAG, "xrLocateSpace(action) space=0x%llx flags=0x%llx pos=(%.3f,%.3f,%.3f) ori=(%.3f,%.3f,%.3f,%.3f)",
+                 static_cast<unsigned long long>(space),
+                 static_cast<unsigned long long>(location->locationFlags),
+                 location->pose.position.x, location->pose.position.y, location->pose.position.z,
+                 location->pose.orientation.x, location->pose.orientation.y,
+                 location->pose.orientation.z, location->pose.orientation.w);
+    }
 
     const float pitch = read_milli(g_pitch_milli);
     const float yaw = read_milli(g_yaw_milli);
     const float pos_y = read_milli(g_pos_y_micro) / 1000.0f;
     const float pos_z = read_milli(g_pos_z_micro) / 1000.0f;
 
+    if (pitch == 0.0f && yaw == 0.0f && pos_y == 0.0f && pos_z == 0.0f) {
+        return res;
+    }
+
     if ((location->locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) &&
         (pitch != 0.0f || yaw != 0.0f)) {
         const XrQuaternionf offset = euler_to_quat(pitch, yaw);
         location->pose.orientation = mul_quat(location->pose.orientation, offset);
     }
-    if (location->locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) {
+    if ((location->locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) &&
+        (pos_y != 0.0f || pos_z != 0.0f)) {
         location->pose.position.y += pos_y;
         location->pose.position.z += pos_z;
+        const int rmode = g_controller_render_mode.load(std::memory_order_relaxed);
+        if ((rmode == static_cast<int>(ControllerRenderMode::OVERLAY_3D) ||
+             rmode == static_cast<int>(ControllerRenderMode::BOTH)) &&
+            (hand_kind == 1 || hand_kind == 2) &&
+            (location->locationFlags & (XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT)) ==
+            (XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT)) {
+            std::lock_guard<std::mutex> lock(g_overlay_pose_mutex);
+            g_overlay_base_space = baseSpace;
+            OverlayPose& dst = (hand_kind == 1) ? g_left_overlay_pose : g_right_overlay_pose;
+            dst.qx = location->pose.orientation.x;
+            dst.qy = location->pose.orientation.y;
+            dst.qz = location->pose.orientation.z;
+            dst.qw = location->pose.orientation.w;
+            dst.px = location->pose.position.x;
+            dst.py = location->pose.position.y;
+            dst.pz = location->pose.position.z;
+            dst.valid = true;
+        }
     }
     return res;
 }
 
-bool base_name_equals(const char* path, const char* name) {
-    if (!path || !name) return false;
-    const char* slash = std::strrchr(path, '/');
-    return std::strcmp(slash ? slash + 1 : path, name) == 0;
+XrResult hooked_xrGetInstanceProcAddr(
+    XrInstance instance,
+    const char* name,
+    PFN_xrVoidFunction* function) {
+    auto orig = g_orig_get_proc_addr.load(std::memory_order_acquire);
+    if (!orig) {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        if (g_loader_handle) {
+            orig = reinterpret_cast<PFN_xrGetInstanceProcAddr>(
+                dlsym(g_loader_handle, "xrGetInstanceProcAddr"));
+            if (orig && orig != hooked_xrGetInstanceProcAddr) {
+                g_orig_get_proc_addr.store(orig, std::memory_order_release);
+            }
+        }
+    }
+    if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
+
+    const XrResult res = orig(instance, name, function);
+    if (res == XR_SUCCESS && function && *function && name) {
+        void* wrapped = openxr_wrap_proc_addr(name, reinterpret_cast<void*>(*function));
+        if (wrapped) {
+            *function = reinterpret_cast<PFN_xrVoidFunction>(wrapped);
+        }
+    } else if (name && function) {
+        const int mode = g_controller_render_mode.load(std::memory_order_relaxed);
+        if (mode == static_cast<int>(ControllerRenderMode::FB_RENDER_MODEL) ||
+            mode == static_cast<int>(ControllerRenderMode::BOTH)) {
+            if (std::strcmp(name, "xrEnumerateRenderModelPathsFB") == 0 ||
+                std::strcmp(name, "xrGetRenderModelPropertiesFB") == 0 ||
+                std::strcmp(name, "xrLoadRenderModelFB") == 0) {
+                void* emulated = openxr_wrap_proc_addr(name, nullptr);
+                if (emulated) {
+                    *function = reinterpret_cast<PFN_xrVoidFunction>(emulated);
+                    return XR_SUCCESS;
+                }
+            }
+        }
+    }
+    return res;
 }
 
-void try_install(const char* loaded_path) {
-    if (g_hooks_installed.load(std::memory_order_acquire)) return;
-    if (!base_name_equals(loaded_path, kLoaderSoname)) return;
+struct XrRenderModelPathInfoFB {
+    XrStructureType type;
+    void* next;
+    XrPath path;
+};
 
-    std::lock_guard<std::mutex> lock(g_hook_mutex);
-    if (g_hooks_installed.load(std::memory_order_relaxed)) return;
+struct XrRenderModelPropertiesFB {
+    XrStructureType type;
+    void* next;
+    uint32_t vendorId;
+    char modelName[64];
+    uint64_t modelKey;
+    uint32_t modelVersion;
+    uint32_t flags;
+};
 
-    void* handle = dlopen(kLoaderSoname, RTLD_NOW | RTLD_NOLOAD);
-    if (!handle) {
-        PQB_INFO(TAG, "loader mapped but not locatable yet");
-        return;
+struct XrRenderModelLoadInfoFB {
+    XrStructureType type;
+    const void* next;
+    uint64_t modelKey;
+};
+
+struct XrRenderModelBufferFB {
+    XrStructureType type;
+    void* next;
+    uint32_t bufferCapacityInput;
+    uint32_t bufferCountOutput;
+    uint8_t* buffer;
+};
+
+XrResult hooked_xrEnumerateRenderModelPathsFB(
+    XrSession /*session*/,
+    uint32_t pathCapacityInput,
+    uint32_t* pathCountOutput,
+    XrRenderModelPathInfoFB* paths) {
+    if (!pathCountOutput) return XR_ERROR_VALIDATION_FAILURE;
+    *pathCountOutput = 2;
+    if (pathCapacityInput == 0 || !paths) return XR_SUCCESS;
+    XrPath left_p = 0, right_p = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        left_p = g_fb_left_model_path ? g_fb_left_model_path : 0xFB01ULL;
+        right_p = g_fb_right_model_path ? g_fb_right_model_path : 0xFB02ULL;
     }
-
-    g_path_to_string = reinterpret_cast<PFN_xrPathToString>(dlsym(handle, "xrPathToString"));
-    g_string_to_path = reinterpret_cast<PFN_xrStringToPath>(dlsym(handle, "xrStringToPath"));
-
-    auto* suggest = reinterpret_cast<PFN_xrSuggestInteractionProfileBindings>(
-        dlsym(handle, "xrSuggestInteractionProfileBindings"));
-    auto* locate = reinterpret_cast<PFN_xrLocateSpace>(dlsym(handle, "xrLocateSpace"));
-
-    if (!suggest || !locate) {
-        PQB_INFO(TAG, "loader exports missing (suggest=%p locate=%p)",
-                 reinterpret_cast<void*>(suggest), reinterpret_cast<void*>(locate));
-        return;
-    }
-
-    g_prev_suggest = suggest;
-    g_prev_locate = locate;
-
-    void* suggest_stub = nullptr;
-    void* locate_stub = nullptr;
-    (void)suggest_stub;
-    (void)locate_stub;
-
-    g_hooks_installed.store(true, std::memory_order_release);
-    PQB_INFO(TAG, "OpenXR hooks installed: suggest=%d locate=%d pathToString=%d stringToPath=%d",
-             suggest_stub != nullptr, locate_stub != nullptr,
-             g_path_to_string != nullptr, g_string_to_path != nullptr);
+    if (pathCapacityInput >= 1) paths[0].path = left_p;
+    if (pathCapacityInput >= 2) paths[1].path = right_p;
+    PQB_INFO(TAG, "xrEnumerateRenderModelPathsFB count=2 (L=0x%llx R=0x%llx)",
+             static_cast<unsigned long long>(left_p), static_cast<unsigned long long>(right_p));
+    return XR_SUCCESS;
 }
 
-void on_library_mapped(dl_phdr_info* info, size_t /*size*/, void* /*data*/) {
-    if (!info || !info->dlpi_name) return;
-    try_install(info->dlpi_name);
+XrResult hooked_xrGetRenderModelPropertiesFB(
+    XrSession /*session*/,
+    XrPath path,
+    XrRenderModelPropertiesFB* properties) {
+    if (!properties) return XR_ERROR_VALIDATION_FAILURE;
+    properties->vendorId = 0x2833;
+    properties->modelVersion = 1;
+    properties->flags = 0;
+
+    bool is_right = false;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        if (path != 0 && (path == g_fb_right_model_path || path == 0xFB02ULL)) {
+            is_right = true;
+        } else if (g_path_to_string && g_active_instance && path != 0) {
+            std::string ps = path_to_string(g_path_to_string, g_active_instance, path);
+            if (ps.find("right") != std::string::npos) is_right = true;
+        }
+    }
+
+    if (is_right) {
+        properties->modelKey = 2;
+        std::strncpy(properties->modelName, "Oculus Quest 2 (Right Controller)", sizeof(properties->modelName) - 1);
+    } else {
+        properties->modelKey = 1;
+        std::strncpy(properties->modelName, "Oculus Quest 2 (Left Controller)", sizeof(properties->modelName) - 1);
+    }
+    properties->modelName[sizeof(properties->modelName) - 1] = '\0';
+    PQB_INFO(TAG, "xrGetRenderModelPropertiesFB path=0x%llx -> %s",
+             static_cast<unsigned long long>(path), properties->modelName);
+    return XR_SUCCESS;
+}
+
+XrResult hooked_xrLoadRenderModelFB(
+    XrSession /*session*/,
+    const XrRenderModelLoadInfoFB* info,
+    XrRenderModelBufferFB* buffer) {
+    if (!info || !buffer) return XR_ERROR_VALIDATION_FAILURE;
+
+    const bool is_right = (info->modelKey == 2);
+    std::lock_guard<std::mutex> lock(g_fb_glb_mutex);
+    std::vector<uint8_t>& glb = is_right ? g_fb_glb_right : g_fb_glb_left;
+    if (glb.empty()) {
+        build_system_controller_glb(is_right, glb);
+    }
+    if (glb.empty()) return -1;
+
+    const uint32_t total = static_cast<uint32_t>(glb.size());
+    buffer->bufferCountOutput = total;
+    if (buffer->bufferCapacityInput == 0 || !buffer->buffer) return XR_SUCCESS;
+    if (buffer->bufferCapacityInput < total) return -4; // XR_ERROR_SIZE_INSUFFICIENT
+    std::memcpy(buffer->buffer, glb.data(), total);
+    PQB_INFO(TAG, "xrLoadRenderModelFB key=%llu bytes=%u (original Pico Neo 3 system mesh)",
+             static_cast<unsigned long long>(info->modelKey), total);
+    return XR_SUCCESS;
+}
+
+XrResult hooked_xrCreateSession(XrInstance instance, const void* createInfo, XrSession* session) {
+    auto orig = g_orig_create_session.load(std::memory_order_acquire);
+    if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
+    const XrResult res = orig(instance, createInfo, session);
+    if (res == XR_SUCCESS && session && *session) {
+        auto gipa = g_orig_get_proc_addr.load(std::memory_order_acquire);
+        vk_overlay_on_session_created(instance, *session, createInfo, reinterpret_cast<void*>(gipa));
+    }
+    return res;
+}
+
+XrResult hooked_xrDestroySession(XrSession session) {
+    vk_overlay_on_session_destroyed(session);
+    {
+        std::lock_guard<std::mutex> olock(g_overlay_pose_mutex);
+        g_left_overlay_pose = OverlayPose{};
+        g_right_overlay_pose = OverlayPose{};
+        g_overlay_base_space = 0;
+        g_left_action_space = 0;
+        g_right_action_space = 0;
+        g_left_aim_space = 0;
+        g_right_aim_space = 0;
+    }
+    {
+        std::lock_guard<std::mutex> mlock(g_action_meta_mutex);
+        g_aim_actions.clear();
+        g_trigger_actions.clear();
+        g_primary_actions.clear();
+        g_secondary_actions.clear();
+    }
+    g_bridge_trigger_down.store(false, std::memory_order_relaxed);
+    g_bridge_secondary_down.store(false, std::memory_order_relaxed);
+    g_bridge_stick_mask.store(0, std::memory_order_relaxed);
+    auto orig = g_orig_destroy_session.load(std::memory_order_acquire);
+    if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
+    return orig(session);
+}
+
+XrResult hooked_xrEndFrame(XrSession session, const void* frameEndInfo) {
+    auto orig = g_orig_end_frame.load(std::memory_order_acquire);
+    if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
+
+    const int mode = g_controller_render_mode.load(std::memory_order_relaxed);
+    if ((mode == static_cast<int>(ControllerRenderMode::OVERLAY_3D) ||
+         mode == static_cast<int>(ControllerRenderMode::BOTH)) &&
+        frameEndInfo) {
+        const uint64_t n = g_end_frame_count.fetch_add(1, std::memory_order_relaxed);
+        if (n == 0) {
+            PQB_INFO(TAG, "xrEndFrame overlay_3d active (mode=%d)", mode);
+        }
+        OverlayPose left_p{}, right_p{};
+        XrSpace base_space = 0;
+        XrSpace left_sp = 0;
+        XrSpace right_sp = 0;
+        XrSpace left_aim = 0;
+        XrSpace right_aim = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_overlay_pose_mutex);
+            left_p = g_left_overlay_pose;
+            right_p = g_right_overlay_pose;
+            base_space = g_overlay_base_space;
+            left_sp = g_left_action_space;
+            right_sp = g_right_action_space;
+            left_aim = g_left_aim_space;
+            right_aim = g_right_aim_space;
+        }
+        struct RawFrameEndInfo {
+            XrStructureType type;
+            const void* next;
+            XrTime displayTime;
+            int32_t environmentBlendMode;
+            uint32_t layerCount;
+            const void* const* layers;
+        };
+        const auto* fei = reinterpret_cast<const RawFrameEndInfo*>(frameEndInfo);
+        RawFrameEndInfo modified_fei{};
+        const void* layers_buf[16]{};
+        auto orig_loc = g_orig_locate_space.load(std::memory_order_acquire);
+        if (vk_overlay_prepare_end_frame(
+                session, fei->displayTime, base_space, left_sp, right_sp, left_aim, right_aim,
+                reinterpret_cast<void*>(orig_loc), left_p, right_p,
+                frameEndInfo, &modified_fei, layers_buf, 16)) {
+            const XrResult overlay_res = orig(session, &modified_fei);
+            if (overlay_res == XR_SUCCESS) {
+                return XR_SUCCESS;
+            }
+            // Circuit breaker: never allow overlay layer failure to break immersive VR.
+            vk_overlay_disable_for_session(session, overlay_res);
+        }
+    }
+    return orig(session, frameEndInfo);
+}
+
+template <typename Fn>
+void* wrap_slot(std::atomic<Fn>& slot, Fn hook_fn, void* orig_fn) {
+    Fn typed_orig = reinterpret_cast<Fn>(orig_fn);
+    if (typed_orig == hook_fn) {
+        return orig_fn;
+    }
+    slot.store(typed_orig, std::memory_order_release);
+    return reinterpret_cast<void*>(hook_fn);
 }
 
 } // namespace
+
+void openxr_set_java_vm(JavaVM* vm) {
+    g_java_vm.store(vm, std::memory_order_release);
+}
 
 void openxr_apply_config(const PackageConfig& cfg) {
     store_milli(g_pitch_milli, cfg.controller_pitch_offset_deg);
@@ -250,31 +1686,139 @@ void openxr_apply_config(const PackageConfig& cfg) {
     store_milli(g_pos_y_micro, cfg.controller_pos_y_offset_m * 1000.0f);
     store_milli(g_pos_z_micro, cfg.controller_pos_z_offset_m * 1000.0f);
     g_swap_grip_trigger.store(cfg.swap_grip_trigger, std::memory_order_relaxed);
-    PQB_INFO(TAG, "config: swapGrip=%d pitch=%.2f yaw=%.2f posY=%.3f posZ=%.3f",
-             cfg.swap_grip_trigger ? 1 : 0, cfg.controller_pitch_offset_deg,
-             cfg.controller_yaw_offset_deg, cfg.controller_pos_y_offset_m,
-             cfg.controller_pos_z_offset_m);
+    g_controller_render_mode.store(static_cast<int>(cfg.controller_render_mode), std::memory_order_relaxed);
+
+    g_remap_swap_hands.store(cfg.input_remap.swap_hands, std::memory_order_relaxed);
+    g_remap_swap_sticks.store(cfg.input_remap.swap_thumbsticks, std::memory_order_relaxed);
+    g_remap_invert_y.store(cfg.input_remap.invert_thumbstick_y, std::memory_order_relaxed);
+    g_remap_bridge_touch.store(cfg.input_remap.bridge_trigger_to_touch, std::memory_order_relaxed);
+    g_remap_trigger_src.store(static_cast<int>(cfg.input_remap.trigger_source), std::memory_order_relaxed);
+    g_remap_grip_src.store(static_cast<int>(cfg.input_remap.grip_source), std::memory_order_relaxed);
+    g_remap_primary_ax_src.store(static_cast<int>(cfg.input_remap.primary_ax_source), std::memory_order_relaxed);
+    g_remap_secondary_by_src.store(static_cast<int>(cfg.input_remap.secondary_by_source), std::memory_order_relaxed);
+    g_remap_stick_click_src.store(static_cast<int>(cfg.input_remap.thumbstick_click_source), std::memory_order_relaxed);
+    g_remap_menu_src.store(static_cast<int>(cfg.input_remap.menu_source), std::memory_order_relaxed);
+
+    PQB_INFO(TAG, "config: swapGrip=%d renderMode=%d remap(hands=%d sticks=%d invY=%d bridge=%d trig=%d grip=%d ax=%d by=%d sc=%d menu=%d)",
+             cfg.swap_grip_trigger ? 1 : 0, static_cast<int>(cfg.controller_render_mode),
+             cfg.input_remap.swap_hands ? 1 : 0, cfg.input_remap.swap_thumbsticks ? 1 : 0,
+             cfg.input_remap.invert_thumbstick_y ? 1 : 0, cfg.input_remap.bridge_trigger_to_touch ? 1 : 0,
+             static_cast<int>(cfg.input_remap.trigger_source), static_cast<int>(cfg.input_remap.grip_source),
+             static_cast<int>(cfg.input_remap.primary_ax_source), static_cast<int>(cfg.input_remap.secondary_by_source),
+             static_cast<int>(cfg.input_remap.thumbstick_click_source), static_cast<int>(cfg.input_remap.menu_source));
+}
+
+void* openxr_wrap_proc_addr(const char* symbol_name, void* orig_fn) {
+    if (!symbol_name) return orig_fn;
+
+    if (std::strcmp(symbol_name, "xrEnumerateRenderModelPathsFB") == 0) {
+        return reinterpret_cast<void*>(hooked_xrEnumerateRenderModelPathsFB);
+    }
+    if (std::strcmp(symbol_name, "xrGetRenderModelPropertiesFB") == 0) {
+        return reinterpret_cast<void*>(hooked_xrGetRenderModelPropertiesFB);
+    }
+    if (std::strcmp(symbol_name, "xrLoadRenderModelFB") == 0) {
+        return reinterpret_cast<void*>(hooked_xrLoadRenderModelFB);
+    }
+    if (!orig_fn) return orig_fn;
+    if (std::strcmp(symbol_name, "xrEnumerateInstanceExtensionProperties") == 0) {
+        return wrap_slot(g_orig_enumerate_exts, hooked_xrEnumerateInstanceExtensionProperties, orig_fn);
+    }
+    if (std::strcmp(symbol_name, "xrCreateSession") == 0) {
+        return wrap_slot(g_orig_create_session, hooked_xrCreateSession, orig_fn);
+    }
+    if (std::strcmp(symbol_name, "xrDestroySession") == 0) {
+        return wrap_slot(g_orig_destroy_session, hooked_xrDestroySession, orig_fn);
+    }
+    if (std::strcmp(symbol_name, "xrEndFrame") == 0) {
+        return wrap_slot(g_orig_end_frame, hooked_xrEndFrame, orig_fn);
+    }
+
+    if (std::strcmp(symbol_name, "xrGetInstanceProcAddr") == 0) {
+        return wrap_slot(g_orig_get_proc_addr, hooked_xrGetInstanceProcAddr, orig_fn);
+    }
+    if (std::strcmp(symbol_name, "xrCreateInstance") == 0) {
+        return wrap_slot(g_orig_create_instance, hooked_xrCreateInstance, orig_fn);
+    }
+    if (std::strcmp(symbol_name, "xrDestroyInstance") == 0) {
+        return wrap_slot(g_orig_destroy_instance, hooked_xrDestroyInstance, orig_fn);
+    }
+    if (std::strcmp(symbol_name, "xrSuggestInteractionProfileBindings") == 0) {
+        return wrap_slot(g_orig_suggest, hooked_xrSuggestInteractionProfileBindings, orig_fn);
+    }
+    if (std::strcmp(symbol_name, "xrGetCurrentInteractionProfile") == 0) {
+        return wrap_slot(g_orig_get_current_profile, hooked_xrGetCurrentInteractionProfile, orig_fn);
+    }
+    if (std::strcmp(symbol_name, "xrCreateActionSpace") == 0) {
+        return wrap_slot(g_orig_create_action_space, hooked_xrCreateActionSpace, orig_fn);
+    }
+    if (std::strcmp(symbol_name, "xrDestroySpace") == 0) {
+        return wrap_slot(g_orig_destroy_space, hooked_xrDestroySpace, orig_fn);
+    }
+    if (std::strcmp(symbol_name, "xrLocateSpace") == 0) {
+        return wrap_slot(g_orig_locate_space, hooked_xrLocateSpace, orig_fn);
+    }
+    if (std::strcmp(symbol_name, "xrAttachSessionActionSets") == 0) {
+        return wrap_slot(g_orig_attach_action_sets, hooked_xrAttachSessionActionSets, orig_fn);
+    }
+    if (std::strcmp(symbol_name, "xrPollEvent") == 0) {
+        return wrap_slot(g_orig_poll_event, hooked_xrPollEvent, orig_fn);
+    }
+    if (std::strcmp(symbol_name, "xrSyncActions") == 0) {
+        return wrap_slot(g_orig_sync_actions, hooked_xrSyncActions, orig_fn);
+    }
+    if (std::strcmp(symbol_name, "xrGetActionStatePose") == 0) {
+        return wrap_slot(g_orig_get_state_pose, hooked_xrGetActionStatePose, orig_fn);
+    }
+    if (std::strcmp(symbol_name, "xrGetActionStateBoolean") == 0) {
+        return wrap_slot(g_orig_get_state_bool, hooked_xrGetActionStateBoolean, orig_fn);
+    }
+    if (std::strcmp(symbol_name, "xrGetActionStateFloat") == 0) {
+        return wrap_slot(g_orig_get_state_float, hooked_xrGetActionStateFloat, orig_fn);
+    }
+    if (std::strcmp(symbol_name, "xrGetActionStateVector2f") == 0) {
+        return wrap_slot(g_orig_get_state_vec2, hooked_xrGetActionStateVector2f, orig_fn);
+    }
+
+    return orig_fn;
+}
+
+void openxr_on_loader_loaded(void* loader_handle) {
+    if (!loader_handle) return;
+
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        g_loader_handle = loader_handle;
+    }
+
+    void* gipa = dlsym(loader_handle, "xrGetInstanceProcAddr");
+    if (gipa) {
+        openxr_wrap_proc_addr("xrGetInstanceProcAddr", gipa);
+    }
+    if (void* ee = dlsym(loader_handle, "xrEnumerateInstanceExtensionProperties")) {
+        openxr_wrap_proc_addr("xrEnumerateInstanceExtensionProperties", ee);
+    }
+    if (void* ci = dlsym(loader_handle, "xrCreateInstance")) {
+        openxr_wrap_proc_addr("xrCreateInstance", ci);
+    }
+    if (void* di = dlsym(loader_handle, "xrDestroyInstance")) {
+        openxr_wrap_proc_addr("xrDestroyInstance", di);
+    }
+
+    g_hooks_installed.store(true, std::memory_order_release);
+    PQB_INFO(TAG, "OpenXR loader ready handle=%p gipa=%p", loader_handle, gipa);
 }
 
 void openxr_install_hooks() {
     if (g_hooks_installed.load(std::memory_order_acquire)) return;
 
-    dl_iterate_phdr([](dl_phdr_info* info, size_t size, void* data) -> int {
-        if (info && info->dlpi_name && std::strstr(info->dlpi_name, kLoaderSoname)) {
-            on_library_mapped(info, size, data);
-        }
-        return 0;
-    }, nullptr);
-
-    if (g_hooks_installed.load(std::memory_order_acquire)) return;
-
-    void* handle = dlopen(kLoaderSoname, RTLD_NOW | RTLD_NOLOAD);
-    if (handle) {
-        dlclose(handle);
-        try_install(kLoaderSoname);
+    void* handle = dlopen("libpqb_ovrport_openxr.so", RTLD_NOW | RTLD_NOLOAD);
+    if (!handle) {
+        handle = dlopen("libopenxr_loader.so", RTLD_NOW | RTLD_NOLOAD);
     }
-    if (!g_hooks_installed.load(std::memory_order_acquire)) {
-        PQB_INFO(TAG, "OpenXR loader not resident yet; hooks install on first load");
+    if (handle) {
+        openxr_on_loader_loaded(handle);
+        dlclose(handle);
     }
 }
 

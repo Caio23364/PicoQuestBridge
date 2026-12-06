@@ -1,35 +1,58 @@
 package com.picoquest.bridge.xposed
 
+import android.content.Context
+import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
+import com.picoquest.bridge.data.ConfigContract
 import com.picoquest.bridge.data.PackageConfig
 import de.robv.android.xposed.XSharedPreferences
-import kotlinx.serialization.json.Json
+import de.robv.android.xposed.XposedHelpers
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
 object XposedConfigReader {
     private const val TAG = "PicoQuestBridge"
-    const val MODULE_PACKAGE = "com.picoquest.bridge"
+    const val MODULE_PACKAGE = ConfigContract.MODULE_PACKAGE
     const val PREFS_NAME = "pqb_prefs"
     const val KEY_CONFIGS_JSON = "configs_json"
     const val KEY_ENABLED_PACKAGES = "enabled_packages"
     const val KEY_FILE_LOG_ENABLED = "file_log_enabled"
     const val KEY_BRIDGE_DISABLED = "bridge_disabled"
 
-    const val PRIMARY_CONFIG_PATH = "/data/local/tmp/pico_quest_bridge/enabled_packages.json"
-    const val FALLBACK_CONFIG_PATH = "/data/adb/pico_quest_bridge/enabled_packages.json"
-    const val PRIMARY_FILE_LOG_PATH = "/data/local/tmp/pico_quest_bridge/file_log_enabled"
-    const val FALLBACK_FILE_LOG_PATH = "/data/adb/pico_quest_bridge/file_log_enabled"
-    const val PRIMARY_DISABLE_PATH = "/data/local/tmp/pico_quest_bridge/disable"
-    const val FALLBACK_DISABLE_PATH = "/data/adb/pico_quest_bridge/disable"
+    const val PRIMARY_CONFIG_PATH = ConfigSnapshotResolver.PRIMARY_CONFIG_PATH
+    const val FALLBACK_CONFIG_PATH = ConfigSnapshotResolver.FALLBACK_CONFIG_PATH
+    const val PRIMARY_FILE_LOG_PATH = ConfigSnapshotResolver.PRIMARY_FILE_LOG_PATH
+    const val FALLBACK_FILE_LOG_PATH = ConfigSnapshotResolver.FALLBACK_FILE_LOG_PATH
+    const val PRIMARY_DISABLE_PATH = ConfigSnapshotResolver.PRIMARY_DISABLE_PATH
+    const val FALLBACK_DISABLE_PATH = ConfigSnapshotResolver.FALLBACK_DISABLE_PATH
 
     @Volatile var processTag: String = "unknown"
     @Volatile private var cachedPrefs: XSharedPreferences? = null
     private val loggedSources = ConcurrentHashMap.newKeySet<String>()
 
-    private val json = Json {
-        ignoreUnknownKeys = true
-        encodeDefaults = true
+    private fun systemContext(): Context? {
+        return try {
+            val activityThreadClass = Class.forName("android.app.ActivityThread")
+            val currentThread = XposedHelpers.callStaticMethod(activityThreadClass, "currentActivityThread")
+            val sysCtx = if (currentThread != null) {
+                XposedHelpers.callMethod(currentThread, "getSystemContext") as? Context
+            } else {
+                null
+            }
+            sysCtx ?: (XposedHelpers.callStaticMethod(activityThreadClass, "currentApplication") as? Context)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun readSettingString(key: String): String? {
+        return try {
+            val ctx = systemContext() ?: return null
+            Settings.Global.getString(ctx.contentResolver, key)
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun getPrefs(): XSharedPreferences? {
@@ -57,101 +80,131 @@ object XposedConfigReader {
         }
     }
 
-    fun loadForPackage(packageName: String): PackageConfig? {
-        val map = loadAll() ?: return null
-        return map[packageName]?.takeIf { it.enabled }
-    }
-
-    fun loadAll(): Map<String, PackageConfig>? = readConfigMap()
-
-    fun enabledPackages(): Set<String> =
-        loadAll()?.filterValues { it.enabled }?.keys ?: emptySet()
-
-    fun isModuleDisabled(): Boolean {
-        if (safeExists(PRIMARY_DISABLE_PATH) || safeExists(FALLBACK_DISABLE_PATH)) return true
-        return try {
-            getPrefs()?.getBoolean(KEY_BRIDGE_DISABLED, false) ?: false
-        } catch (_: Throwable) {
-            false
-        }
-    }
-
-    fun isFileLogEnabled(): Boolean {
-        for (path in listOf(PRIMARY_FILE_LOG_PATH, FALLBACK_FILE_LOG_PATH)) {
-            try {
-                val f = File(path)
-                if (f.canRead()) {
-                    val content = f.readText().trim()
-                    if (content.isNotEmpty()) return content != "0"
-                }
-            } catch (_: Throwable) {
-            }
-        }
-        return try {
-            getPrefs()?.getBoolean(KEY_FILE_LOG_ENABLED, true) ?: true
-        } catch (_: Throwable) {
-            true
-        }
-    }
-
     private fun safeExists(path: String): Boolean = try {
         File(path).exists()
     } catch (_: Throwable) {
         false
     }
 
-    private fun decode(raw: String): Map<String, PackageConfig>? = try {
-        json.decodeFromString<Map<String, PackageConfig>>(raw)
+    private fun safeReadText(path: String): String? = try {
+        val f = File(path)
+        if (f.canRead()) f.readText() else null
     } catch (_: Throwable) {
         null
     }
 
-    private fun reportSource(source: String, count: Int) {
-        if (loggedSources.add("$processTag/$source")) {
-            Log.i(TAG, "[Xposed][Config] proc=$processTag source=$source enabled=$count")
-        }
-    }
+    private val resolver = ConfigSnapshotResolver(
+        sources = object : ConfigSources {
+            override fun readSettingsGeneration(): String? =
+                readSettingString(ConfigContract.SETTING_GENERATION)
 
-    private fun readConfigMap(): Map<String, PackageConfig>? {
-        try {
-            val prefs = getPrefs()
-            if (prefs != null) {
-                val fromJson = prefs.getString(KEY_CONFIGS_JSON, null)
-                if (!fromJson.isNullOrBlank()) {
-                    val map = decode(fromJson)
-                    if (map != null) {
-                        reportSource("XSharedPreferences(pqb_prefs)", map.size)
-                        return map
-                    }
-                }
-                val set = prefs.getStringSet(KEY_ENABLED_PACKAGES, null)
-                if (!set.isNullOrEmpty()) {
-                    val map = set.associateWith { PackageConfig(enabled = true) }
-                    reportSource("XSharedPreferences(pqb_prefs:set)", map.size)
-                    return map
+            override fun readSettingsConfig(): String? =
+                readSettingString(ConfigContract.SETTING_CONFIG)
+
+            override fun readSettingsDisabled(): Boolean? {
+                val raw = readSettingString(ConfigContract.SETTING_DISABLED)?.trim() ?: return null
+                return when (raw) {
+                    "1", "true" -> true
+                    "0", "false" -> false
+                    else -> null
                 }
             }
-        } catch (_: Throwable) {
-        }
-        for (path in listOf(PRIMARY_CONFIG_PATH, FALLBACK_CONFIG_PATH)) {
-            try {
-                val f = File(path)
-                if (f.canRead()) {
-                    val content = f.readText()
-                    if (content.isNotBlank()) {
-                        val map = decode(content)
-                        if (map != null) {
-                            reportSource(path, map.size)
-                            return map
-                        }
-                    }
+
+            override fun readSettingsFileLog(): Boolean? {
+                val raw = readSettingString(ConfigContract.SETTING_FILE_LOG)?.trim() ?: return null
+                return when (raw) {
+                    "0", "false" -> false
+                    "1", "true" -> true
+                    else -> null
+                }
+            }
+
+            override fun readXposedPrefsConfig(): String? = try {
+                getPrefs()?.getString(KEY_CONFIGS_JSON, null)
+            } catch (_: Throwable) {
+                null
+            }
+
+            override fun readXposedPrefsEnabledSet(): Set<String>? = try {
+                getPrefs()?.getStringSet(KEY_ENABLED_PACKAGES, null)
+            } catch (_: Throwable) {
+                null
+            }
+
+            override fun readXposedPrefsDisabled(): Boolean? = try {
+                val prefs = getPrefs()
+                if (prefs != null && prefs.contains(KEY_BRIDGE_DISABLED)) {
+                    prefs.getBoolean(KEY_BRIDGE_DISABLED, false)
+                } else {
+                    null
                 }
             } catch (_: Throwable) {
+                null
             }
+
+            override fun readXposedPrefsFileLog(): Boolean? = try {
+                val prefs = getPrefs()
+                if (prefs != null && prefs.contains(KEY_FILE_LOG_ENABLED)) {
+                    prefs.getBoolean(KEY_FILE_LOG_ENABLED, true)
+                } else {
+                    null
+                }
+            } catch (_: Throwable) {
+                null
+            }
+
+            override fun readFileConfig(path: String): String? = safeReadText(path)
+
+            override fun fileExists(path: String): Boolean = safeExists(path)
+
+            override fun readFileText(path: String): String? = safeReadText(path)
+        },
+        elapsedRealtimeMs = { SystemClock.elapsedRealtime() },
+        probeIntervalMs = 400L,
+        onSourceChanged = { source, count, disabled ->
+            val key = "$processTag/$source/$count/$disabled"
+            if (loggedSources.add(key)) {
+                if (source == "none") {
+                    Log.w(TAG, "[Xposed][Config] proc=$processTag no config source readable")
+                } else {
+                    Log.i(TAG, "[Xposed][Config] proc=$processTag source=$source enabled=$count disabled=$disabled")
+                }
+            }
+        },
+        onStaleRetained = {
+            Log.w(TAG, "[Xposed][Config] proc=$processTag all sources failed; retaining stale snapshot")
         }
-        if (loggedSources.add("$processTag/none")) {
-            Log.w(TAG, "[Xposed][Config] proc=$processTag no config source readable")
-        }
-        return null
+    )
+
+    fun loadForPackage(packageName: String): PackageConfig? {
+        if (packageName == MODULE_PACKAGE) return null
+        val snap = resolver.snapshot()
+        if (snap.bridgeDisabled) return null
+        return snap.configs[packageName]?.takeIf { it.enabled }
     }
+
+    fun loadAll(): Map<String, PackageConfig>? {
+        val snap = resolver.snapshot()
+        if (snap.source == "none") return null
+        return snap.configs
+    }
+
+    fun enabledPackages(): Set<String> {
+        val snap = resolver.snapshot()
+        if (snap.bridgeDisabled) return emptySet()
+        return snap.configs.filterValues { it.enabled }.keys
+    }
+
+    fun isModuleDisabled(): Boolean = resolver.snapshot().bridgeDisabled
+
+    fun isFileLogEnabled(): Boolean = resolver.snapshot().fileLogEnabled
+
+    fun isPackageActive(packageName: String): Boolean {
+        if (packageName == MODULE_PACKAGE) return false
+        val snap = resolver.snapshot()
+        if (snap.bridgeDisabled) return false
+        return snap.configs[packageName]?.enabled == true
+    }
+
+    fun currentGenerationKey(): String = resolver.snapshot().generationKey
 }

@@ -1,6 +1,7 @@
 #include "dlopen_hook.hpp"
 #include "logger.hpp"
 #include "config.hpp"
+#include "openxr_hooks.hpp"
 #include "zygisk.hpp"
 
 #include <android/dlext.h>
@@ -12,12 +13,14 @@
 #include <dlfcn.h>
 #include <elf.h>
 #include <fcntl.h>
+#include <jni.h>
 #include <link.h>
 #include <mutex>
 #include <set>
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/system_properties.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -42,6 +45,11 @@ std::atomic<bool> g_hooks_installed{false};
 
 void* g_old_dlopen = nullptr;
 void* g_old_android_dlopen_ext = nullptr;
+void* g_old_dlsym = nullptr;
+void* g_old_system_property_get = nullptr;
+void* g_old_lemonloader_get_data_dir = nullptr;
+void* g_bootstrap_handle = nullptr;
+void* g_ovrport_openxr_handle = nullptr;
 using LoaderDlopenFn = void* (*)(const char*, int, const void*);
 using LoaderAndroidDlopenExtFn = void* (*)(const char*, int, const android_dlextinfo*, const void*);
 LoaderDlopenFn g_loader_dlopen = nullptr;
@@ -50,14 +58,22 @@ LoaderAndroidDlopenExtFn g_loader_android_dlopen_ext = nullptr;
 const char* const kZygiskInitTargets[] = {
     "libnativeloader.so", "libart.so", "libopenjdk.so", "libandroid_runtime.so",
     "libunity.so", "libmain.so", "libil2cpp.so", "libUnityOpenXR.so",
-    "libOVRPlugin.so", "libUE4.so", "libUnreal.so",
+    "libOculusXRPlugin.so", "libOVRPlugin.so", "libBootstrap.so",
+    "libUE4.so", "libUnreal.so",
 };
 
 const char* const kElfPatchTargets[] = {
     "libunity.so", "libmain.so", "libil2cpp.so", "libUnityOpenXR.so",
-    "libOVRPlugin.so", "libUE4.so", "libUnreal.so",
+    "libOculusXRPlugin.so", "libOVRPlugin.so", "libBootstrap.so",
+    "libUE4.so", "libUnreal.so",
     "libpqb_ovrport_openxr.so", "libpqb_ovrplatform.so", "libpqb_ovrplugin.so",
     "libpico_vrapi_shim.so",
+};
+
+const char* const kEngineOpenxrPatchTargets[] = {
+    "libunity.so", "libmain.so", "libil2cpp.so", "libUnityOpenXR.so",
+    "libOculusXRPlugin.so", "libOVRPlugin.so", "libpqb_ovrplugin.so",
+    "libUE4.so", "libUnreal.so",
 };
 
 bool ends_with(const char* str, const char* suffix) {
@@ -109,6 +125,11 @@ bool is_elf_patch_target(const char* path) {
     return matches_list(path, kElfPatchTargets, sizeof(kElfPatchTargets) / sizeof(kElfPatchTargets[0]));
 }
 
+bool is_engine_openxr_patch_target(const char* path) {
+    return matches_list(path, kEngineOpenxrPatchTargets,
+                        sizeof(kEngineOpenxrPatchTargets) / sizeof(kEngineOpenxrPatchTargets[0]));
+}
+
 struct RedirectTarget {
     std::string shim_basename;
     bool preload_pxr = false;
@@ -122,6 +143,8 @@ bool resolve_redirect(const char* filename, RedirectTarget& out) {
         {"libopenxr_loader.so", "libpqb_ovrport_openxr.so", false, false},
         {"libopenxr_loader_pico.so", "libpqb_openxr_pico.so", false, false},
         {"libovrplatformloader.so", "libpqb_ovrplatform.so", false, false},
+        {"libovrplatform.so", "libpqb_ovrplatform.so", false, false},
+        {"libOVRPlatform.so", "libpqb_ovrplatform.so", false, false},
         {"libovrplatformloader_meta.so", "libpqb_ovrplatform_meta.so", false, false},
         {"libovrplatformloader_meta_q1.so", "libpqb_ovrplatform_meta_q1.so", false, false},
         {"libpxrplatformloader.so", "libpqb_pxrplatform.so", false, false},
@@ -163,6 +186,9 @@ void* call_orig_android_dlopen_ext_with_caller(const char* filename, int flags, 
 
 void* hook_dlopen(const char* filename, int flags);
 void* hook_android_dlopen_ext(const char* filename, int flags, const android_dlextinfo* extinfo);
+void* hook_dlsym(void* handle, const char* symbol);
+int hook_system_property_get(const char* name, char* value);
+void hook_lemonloader_get_data_dir();
 
 uintptr_t resolve_dyn_ptr(uintptr_t base, uintptr_t raw, uintptr_t min_addr, uintptr_t max_addr) {
     if (raw == 0) return 0;
@@ -214,7 +240,9 @@ bool write_got_slot(void** slot, void* replacement, void** saved_orig) {
     return true;
 }
 
-int patch_rela_table(uintptr_t base, const Elf64_Rela* table, size_t count, const Elf64_Sym* symtab, const char* strtab) {
+int patch_rela_table(uintptr_t base, const Elf64_Rela* table, size_t count,
+                     const Elf64_Sym* symtab, const char* strtab,
+                     bool patch_openxr_dlsym, bool patch_lemonloader) {
     if (!table || !symtab || !strtab || count == 0) return 0;
     int patched = 0;
     for (size_t i = 0; i < count; ++i) {
@@ -228,6 +256,25 @@ int patch_rela_table(uintptr_t base, const Elf64_Rela* table, size_t count, cons
             if (write_got_slot(slot, reinterpret_cast<void*>(hook_dlopen), &g_old_dlopen)) patched++;
         } else if (std::strcmp(sym_name, "android_dlopen_ext") == 0) {
             if (write_got_slot(slot, reinterpret_cast<void*>(hook_android_dlopen_ext), &g_old_android_dlopen_ext)) patched++;
+        } else if (patch_openxr_dlsym && std::strcmp(sym_name, "dlsym") == 0) {
+            if (write_got_slot(slot, reinterpret_cast<void*>(hook_dlsym), &g_old_dlsym)) patched++;
+        } else if (patch_openxr_dlsym && g_config.simulate_meta_services &&
+                   g_config.spoof_profile != SpoofProfile::DISABLED &&
+                   std::strcmp(sym_name, "__system_property_get") == 0) {
+            if (write_got_slot(slot, reinterpret_cast<void*>(hook_system_property_get), &g_old_system_property_get)) {
+                patched++;
+            }
+        } else if (patch_openxr_dlsym && std::strncmp(sym_name, "xr", 2) == 0) {
+            if (slot && *slot) {
+                void* wrapped = pqb::openxr_wrap_proc_addr(sym_name, *slot);
+                if (wrapped && wrapped != *slot && write_got_slot(slot, wrapped, nullptr)) {
+                    patched++;
+                }
+            }
+        } else if (patch_lemonloader && std::strcmp(sym_name, "_ZN11AndroidData10GetDataDirEv") == 0) {
+            if (write_got_slot(slot, reinterpret_cast<void*>(hook_lemonloader_get_data_dir), &g_old_lemonloader_get_data_dir)) {
+                patched++;
+            }
         }
     }
     return patched;
@@ -278,14 +325,16 @@ int patch_single_elf(dl_phdr_info* info) {
     const Elf64_Sym* symtab = reinterpret_cast<const Elf64_Sym*>(resolve_dyn_ptr(base, symtab_raw, min_addr, max_addr));
     if (!strtab || !symtab) return 0;
 
+    bool patch_openxr_dlsym = is_engine_openxr_patch_target(info->dlpi_name);
+    bool patch_lemonloader = match_library_name(info->dlpi_name, "libBootstrap.so");
     int patched = 0;
     if (jmprel_raw && pltrelsz > 0 && pltrel_type == DT_RELA) {
         const Elf64_Rela* jmprel = reinterpret_cast<const Elf64_Rela*>(resolve_dyn_ptr(base, jmprel_raw, min_addr, max_addr));
-        patched += patch_rela_table(base, jmprel, pltrelsz / sizeof(Elf64_Rela), symtab, strtab);
+        patched += patch_rela_table(base, jmprel, pltrelsz / sizeof(Elf64_Rela), symtab, strtab, patch_openxr_dlsym, patch_lemonloader);
     }
     if (rela_raw && relasz > 0) {
         const Elf64_Rela* rela = reinterpret_cast<const Elf64_Rela*>(resolve_dyn_ptr(base, rela_raw, min_addr, max_addr));
-        patched += patch_rela_table(base, rela, relasz / sizeof(Elf64_Rela), symtab, strtab);
+        patched += patch_rela_table(base, rela, relasz / sizeof(Elf64_Rela), symtab, strtab, patch_openxr_dlsym, patch_lemonloader);
     }
     return patched;
 }
@@ -350,9 +399,15 @@ void* load_shim(const std::string& basename, const char* orig_name, int flags) {
 
         if (handle) {
             g_handle_cache[basename] = handle;
+            if (basename == "libpqb_ovrport_openxr.so") {
+                g_ovrport_openxr_handle = handle;
+            }
             newly_loaded = true;
             PQB_HOOK(TAG, "Loaded %s -> %s handle=%p", orig_name ? orig_name : basename.c_str(), basename.c_str(), handle);
         }
+    }
+    if (newly_loaded && basename == "libpqb_ovrport_openxr.so") {
+        pqb::openxr_on_loader_loaded(handle);
     }
     if (newly_loaded && is_elf_patch_target(basename.c_str())) {
         patch_loaded_target_elfs();
@@ -393,6 +448,9 @@ void* hook_dlopen(const char* filename, int flags) {
     }
     void* handle = call_orig_dlopen_with_caller(filename, flags, caller);
     if (handle && !g_in_redirect && is_elf_patch_target(filename)) {
+        if (match_library_name(filename, "libBootstrap.so")) {
+            g_bootstrap_handle = handle;
+        }
         PQB_INFO(TAG, "target dlopen loaded: %s handle=%p", filename, handle);
         patch_loaded_target_elfs();
     }
@@ -414,10 +472,155 @@ void* hook_android_dlopen_ext(const char* filename, int flags, const android_dle
     }
     void* handle = call_orig_android_dlopen_ext_with_caller(filename, flags, extinfo, caller);
     if (handle && !g_in_redirect && is_elf_patch_target(filename)) {
+        if (match_library_name(filename, "libBootstrap.so")) {
+            g_bootstrap_handle = handle;
+        }
         PQB_INFO(TAG, "target android_dlopen_ext loaded: %s handle=%p", filename, handle);
         patch_loaded_target_elfs();
     }
     return handle;
+}
+
+void hook_lemonloader_get_data_dir() {
+    using GetEnvFn = JNIEnv* (*)();
+    void* handle = g_bootstrap_handle;
+    if (!handle) {
+        handle = call_orig_dlopen("libBootstrap.so", RTLD_NOW | RTLD_NOLOAD);
+    }
+    if (handle) {
+        auto get_env_fn = reinterpret_cast<GetEnvFn>(dlsym(handle, "_ZN4Core6GetEnvEv"));
+        auto** data_dir_ptr = reinterpret_cast<char**>(dlsym(handle, "_ZN11AndroidData7DataDirE"));
+        auto* current_activity_ptr = reinterpret_cast<jobject*>(dlsym(handle, "_ZN11AndroidData15CurrentActivityE"));
+        if (get_env_fn && data_dir_ptr) {
+            JNIEnv* env = get_env_fn();
+            if (env) {
+                jclass up_cls = env->FindClass("com/unity3d/player/UnityPlayer");
+                if (up_cls && !env->ExceptionCheck()) {
+                    jfieldID fid = env->GetStaticFieldID(up_cls, "currentActivity", "Landroid/app/Activity;");
+                    jobject act = (fid && !env->ExceptionCheck()) ? env->GetStaticObjectField(up_cls, fid) : nullptr;
+                    if (act && !env->ExceptionCheck()) {
+                        if (current_activity_ptr) {
+                            *current_activity_ptr = env->NewGlobalRef(act);
+                        }
+                        jclass act_cls = env->FindClass("android/app/Activity");
+                        jmethodID get_ext = (act_cls && !env->ExceptionCheck())
+                            ? env->GetMethodID(act_cls, "getExternalFilesDir", "(Ljava/lang/String;)Ljava/io/File;")
+                            : nullptr;
+                        jobject file_obj = (get_ext && !env->ExceptionCheck())
+                            ? env->CallObjectMethod(act, get_ext, nullptr)
+                            : nullptr;
+                        jclass file_cls = (file_obj && !env->ExceptionCheck())
+                            ? env->FindClass("java/io/File")
+                            : nullptr;
+                        jmethodID to_str = (file_cls && !env->ExceptionCheck())
+                            ? env->GetMethodID(file_cls, "toString", "()Ljava/lang/String;")
+                            : nullptr;
+                        jstring jpath = (to_str && !env->ExceptionCheck())
+                            ? static_cast<jstring>(env->CallObjectMethod(file_obj, to_str))
+                            : nullptr;
+                        if (jpath && !env->ExceptionCheck()) {
+                            const char* utf = env->GetStringUTFChars(jpath, nullptr);
+                            if (utf) {
+                                *data_dir_ptr = strdup(utf);
+                                env->ReleaseStringUTFChars(jpath, utf);
+                                PQB_HOOK(TAG, "Fixed LemonLoader AndroidData::DataDir UAF -> %s", *data_dir_ptr);
+                                env->DeleteLocalRef(jpath);
+                                if (file_cls) env->DeleteLocalRef(file_cls);
+                                if (file_obj) env->DeleteLocalRef(file_obj);
+                                if (act_cls) env->DeleteLocalRef(act_cls);
+                                env->DeleteLocalRef(act);
+                                env->DeleteLocalRef(up_cls);
+                                return;
+                            }
+                        }
+                        if (jpath) env->DeleteLocalRef(jpath);
+                        if (file_cls) env->DeleteLocalRef(file_cls);
+                        if (file_obj) env->DeleteLocalRef(file_obj);
+                        if (act_cls) env->DeleteLocalRef(act_cls);
+                        env->DeleteLocalRef(act);
+                    }
+                    env->DeleteLocalRef(up_cls);
+                }
+                if (env->ExceptionCheck()) env->ExceptionClear();
+            }
+        }
+    }
+    if (g_old_lemonloader_get_data_dir) {
+        reinterpret_cast<void (*)()>(g_old_lemonloader_get_data_dir)();
+    }
+}
+
+int hook_system_property_get(const char* name, char* value) {
+    if (name && value && g_config.simulate_meta_services && g_config.spoof_profile != SpoofProfile::DISABLED) {
+        const bool q2 = (g_config.spoof_profile == SpoofProfile::QUEST_2);
+        const char* spoofed = nullptr;
+        if (std::strcmp(name, "ro.product.brand") == 0 ||
+            std::strcmp(name, "ro.product.system.brand") == 0 ||
+            std::strcmp(name, "ro.product.system_ext.brand") == 0 ||
+            std::strcmp(name, "ro.product.product.brand") == 0) {
+            spoofed = "oculus";
+        } else if (std::strcmp(name, "ro.product.manufacturer") == 0 ||
+                   std::strcmp(name, "ro.product.system.manufacturer") == 0 ||
+                   std::strcmp(name, "ro.product.system_ext.manufacturer") == 0 ||
+                   std::strcmp(name, "ro.product.product.manufacturer") == 0) {
+            spoofed = "Oculus";
+        } else if (std::strcmp(name, "ro.product.model") == 0 ||
+                   std::strcmp(name, "ro.product.system.model") == 0 ||
+                   std::strcmp(name, "ro.product.system_ext.model") == 0 ||
+                   std::strcmp(name, "ro.product.product.model") == 0) {
+            spoofed = q2 ? "Quest 2" : "Quest";
+        } else if (std::strcmp(name, "ro.product.device") == 0 ||
+                   std::strcmp(name, "ro.product.name") == 0 ||
+                   std::strcmp(name, "ro.build.product") == 0 ||
+                   std::strcmp(name, "ro.product.system.device") == 0 ||
+                   std::strcmp(name, "ro.product.system.name") == 0 ||
+                   std::strcmp(name, "ro.product.system_ext.device") == 0 ||
+                   std::strcmp(name, "ro.product.system_ext.name") == 0 ||
+                   std::strcmp(name, "ro.product.product.device") == 0 ||
+                   std::strcmp(name, "ro.product.product.name") == 0) {
+            spoofed = q2 ? "hollywood" : "monterey";
+        } else if (std::strcmp(name, "ro.product.board") == 0) {
+            spoofed = q2 ? "kona" : "napali";
+        } else if (std::strcmp(name, "ro.ovr.os.api.version") == 0) {
+            spoofed = "160";
+        } else if (std::strcmp(name, "ro.vros.build.version") == 0) {
+            spoofed = "210";
+        } else if (std::strcmp(name, "ro.ovr.displaydensity") == 0) {
+            spoofed = "25.5";
+        } else if (std::strcmp(name, "ro.build.fingerprint") == 0 ||
+                   std::strcmp(name, "ro.system.build.fingerprint") == 0 ||
+                   std::strcmp(name, "ro.system_ext.build.fingerprint") == 0) {
+            spoofed = q2
+                ? "oculus/hollywood/hollywood:14/UP1A.231005.007.A1/52371960020200150:user/release-keys"
+                : "oculus/monterey/monterey:10/QQ3A.200805.001/52371960020200150:user/release-keys";
+        }
+        if (spoofed) {
+            size_t len = std::strlen(spoofed);
+            if (len >= PROP_VALUE_MAX) len = PROP_VALUE_MAX - 1;
+            std::memcpy(value, spoofed, len);
+            value[len] = '\0';
+            return static_cast<int>(len);
+        }
+    }
+    using PropGetFn = int (*)(const char*, char*);
+    if (g_old_system_property_get) {
+        return reinterpret_cast<PropGetFn>(g_old_system_property_get)(name, value);
+    }
+    return __system_property_get(name, value);
+}
+
+void* hook_dlsym(void* handle, const char* symbol) {
+    using DlsymFn = void* (*)(void*, const char*);
+    void* res = g_old_dlsym
+        ? reinterpret_cast<DlsymFn>(g_old_dlsym)(handle, symbol)
+        : dlsym(handle, symbol);
+    if (res != nullptr && symbol != nullptr && !g_in_redirect && std::strncmp(symbol, "xr", 2) == 0) {
+        void* wrapped = pqb::openxr_wrap_proc_addr(symbol, res);
+        if (wrapped != nullptr) {
+            return wrapped;
+        }
+    }
+    return res;
 }
 
 }

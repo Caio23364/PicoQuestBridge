@@ -1,0 +1,5 @@
+# Ensure shell scripts and Magisk module metadata always use Unix LF line endings
+*.sh text eol=lf
+magisk/module.prop text eol=lf
+magisk/META-INF/com/google/android/update-binary text eol=lf
+magisk/META-INF/com/google/android/updater-script text eol=lf

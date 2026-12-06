@@ -64,25 +64,37 @@ fun DiagnosticsScreen(
                     modifier = Modifier.padding(10.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Text("Status do Sistema", style = MaterialTheme.typography.titleSmall)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("System Status", style = MaterialTheme.typography.titleSmall)
+                        val synced = status.settingsSyncGeneration.isNotBlank()
+                        Text(
+                            text = "Sync: ${if (synced) "OK (${status.settingsSyncGeneration.takeLast(6)})" else "PENDING"}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (synced) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary
+                        )
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
-                            text = "Root: ${if (status.hasRoot) "OK" else "NÃO"}",
+                            text = "Root: ${if (status.hasRoot) "OK" else "NO"}",
                             style = MaterialTheme.typography.bodySmall,
                             color = if (status.hasRoot) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error,
                             modifier = Modifier.weight(1f)
                         )
                         Text(
-                            text = "Zygisk: ${if (status.zygiskModuleActive) "ATIVO" else "INATIVO"}",
+                            text = "Zygisk: ${if (status.zygiskModuleActive) "ACTIVE" else "INACTIVE"}",
                             style = MaterialTheme.typography.bodySmall,
                             color = if (status.zygiskModuleActive) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error,
                             modifier = Modifier.weight(1f)
                         )
                         Text(
-                            text = "Vector: ${if (status.xposedModuleActive) "ATIVO" else "INATIVO"}",
+                            text = "Vector: ${if (status.xposedModuleActive) "ACTIVE" else "INACTIVE"}",
                             style = MaterialTheme.typography.bodySmall,
                             color = if (status.xposedModuleActive) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error,
                             modifier = Modifier.weight(1f)
@@ -101,7 +113,7 @@ fun DiagnosticsScreen(
                             modifier = Modifier.weight(1f)
                         )
                         Text(
-                            text = "Modelo: ${status.deviceModel}",
+                            text = "Model: ${status.deviceModel}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -119,9 +131,9 @@ fun DiagnosticsScreen(
                 shape = RoundedCornerShape(8.dp)
             ) {
                 Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("Escopo Vector (obrigatório para VR)", style = MaterialTheme.typography.titleSmall)
+                    Text("Vector Scope (required for VR)", style = MaterialTheme.typography.titleSmall)
                     Text(
-                        "Marque no Vector/LSPosed: android, com.picovr.systemext, com.picoxr.xrshell, com.pvr.vrshell, com.pvr.appmanager, com.picoquest.bridge e o pacote do jogo. Sem 'android' o app inicia em 2D.",
+                        "Enable in Vector/LSPosed: android, com.picovr.systemext, com.picoxr.xrshell, com.pvr.vrshell, com.pvr.appmanager, com.picoquest.bridge, and the target game package. Without 'android', the app launches in 2D.",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -142,7 +154,7 @@ fun DiagnosticsScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Gravar Log em .txt Local (${if (fileLogEnabled) "ON" else "OFF"})",
+                            text = "Write Local .txt Log (${if (fileLogEnabled) "ON" else "OFF"})",
                             style = MaterialTheme.typography.titleSmall
                         )
                         Text(
@@ -174,7 +186,7 @@ fun DiagnosticsScreen(
                     FilterChip(
                         selected = selectedLevel == null,
                         onClick = { selectedLevel = null },
-                        label = { Text("TODOS (${logs.size})", style = MaterialTheme.typography.labelSmall) },
+                        label = { Text("ALL (${logs.size})", style = MaterialTheme.typography.labelSmall) },
                         modifier = Modifier.height(30.dp)
                     )
                     LogLevel.entries.forEach { level ->
@@ -199,7 +211,7 @@ fun DiagnosticsScreen(
                     ) {
                         Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Atualizar", style = MaterialTheme.typography.labelSmall)
+                        Text("Refresh", style = MaterialTheme.typography.labelSmall)
                     }
                     OutlinedButton(
                         onClick = {
@@ -211,7 +223,7 @@ fun DiagnosticsScreen(
                     ) {
                         Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Copiar", style = MaterialTheme.typography.labelSmall)
+                        Text("Copy", style = MaterialTheme.typography.labelSmall)
                     }
                     OutlinedButton(
                         onClick = onClearLogs,
@@ -220,7 +232,7 @@ fun DiagnosticsScreen(
                     ) {
                         Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Limpar", style = MaterialTheme.typography.labelSmall)
+                        Text("Clear", style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }
@@ -236,7 +248,7 @@ fun DiagnosticsScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "Nenhum log registrado ainda. Ative o jogo aqui e no escopo do Vector para ver os logs Zygisk + Xposed ao vivo.",
+                        text = "No logs recorded yet. Enable the game here and in Vector scope to view live Zygisk + Xposed logs.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

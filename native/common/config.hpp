@@ -10,6 +10,36 @@ enum class SpoofProfile {
     QUEST_1 = 2
 };
 
+enum class ControllerRenderMode {
+    NATIVE_ONLY = 0,
+    FB_RENDER_MODEL = 1,
+    OVERLAY_3D = 2,
+    BOTH = 3
+};
+
+enum class ControllerInputSource {
+    DEFAULT = 0,
+    TRIGGER = 1,
+    GRIP = 2,
+    PRIMARY_AX = 3,
+    SECONDARY_BY = 4,
+    THUMBSTICK_CLICK = 5,
+    MENU = 6
+};
+
+struct InputRemapConfig {
+    bool swap_hands = false;
+    bool swap_thumbsticks = false;
+    bool invert_thumbstick_y = false;
+    ControllerInputSource trigger_source = ControllerInputSource::DEFAULT;
+    ControllerInputSource grip_source = ControllerInputSource::DEFAULT;
+    ControllerInputSource primary_ax_source = ControllerInputSource::DEFAULT;
+    ControllerInputSource secondary_by_source = ControllerInputSource::DEFAULT;
+    ControllerInputSource thumbstick_click_source = ControllerInputSource::DEFAULT;
+    ControllerInputSource menu_source = ControllerInputSource::DEFAULT;
+    bool bridge_trigger_to_touch = false;
+};
+
 struct PackageConfig {
     bool enabled = false;
     SpoofProfile spoof_profile = SpoofProfile::QUEST_2;
@@ -21,6 +51,9 @@ struct PackageConfig {
     int target_refresh_rate = 0;
     bool emulate_foveation = true;
     bool ignore_unsupported_fb_ext = true;
+    bool simulate_meta_services = true;
+    ControllerRenderMode controller_render_mode = ControllerRenderMode::NATIVE_ONLY;
+    InputRemapConfig input_remap{};
 };
 
 constexpr const char* kManagerPackage = "com.picoquest.bridge";

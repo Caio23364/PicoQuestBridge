@@ -31,11 +31,32 @@
         <meta-data
             android:name="pvr.app.type"
             android:value="2d" />
+        <meta-data
+            android:name="isPUI"
+            android:value="1" />
+        <meta-data
+            android:name="pvr.vrshell.mode"
+            android:value="1" />
+        <meta-data
+            android:name="com.pvr.hmd.trackingmode"
+            android:value="3dof" />
 
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTask"
+            android:resizeableActivity="true"
+            android:screenOrientation="landscape"
             android:theme="@style/Theme.PicoQuestBridge">
+            <layout
+                android:defaultWidth="900.0dp"
+                android:defaultHeight="600.0dp" />
+            <meta-data
+                android:name="pvr.2dtovr.mode"
+                android:value="6" />
+            <meta-data
+                android:name="pico.vr.position"
+                android:value="near" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

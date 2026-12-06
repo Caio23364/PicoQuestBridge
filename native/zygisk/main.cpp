@@ -128,6 +128,16 @@ std::string read_lib_dir() {
     return find_installed_manager_lib_dir();
 }
 
+void append_capped(const std::string& path, const char* data, size_t len) {
+    constexpr off_t kMaxLogBytes = 512 * 1024;
+    struct stat st{};
+    const char* mode = (stat(path.c_str(), &st) == 0 && st.st_size > kMaxLogBytes) ? "w" : "a";
+    if (FILE* fp = std::fopen(path.c_str(), mode)) {
+        std::fwrite(data, 1, len, fp);
+        std::fclose(fp);
+    }
+}
+
 void append_log_bytes(const std::string& pkg, const char* data, size_t len) {
     if (!is_file_logging_enabled()) return;
 
@@ -135,19 +145,9 @@ void append_log_bytes(const std::string& pkg, const char* data, size_t len) {
     mkdir(pqb::kRuntimeDir, 0777);
     mkdir(kLogsDir, 0777);
 
-    std::string pkg_log = std::string(kLogsDir) + "/" + pkg + ".log";
-    if (FILE* fp = std::fopen(pkg_log.c_str(), "a")) {
-        std::fwrite(data, 1, len, fp);
-        std::fclose(fp);
-    }
-    if (FILE* fp = std::fopen(kLiveLogPath, "a")) {
-        std::fwrite(data, 1, len, fp);
-        std::fclose(fp);
-    }
-    if (FILE* fp = std::fopen(kPublicLogPath, "a")) {
-        std::fwrite(data, 1, len, fp);
-        std::fclose(fp);
-    }
+    append_capped(std::string(kLogsDir) + "/" + pkg + ".log", data, len);
+    append_capped(kLiveLogPath, data, len);
+    append_capped(kPublicLogPath, data, len);
 }
 
 void companion_handler(int client_fd) {
@@ -172,7 +172,7 @@ void companion_handler(int client_fd) {
     reply.file_log_enabled = is_file_logging_enabled() ? 1 : 0;
 
     if (!flag_present(kDisableFlagPath, kLegacyDisableFlagPath)) {
-        if (pqb::load_package_config(pkg, reply.config)) {
+        if (pqb::load_package_config(pkg, reply.config) && reply.config.enabled) {
             reply.enabled = 1;
             std::string dir = read_lib_dir();
             if (!dir.empty()) {
@@ -286,8 +286,14 @@ public:
                  config_.swap_grip_trigger ? 1 : 0,
                  config_.target_refresh_rate);
 
-        pqb::install_plt_hooks(api_, config_, lib_dir_);
+        if (env_) {
+            JavaVM* vm = nullptr;
+            if (env_->GetJavaVM(&vm) == JNI_OK && vm) {
+                pqb::openxr_set_java_vm(vm);
+            }
+        }
         pqb::openxr_apply_config(config_);
+        pqb::install_plt_hooks(api_, config_, lib_dir_);
     }
 
     void preServerSpecialize(zygisk::ServerSpecializeArgs* args) override {

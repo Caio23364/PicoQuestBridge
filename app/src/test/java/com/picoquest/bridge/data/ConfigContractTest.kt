@@ -1,0 +1,87 @@
+package com.picoquest.bridge.data
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ConfigContractTest {
+
+    @Test
+    fun `isValidPackageName validates standard and edge cases`() {
+        assertTrue(ConfigContract.isValidPackageName("com.bb.Anemirror"))
+        assertTrue(ConfigContract.isValidPackageName("org.khronos.openxr_1"))
+        assertFalse(ConfigContract.isValidPackageName(""))
+        assertFalse(ConfigContract.isValidPackageName("ab"))
+        assertFalse(ConfigContract.isValidPackageName("1com.example"))
+        assertFalse(ConfigContract.isValidPackageName("com.example;rm -rf /"))
+        assertFalse(ConfigContract.isValidPackageName("a".repeat(256)))
+    }
+
+    @Test
+    fun `sanitizeEnabled drops disabled invalid and self package`() {
+        val input = mapOf(
+            "com.bb.Anemirror" to PackageConfig(enabled = true),
+            "com.disabled.app" to PackageConfig(enabled = false),
+            "com.picoquest.bridge" to PackageConfig(enabled = true),
+            "bad pkg!" to PackageConfig(enabled = true)
+        )
+        val sanitized = ConfigContract.sanitizeEnabled(input)
+        assertEquals(setOf("com.bb.Anemirror"), sanitized.keys)
+    }
+
+    @Test
+    fun `sanitizeEnabled enforces MAX_PACKAGES cap`() {
+        val input = (1..(ConfigContract.MAX_PACKAGES + 25)).associate { idx ->
+            "com.example.app$idx" to PackageConfig(enabled = true)
+        }
+        val sanitized = ConfigContract.sanitizeEnabled(input)
+        assertEquals(ConfigContract.MAX_PACKAGES, sanitized.size)
+    }
+
+    @Test
+    fun `encodeCompact and decodeValidated round-trip including empty map`() {
+        val emptyDecoded = ConfigContract.decodeValidated("{}")
+        assertNotNull(emptyDecoded)
+        assertTrue(emptyDecoded!!.isEmpty())
+
+        val original = mapOf(
+            "com.bb.Anemirror" to PackageConfig(
+                enabled = true,
+                spoofProfile = SpoofProfile.QUEST_2,
+                swapGripTrigger = true,
+                targetRefreshRate = 90
+            )
+        )
+        val compact = ConfigContract.encodeCompact(original)
+        assertFalse(compact.contains("\n"))
+        val decoded = ConfigContract.decodeValidated(compact)
+        assertEquals(original, decoded)
+    }
+
+    @Test
+    fun `decodeValidated rejects payloads exceeding MAX_CONFIG_BYTES`() {
+        val oversized = "\"" + "a".repeat(ConfigContract.MAX_CONFIG_BYTES + 1) + "\""
+        assertNull(ConfigContract.decodeValidated(oversized))
+    }
+
+    @Test
+    fun `decodeValidated rejects maps exceeding MAX_PACKAGES`() {
+        val overCap = (1..(ConfigContract.MAX_PACKAGES + 1)).associate { idx ->
+            "com.example.pkg$idx" to PackageConfig(enabled = true)
+        }
+        val encoded = ConfigContract.encodeCompact(overCap)
+        assertNull(ConfigContract.decodeValidated(encoded))
+    }
+
+    @Test
+    fun `parseVirtualDisplayPackage extracts valid package names only`() {
+        assertEquals("com.bb.Anemirror", ConfigContract.parseVirtualDisplayPackage("NS_APP[com.bb.Anemirror]"))
+        assertNull(ConfigContract.parseVirtualDisplayPackage("NS_INPUT_METHOD"))
+        assertNull(ConfigContract.parseVirtualDisplayPackage("NS_APP[]"))
+        assertNull(ConfigContract.parseVirtualDisplayPackage("NS_APP[invalid pkg]"))
+        assertNull(ConfigContract.parseVirtualDisplayPackage(null))
+    }
+}

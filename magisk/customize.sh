@@ -2,12 +2,13 @@
 SKIPUNZIP=0
 
 ui_print "****************************************"
-ui_print "       PicoQuestBridge v0.0.9           "
+ui_print "       PicoQuestBridge v0.0.18          "
 ui_print "  Meta Quest -> Pico Neo 3 Runtime      "
+ui_print "  Author: caiow                         "
 ui_print "****************************************"
 
 if [ "$ARCH" != "arm64" ]; then
-  abort "! Apenas dispositivos arm64-v8a sao suportados."
+  abort "! Only arm64-v8a devices are supported."
 fi
 
 BASE=/data/local/tmp/pico_quest_bridge
@@ -52,12 +53,12 @@ if [ -n "$PUBLIC_SRC" ]; then
   grep -vE '^(libpqb_[^[:space:]]+|libpico_vrapi_shim\.so|libpico_openxr_layer\.so|libpxr_api\.so)([[:space:]]|$)' "$PUBLIC_SRC" > "$PUBLIC_DST"
   printf '\n' >> "$PUBLIC_DST"
 else
-  abort "! /system/etc/public.libraries.txt original invalido ou nao encontrado."
+  abort "! Original /system/etc/public.libraries.txt is invalid or not found."
 fi
 
 if ! grep -qxF "libc.so" "$PUBLIC_DST" 2>/dev/null; then
   rm -f "$PUBLIC_DST"
-  abort "! Falha ao preservar libc.so em public.libraries.txt."
+  abort "! Failed to preserve libc.so in public.libraries.txt."
 fi
 
 for lib in $PQB_LIBS; do
@@ -94,7 +95,7 @@ fi
 
 if [ -f "$MODPATH/system/framework/pico_quest_helpers.dex" ]; then
   set_perm "$MODPATH/system/framework/pico_quest_helpers.dex" 0 0 0644 u:object_r:system_file:s0
-  ui_print "- pico_quest_helpers.dex instalado em /system/framework"
+  ui_print "- pico_quest_helpers.dex installed in /system/framework"
 fi
 
 set_perm "$MODPATH/post-fs-data.sh" 0 0 0755

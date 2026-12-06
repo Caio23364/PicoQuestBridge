@@ -16,17 +16,53 @@ $Readelf = Join-Path $Ndk "toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-read
 $NativeBuild = Join-Path $Root "native\build"
 $JniLibs = Join-Path $Root "app\src\main\jniLibs\arm64-v8a"
 $Stage = Join-Path $Root "dist\stage"
-$Version = "0.0.9"
+$VersionFile = Join-Path $Root "build.version"
+if (Test-Path $VersionFile) {
+    $Version = (Get-Content $VersionFile -Raw).Trim()
+} else {
+    $Version = "0.0.9"
+}
+$parts = $Version.Split('.')
+if ($parts.Length -eq 3) {
+    $parts[2] = ([int]$parts[2] + 1).ToString()
+    $Version = ($parts -join '.')
+    $VersionCode = [int]$parts[0] * 10000 + [int]$parts[1] * 100 + [int]$parts[2]
+} else {
+    $VersionCode = 10
+}
+[System.IO.File]::WriteAllText($VersionFile, $Version, (New-Object System.Text.UTF8Encoding($false)))
+
+# Keep app/build.gradle.kts, magisk/module.prop, and magisk/customize.sh in sync with $Version
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$gradleKts = Join-Path $Root "app\build.gradle.kts"
+$gTxt = [System.IO.File]::ReadAllText($gradleKts)
+$gTxt = [regex]::Replace($gTxt, 'versionCode\s*=\s*\d+', "versionCode = $VersionCode")
+$gTxt = [regex]::Replace($gTxt, 'versionName\s*=\s*"[^"]+"', "versionName = `"$Version`"")
+[System.IO.File]::WriteAllText($gradleKts, $gTxt, $utf8NoBom)
+
+$modProp = Join-Path $Root "magisk\module.prop"
+$mTxt = ([System.IO.File]::ReadAllText($modProp) -replace "`r`n", "`n")
+$mTxt = [regex]::Replace($mTxt, '(?m)^version=.*$', "version=v$Version")
+$mTxt = [regex]::Replace($mTxt, '(?m)^versionCode=.*$', "versionCode=$VersionCode")
+[System.IO.File]::WriteAllText($modProp, $mTxt, $utf8NoBom)
+
+$custSh = Join-Path $Root "magisk\customize.sh"
+$cTxt = ([System.IO.File]::ReadAllText($custSh) -replace "`r`n", "`n")
+$cTxt = [regex]::Replace($cTxt, 'PicoQuestBridge v[0-9]+\.[0-9]+\.[0-9]+', "PicoQuestBridge v$Version")
+[System.IO.File]::WriteAllText($custSh, $cTxt, $utf8NoBom)
+
 $OutZip = Join-Path $Root "PicoQuestBridge-v$Version.zip"
 $OutApk = Join-Path $Root "PicoQuestBridge-v$Version.apk"
 $HelperDex = Join-Path $Root "dist\pico_helpers.dex"
-$OvrportVersion = if ($env:OVRPORT_VERSION) { $env:OVRPORT_VERSION } else { "3.3.0" }
+$OvrportVersion = if ($env:OVRPORT_VERSION) { $env:OVRPORT_VERSION } else { "3.4.3-aa54c3f" }
 
 function Find-OvrportLibs {
     if ($env:OVRPORT_LIBS -and (Test-Path $env:OVRPORT_LIBS)) { return $env:OVRPORT_LIBS }
     foreach ($refroot in @((Join-Path $Root "refs"), (Join-Path $Root "..\_refs"))) {
         foreach ($cand in @(
+            (Join-Path $refroot "ovrport-libs\ex-$OvrportVersion\lib\arm64-v8a"),
             (Join-Path $refroot "ovrport-libs\$OvrportVersion\lib\arm64-v8a"),
+            (Join-Path $refroot "ovrport-libs\extracted-3.4.2\lib\arm64-v8a"),
             (Join-Path $refroot "ovrport-libs\extracted\lib\arm64-v8a")
         )) {
             if (Test-Path $cand) { return (Resolve-Path $cand).Path }
