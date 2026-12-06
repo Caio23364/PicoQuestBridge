@@ -44,9 +44,13 @@ fi
 
 PUBLIC_LIBS="$MODDIR/system/etc/public.libraries.txt"
 if [ -f "$PUBLIC_LIBS" ]; then
-  chmod 0644 "$PUBLIC_LIBS" 2>/dev/null || true
-  chown 0:0 "$PUBLIC_LIBS" 2>/dev/null || true
-  chcon u:object_r:system_file:s0 "$PUBLIC_LIBS" 2>/dev/null || true
+  if ! grep -qxF "libc.so" "$PUBLIC_LIBS" 2>/dev/null; then
+    rm -f "$PUBLIC_LIBS" 2>/dev/null || true
+  else
+    chmod 0644 "$PUBLIC_LIBS" 2>/dev/null || true
+    chown 0:0 "$PUBLIC_LIBS" 2>/dev/null || true
+    chcon u:object_r:system_file:s0 "$PUBLIC_LIBS" 2>/dev/null || true
+  fi
 fi
 
 HELPER_DEX="$MODDIR/system/framework/pico_quest_helpers.dex"

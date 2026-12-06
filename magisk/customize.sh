@@ -32,20 +32,34 @@ libpico_vrapi_shim.so
 libpxr_api.so
 libpico_openxr_layer.so"
 
-PUBLIC_SRC=/system/etc/public.libraries.txt
+PUBLIC_SRC=""
+for cand in /system/etc/public.libraries.txt /system_root/system/etc/public.libraries.txt; do
+  if [ -f "$cand" ] && grep -qxF "libc.so" "$cand" 2>/dev/null; then
+    PUBLIC_SRC="$cand"
+    break
+  fi
+done
+
 PUBLIC_DST="$MODPATH/system/etc/public.libraries.txt"
 mkdir -p "$MODPATH/system/etc"
-if [ -f "$PUBLIC_SRC" ]; then
-  awk '1' "$PUBLIC_SRC" > "$PUBLIC_DST"
+
+if [ -n "$PUBLIC_SRC" ]; then
+  cat "$PUBLIC_SRC" > "$PUBLIC_DST"
+  printf '\n' >> "$PUBLIC_DST"
 else
-  : > "$PUBLIC_DST"
+  abort "! /system/etc/public.libraries.txt original invalido ou nao encontrado."
+fi
+
+if ! grep -qxF "libc.so" "$PUBLIC_DST" 2>/dev/null; then
+  rm -f "$PUBLIC_DST"
+  abort "! Falha ao preservar libc.so em public.libraries.txt."
 fi
 
 for lib in $PQB_LIBS; do
   if [ -f "$MODPATH/system/lib64/$lib" ]; then
-    if ! grep -qxF "$lib" "$PUBLIC_DST"; then
-      printf '%s\n' "$lib" >> "$PUBLIC_DST"
-      ui_print "- public.libraries.txt += $lib"
+    if ! grep -qE "^${lib}([[:space:]]|$)" "$PUBLIC_DST" 2>/dev/null; then
+      printf '%s 64\n' "$lib" >> "$PUBLIC_DST"
+      ui_print "- public.libraries.txt += $lib 64"
     fi
   fi
 done
@@ -54,9 +68,9 @@ if [ -d "$MODPATH/system/lib64" ]; then
   for entry in "$MODPATH/system/lib64"/*.so; do
     [ -e "$entry" ] || [ -L "$entry" ] || continue
     name="$(basename "$entry")"
-    if ! grep -qxF "$name" "$PUBLIC_DST"; then
-      printf '%s\n' "$name" >> "$PUBLIC_DST"
-      ui_print "- public.libraries.txt += $name"
+    if ! grep -qE "^${name}([[:space:]]|$)" "$PUBLIC_DST" 2>/dev/null; then
+      printf '%s 64\n' "$name" >> "$PUBLIC_DST"
+      ui_print "- public.libraries.txt += $name 64"
     fi
   done
 fi
