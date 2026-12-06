@@ -1,12 +1,12 @@
 package com.picoquest.bridge.xposed
 
 import android.app.ActivityManager
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
+import android.content.pm.ResolveInfo
 import android.os.Build
 import android.os.Bundle
 import android.os.Parcel
@@ -199,6 +199,34 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
         }
     }
 
+    private fun injectVrResolveInfo(ri: ResolveInfo?, source: String) {
+        if (ri == null) return
+        injectVrActivityInfo(ri.activityInfo, source)
+    }
+
+    private fun injectVrResolveInfoResult(result: Any?, source: String) {
+        if (result == null) return
+        when (result) {
+            is ResolveInfo -> injectVrResolveInfo(result, source)
+            is List<*> -> {
+                for (item in result) {
+                    if (item is ResolveInfo) injectVrResolveInfo(item, source)
+                }
+            }
+            else -> {
+                try {
+                    val list = XposedHelpers.callMethod(result, "getList") as? List<*>
+                    if (list != null) {
+                        for (item in list) {
+                            if (item is ResolveInfo) injectVrResolveInfo(item, source)
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
     private fun hookSystemServerPackageManager(cl: ClassLoader) {
         val ppCls = XposedHelpers.findClassIfExists("android.content.pm.PackageParser", cl)
         if (ppCls != null) {
@@ -287,6 +315,19 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
                             }
                         }
                     })
+                }
+                for (mName in listOf("resolveIntent", "queryIntentActivities", "queryIntentActivitiesInternal")) {
+                    try {
+                        XposedBridge.hookAllMethods(pmsCls, mName, object : XC_MethodHook() {
+                            override fun afterHookedMethod(param: MethodHookParam) {
+                                try {
+                                    injectVrResolveInfoResult(param.result, "system_server")
+                                } catch (_: Throwable) {
+                                }
+                            }
+                        })
+                    } catch (_: Throwable) {
+                    }
                 }
                 log("INFO", "system_server", "Hooked $clsName for PICO VR compositor metadata")
             } catch (t: Throwable) {
@@ -405,44 +446,56 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
                     }
                 })
             }
-            XposedBridge.hookAllMethods(apmCls, "getActivityInfo", object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    try {
-                        injectVrActivityInfo(param.result as? ActivityInfo, pkg)
-                    } catch (_: Throwable) {
-                    }
+            for (mName in listOf("getActivityInfo", "getActivityInfoAsUser")) {
+                try {
+                    XposedBridge.hookAllMethods(apmCls, mName, object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            try {
+                                injectVrActivityInfo(param.result as? ActivityInfo, pkg)
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    })
+                } catch (_: Throwable) {
                 }
-            })
-            XposedBridge.hookAllMethods(apmCls, "getPackageInfo", object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    try {
-                        val pi = param.result as? PackageInfo ?: return
-                        injectVrMetadataForAi(pi.applicationInfo, pkg)
-                    } catch (_: Throwable) {
-                    }
+            }
+            for (mName in listOf("getPackageInfo", "getPackageInfoAsUser")) {
+                try {
+                    XposedBridge.hookAllMethods(apmCls, mName, object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            try {
+                                val pi = param.result as? PackageInfo ?: return
+                                injectVrMetadataForAi(pi.applicationInfo, pkg)
+                                val acts = pi.activities
+                                if (acts != null && pi.packageName in enabledPackagesCached()) {
+                                    for (act in acts) {
+                                        injectVrActivityInfo(act, pkg)
+                                    }
+                                }
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    })
+                } catch (_: Throwable) {
                 }
-            })
-            log("INFO", pkg, "Hooked ApplicationPackageManager (getApplicationInfo/getActivityInfo/getPackageInfo)")
+            }
+            for (mName in listOf("resolveActivity", "resolveActivityAsUser", "queryIntentActivities", "queryIntentActivitiesAsUser")) {
+                try {
+                    XposedBridge.hookAllMethods(apmCls, mName, object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            try {
+                                injectVrResolveInfoResult(param.result, pkg)
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    })
+                } catch (_: Throwable) {
+                }
+            }
+            log("INFO", pkg, "Hooked ApplicationPackageManager (App/Activity/Package/Resolve/Query)")
         } catch (t: Throwable) {
             log("ERROR", pkg, "PICO shell PackageManager hook error: ${t.message}")
         }
-    }
-
-    private fun enabledPackageIn(args: Array<Any?>): String? {
-        val enabled = enabledPackagesCached()
-        if (enabled.isEmpty()) return null
-        for (arg in args) {
-            val candidate: String? = when (arg) {
-                is String -> arg
-                is ApplicationInfo -> arg.packageName
-                is ActivityInfo -> arg.packageName
-                is Intent -> arg.component?.packageName ?: arg.`package`
-                is ComponentName -> arg.packageName
-                else -> null
-            }
-            if (candidate != null && candidate in enabled) return candidate
-        }
-        return null
     }
 
     @Suppress("DEPRECATION")
@@ -468,23 +521,24 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
             log("ERROR", src, "AppManagerUtils not found")
         } else {
             for (method in utils.declaredMethods) {
-                if (method.name == "isVrApp") {
-                    try {
+                when (method.name) {
+                    "isVrApp" -> try {
                         XposedBridge.hookMethod(method, object : XC_MethodHook() {
                             override fun beforeHookedMethod(param: MethodHookParam) {
-                                val targetPkg = (param.args.firstOrNull() as? ApplicationInfo)?.packageName
-                                if (targetPkg != null && targetPkg in enabledPackagesCached()) {
+                                val appInfo = param.args.firstOrNull() as? ApplicationInfo ?: return
+                                val targetPkg = appInfo.packageName ?: return
+                                if (targetPkg in enabledPackagesCached()) {
+                                    injectVrMetadataForAi(appInfo, src)
                                     param.result = true
                                     if (injectedLogged.add("sysExt/isVrApp/$targetPkg")) {
-                                        logForced("SystemExt", "Forced VR mode for $targetPkg")
+                                        logForced("SystemExt", "Forced VR mode for $targetPkg (isVrApp)")
                                     }
                                 }
                             }
                         })
                     } catch (_: Throwable) {
                     }
-                } else if (method.name == "isVrActivity") {
-                    try {
+                    "isVrActivity" -> try {
                         XposedBridge.hookMethod(method, object : XC_MethodHook() {
                             override fun beforeHookedMethod(param: MethodHookParam) {
                                 val actInfo = param.args.firstOrNull() as? ActivityInfo ?: return
@@ -493,8 +547,20 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
                                     injectVrActivityInfo(actInfo, src)
                                     param.result = true
                                     if (injectedLogged.add("sysExt/isVrActivity/$targetPkg")) {
-                                        logForced("SystemExt", "Forced VR mode for $targetPkg")
+                                        logForced("SystemExt", "Forced VR mode for $targetPkg (isVrActivity)")
                                     }
+                                }
+                            }
+                        })
+                    } catch (_: Throwable) {
+                    }
+                    "isNearPanel" -> try {
+                        XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                            override fun beforeHookedMethod(param: MethodHookParam) {
+                                val actInfo = param.args.firstOrNull() as? ActivityInfo ?: return
+                                val targetPkg = actInfo.packageName ?: actInfo.applicationInfo?.packageName ?: return
+                                if (targetPkg in enabledPackagesCached()) {
+                                    param.result = false
                                 }
                             }
                         })
@@ -502,6 +568,39 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
                     }
                 }
             }
+        }
+
+        val appUtils = XposedHelpers.findClassIfExists("com.pvr.common.AppUtils", cl)
+        if (appUtils != null) {
+            try {
+                XposedBridge.hookAllMethods(appUtils, "getStartMode", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        try {
+                            val enabled = enabledPackagesCached()
+                            if (enabled.isEmpty()) return
+                            val targetPkg: String? = when (val a0 = param.args.getOrNull(0)) {
+                                is ResolveInfo -> a0.activityInfo?.packageName
+                                else -> when (val a1 = param.args.getOrNull(1)) {
+                                    is Intent -> a1.component?.packageName ?: a1.`package`
+                                    is String -> a1
+                                    else -> null
+                                }
+                            }
+                            if (targetPkg != null && targetPkg in enabled) {
+                                (param.args.getOrNull(0) as? ResolveInfo)?.let { injectVrResolveInfo(it, src) }
+                                param.result = "vr"
+                                if (injectedLogged.add("sysExt/getStartMode/$targetPkg")) {
+                                    logForced("SystemExt", "Forced VR mode for $targetPkg (AppUtils.getStartMode)")
+                                }
+                            }
+                        } catch (_: Throwable) {
+                        }
+                    }
+                })
+            } catch (_: Throwable) {
+            }
+        } else {
+            log("ERROR", src, "com.pvr.common.AppUtils not found")
         }
 
         val display = XposedHelpers.findClassIfExists("com.pvr.vrdisplay.until.PvrDisplayUntil", cl)
@@ -515,7 +614,7 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
                                 val target = forcedVrPackage.get() ?: topRunningEnabledPackage(ctx) ?: return
                                 param.result = false
                                 if (injectedLogged.add("sysExt/is2DVrMode/$target")) {
-                                    logForced("SystemExt", "Forced VR mode for $target")
+                                    logForced("SystemExt", "Forced VR mode for $target (is2DVrMode=false)")
                                 }
                             }
                         })
@@ -529,7 +628,7 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
                                 val target = forcedVrPackage.get() ?: topRunningEnabledPackage(ctx) ?: return
                                 param.result = true
                                 if (injectedLogged.add("sysExt/topActivityIsVrApp/$target")) {
-                                    logForced("SystemExt", "Forced VR mode for $target")
+                                    logForced("SystemExt", "Forced VR mode for $target (topActivityIsVrApp=true)")
                                 }
                             }
                         })
@@ -549,14 +648,18 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
                     XposedBridge.hookMethod(method, object : XC_MethodHook() {
                         override fun beforeHookedMethod(param: MethodHookParam) {
                             try {
-                                val target = enabledPackageIn(param.args) ?: return
-                                forcedVrPackage.set(target)
-                                for (arg in param.args) {
-                                    if (arg is ActivityInfo && arg.packageName == target) {
-                                        injectVrActivityInfo(arg, src)
-                                    }
-                                }
-                                logForced("SystemExt", "Forced VR mode for $target")
+                                val targetAct = param.args.getOrNull(1) as? ActivityInfo
+                                val intent = param.args.getOrNull(0) as? Intent
+                                val targetPkg = targetAct?.packageName
+                                    ?: targetAct?.applicationInfo?.packageName
+                                    ?: intent?.component?.packageName
+                                    ?: intent?.`package`
+                                    ?: return
+                                if (targetPkg !in enabledPackagesCached()) return
+                                forcedVrPackage.set(targetPkg)
+                                injectVrActivityInfo(targetAct, src)
+                                param.result = 0
+                                logForced("SystemExt", "Forced VR mode for $targetPkg (handleStartActivityInner -> quick allow)")
                             } catch (_: Throwable) {
                             }
                         }
@@ -588,11 +691,11 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
                                 } finally {
                                     data.setDataPosition(pos)
                                 }
-                                val targetPkg = actInfo?.packageName ?: forcedVrPackage.get() ?: return
+                                val targetPkg = actInfo?.packageName ?: actInfo?.applicationInfo?.packageName ?: return
                                 if (targetPkg !in enabledPackagesCached()) return
                                 reply?.writeInt(0)
                                 param.result = null
-                                logForced("SystemExt", "Forced VR mode for $targetPkg")
+                                logForced("SystemExt", "Forced VR mode for $targetPkg (blocked handleNewA2DTask)")
                             } catch (_: Throwable) {
                             }
                         }
@@ -602,6 +705,25 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
             }
         } else {
             log("ERROR", src, "AppManagerInternal not found")
+        }
+
+        val appRecord = XposedHelpers.findClassIfExists("com.bytedance.nativeshell.appmanager.AppRecord", cl)
+        if (appRecord != null) {
+            try {
+                XposedBridge.hookAllMethods(appRecord, "obtain", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        try {
+                            val actInfo = param.args.getOrNull(1) as? ActivityInfo ?: return
+                            val targetPkg = actInfo.packageName ?: actInfo.applicationInfo?.packageName ?: return
+                            if (targetPkg !in enabledPackagesCached()) return
+                            param.result = null
+                            logForced("SystemExt", "Forced VR mode for $targetPkg (blocked AppRecord.obtain)")
+                        } catch (_: Throwable) {
+                        }
+                    }
+                })
+            } catch (_: Throwable) {
+            }
         }
     }
 
