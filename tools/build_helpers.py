@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import glob
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -22,8 +23,13 @@ def find_sdk() -> str:
     raise RuntimeError("Android SDK not found")
 
 
+def _natural_key(path: str):
+    parts = re.split(r"(\d+)", path)
+    return [int(p) if p.isdigit() else p.lower() for p in parts]
+
+
 def latest(paths):
-    paths = sorted(paths)
+    paths = sorted(paths, key=_natural_key)
     if not paths:
         raise RuntimeError("required SDK component missing")
     return paths[-1]

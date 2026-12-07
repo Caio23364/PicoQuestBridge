@@ -20,12 +20,21 @@ MODDIR=${0%/*}
   [ -f "$BASE/file_log_enabled" ] || printf '1\n' > "$BASE/file_log_enabled" 2>/dev/null || true
   chown 0:0 "$BASE/file_log_enabled" 2>/dev/null || true
   chmod 0644 "$BASE/file_log_enabled" 2>/dev/null || true
-  if [ -f "$BASE/enabled_packages.json" ]; then
-    chown 0:0 "$BASE/enabled_packages.json" 2>/dev/null || true
-    chmod 0644 "$BASE/enabled_packages.json" 2>/dev/null || true
-  fi
+  for cfg in "$BASE/enabled_packages.json" "$BASE/all_packages.json"; do
+    if [ -f "$cfg" ]; then
+      chown 0:0 "$cfg" 2>/dev/null || true
+      chmod 0644 "$cfg" 2>/dev/null || true
+    fi
+  done
 
-  if [ -f "$MODDIR/PicoQuestBridge.apk" ] && ! pm path com.picoquest.bridge >/dev/null 2>&1; then
-    pm install -r "$MODDIR/PicoQuestBridge.apk" >/dev/null 2>&1 || true
+  if [ -f "$MODDIR/PicoQuestBridge.apk" ]; then
+    MOD_VC=$(grep -m1 '^versionCode=' "$MODDIR/module.prop" 2>/dev/null | cut -d= -f2 | tr -dc '0-9')
+    INST_VC=""
+    if pm path com.picoquest.bridge >/dev/null 2>&1; then
+      INST_VC=$(dumpsys package com.picoquest.bridge 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/' | tr -dc '0-9')
+    fi
+    if [ -z "$INST_VC" ] || { [ -n "$MOD_VC" ] && [ "$INST_VC" -lt "$MOD_VC" ] 2>/dev/null; }; then
+      pm install -r "$MODDIR/PicoQuestBridge.apk" >/dev/null 2>&1 || true
+    fi
   fi
 ) &

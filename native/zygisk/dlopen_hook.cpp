@@ -4,6 +4,7 @@
 #include "openxr_hooks.hpp"
 #include "zygisk.hpp"
 
+#include <algorithm>
 #include <android/dlext.h>
 #include <atomic>
 #include <cerrno>
@@ -39,7 +40,7 @@ std::mutex g_cache_mutex;
 std::mutex g_patch_mutex;
 std::once_flag g_preload_once;
 std::unordered_map<std::string, void*> g_handle_cache;
-std::unordered_set<uintptr_t> g_patched_bases;
+std::unordered_set<std::string> g_patched_elfs;
 thread_local bool g_in_redirect = false;
 std::atomic<bool> g_hooks_installed{false};
 
@@ -50,22 +51,27 @@ void* g_old_system_property_get = nullptr;
 void* g_old_lemonloader_get_data_dir = nullptr;
 void* g_bootstrap_handle = nullptr;
 void* g_ovrport_openxr_handle = nullptr;
+
 using LoaderDlopenFn = void* (*)(const char*, int, const void*);
 using LoaderAndroidDlopenExtFn = void* (*)(const char*, int, const android_dlextinfo*, const void*);
+using LoaderDlsymFn = void* (*)(void*, const char*, const void*);
 LoaderDlopenFn g_loader_dlopen = nullptr;
 LoaderAndroidDlopenExtFn g_loader_android_dlopen_ext = nullptr;
+LoaderDlsymFn g_loader_dlsym = nullptr;
 
 const char* const kZygiskInitTargets[] = {
     "libnativeloader.so", "libart.so", "libopenjdk.so", "libandroid_runtime.so",
     "libunity.so", "libmain.so", "libil2cpp.so", "libUnityOpenXR.so",
     "libOculusXRPlugin.so", "libOVRPlugin.so", "libBootstrap.so",
     "libUE4.so", "libUnreal.so",
+    "libgodot_android.so", "libgodotopenxrvendors.so",
 };
 
 const char* const kElfPatchTargets[] = {
     "libunity.so", "libmain.so", "libil2cpp.so", "libUnityOpenXR.so",
     "libOculusXRPlugin.so", "libOVRPlugin.so", "libBootstrap.so",
     "libUE4.so", "libUnreal.so",
+    "libgodot_android.so", "libgodotopenxrvendors.so",
     "libpqb_ovrport_openxr.so", "libpqb_ovrplatform.so", "libpqb_ovrplugin.so",
     "libpico_vrapi_shim.so",
 };
@@ -74,21 +80,18 @@ const char* const kEngineOpenxrPatchTargets[] = {
     "libunity.so", "libmain.so", "libil2cpp.so", "libUnityOpenXR.so",
     "libOculusXRPlugin.so", "libOVRPlugin.so", "libpqb_ovrplugin.so",
     "libUE4.so", "libUnreal.so",
+    "libgodot_android.so", "libgodotopenxrvendors.so",
 };
-
-bool ends_with(const char* str, const char* suffix) {
-    if (!str || !suffix) return false;
-    size_t ls = std::strlen(str);
-    size_t lu = std::strlen(suffix);
-    if (lu > ls) return false;
-    return std::strcmp(str + ls - lu, suffix) == 0;
-}
 
 bool match_library_name(const char* filename, const char* target_soname) {
     if (!filename || !target_soname) return false;
     if (std::strcmp(filename, target_soname) == 0) return true;
-    std::string slash = std::string("/") + target_soname;
-    return ends_with(filename, slash.c_str());
+    size_t lf = std::strlen(filename);
+    size_t lt = std::strlen(target_soname);
+    if (lf > lt && filename[lf - lt - 1] == '/') {
+        return std::strcmp(filename + lf - lt, target_soname) == 0;
+    }
+    return false;
 }
 
 bool is_system_library(const char* filename) {
@@ -196,53 +199,99 @@ uintptr_t resolve_dyn_ptr(uintptr_t base, uintptr_t raw, uintptr_t min_addr, uin
     return base + raw;
 }
 
-int get_page_perms(uintptr_t addr) {
+struct VmaRegion {
+    uintptr_t start;
+    uintptr_t end;
+    int perms;
+};
+
+std::vector<VmaRegion> snapshot_proc_maps() {
+    std::vector<VmaRegion> regions;
     FILE* f = fopen("/proc/self/maps", "r");
-    if (!f) return PROT_READ | PROT_WRITE;
-    int perms = PROT_READ | PROT_WRITE;
+    if (!f) return regions;
+    regions.reserve(512);
     char line[512];
     while (fgets(line, sizeof(line), f)) {
         unsigned long start = 0;
         unsigned long end = 0;
         char p[8] = {};
-        if (sscanf(line, "%lx-%lx %7s", &start, &end, p) == 3) {
-            if (addr >= start && addr < end) {
-                perms = 0;
-                if (p[0] == 'r') perms |= PROT_READ;
-                if (p[1] == 'w') perms |= PROT_WRITE;
-                if (p[2] == 'x') perms |= PROT_EXEC;
-                break;
-            }
+        if (sscanf(line, "%lx-%lx %7s", &start, &end, p) == 3 && start < end) {
+            int perms = 0;
+            if (p[0] == 'r') perms |= PROT_READ;
+            if (p[1] == 'w') perms |= PROT_WRITE;
+            if (p[2] == 'x') perms |= PROT_EXEC;
+            regions.push_back({static_cast<uintptr_t>(start), static_cast<uintptr_t>(end), perms});
         }
     }
     fclose(f);
-    return perms;
+    std::sort(regions.begin(), regions.end(),
+              [](const VmaRegion& a, const VmaRegion& b) { return a.start < b.start; });
+    return regions;
 }
 
-bool write_got_slot(void** slot, void* replacement, void** saved_orig) {
-    if (!slot || *slot == replacement) return false;
-    long page_size = sysconf(_SC_PAGESIZE);
-    if (page_size <= 0) page_size = 4096;
-    uintptr_t addr = reinterpret_cast<uintptr_t>(slot);
-    uintptr_t page_start = addr & ~(static_cast<uintptr_t>(page_size) - 1);
-    int orig_perms = get_page_perms(addr);
-    if (mprotect(reinterpret_cast<void*>(page_start), static_cast<size_t>(page_size), PROT_READ | PROT_WRITE) != 0) {
-        return false;
+int lookup_vma_perms(const std::vector<VmaRegion>& regions, uintptr_t addr) {
+    auto it = std::upper_bound(
+        regions.begin(), regions.end(), addr,
+        [](uintptr_t a, const VmaRegion& r) { return a < r.start; });
+    if (it != regions.begin()) {
+        --it;
+        if (addr >= it->start && addr < it->end) {
+            return it->perms;
+        }
     }
-    if (saved_orig && !*saved_orig && *slot) {
-        *saved_orig = *slot;
-    }
-    *slot = replacement;
-    __builtin___clear_cache(reinterpret_cast<char*>(slot), reinterpret_cast<char*>(slot + 1));
-    if (orig_perms != (PROT_READ | PROT_WRITE)) {
-        mprotect(reinterpret_cast<void*>(page_start), static_cast<size_t>(page_size), orig_perms);
-    }
-    return true;
+    return PROT_READ | PROT_WRITE;
 }
+
+// Deduplicates mprotect calls per memory page across an entire ELF relocation pass,
+// restoring original page permissions once when destroyed.
+class PageWriteBatch {
+public:
+    explicit PageWriteBatch(const std::vector<VmaRegion>& regions) : regions_(regions) {
+        long ps = sysconf(_SC_PAGESIZE);
+        page_size_ = static_cast<size_t>(ps > 0 ? ps : 4096);
+    }
+
+    ~PageWriteBatch() {
+        for (const auto& kv : modified_pages_) {
+            if (kv.second != (PROT_READ | PROT_WRITE)) {
+                mprotect(reinterpret_cast<void*>(kv.first), page_size_, kv.second);
+            }
+        }
+    }
+
+    bool write_slot(void** slot, void* replacement, void** saved_orig) {
+        if (!slot || *slot == replacement) return false;
+        uintptr_t addr = reinterpret_cast<uintptr_t>(slot);
+        uintptr_t page_start = addr & ~(static_cast<uintptr_t>(page_size_) - 1);
+
+        if (modified_pages_.find(page_start) == modified_pages_.end()) {
+            int orig_perms = lookup_vma_perms(regions_, addr);
+            if ((orig_perms & PROT_WRITE) == 0) {
+                if (mprotect(reinterpret_cast<void*>(page_start), page_size_,
+                             orig_perms | PROT_READ | PROT_WRITE) != 0) {
+                    return false;
+                }
+            }
+            modified_pages_.emplace(page_start, orig_perms);
+        }
+
+        if (saved_orig && !*saved_orig && *slot) {
+            *saved_orig = *slot;
+        }
+        *slot = replacement;
+        return true;
+    }
+
+private:
+    const std::vector<VmaRegion>& regions_;
+    size_t page_size_ = 4096;
+    std::unordered_map<uintptr_t, int> modified_pages_;
+};
 
 int patch_rela_table(uintptr_t base, const Elf64_Rela* table, size_t count,
                      const Elf64_Sym* symtab, const char* strtab,
-                     bool patch_openxr_dlsym, bool patch_lemonloader) {
+                     bool patch_openxr_dlsym, bool patch_lemonloader,
+                     PageWriteBatch& page_batch) {
     if (!table || !symtab || !strtab || count == 0) return 0;
     int patched = 0;
     for (size_t i = 0; i < count; ++i) {
@@ -253,26 +302,34 @@ int patch_rela_table(uintptr_t base, const Elf64_Rela* table, size_t count,
         if (!sym_name) continue;
         void** slot = reinterpret_cast<void**>(base + table[i].r_offset);
         if (std::strcmp(sym_name, "dlopen") == 0) {
-            if (write_got_slot(slot, reinterpret_cast<void*>(hook_dlopen), &g_old_dlopen)) patched++;
+            if (page_batch.write_slot(slot, reinterpret_cast<void*>(hook_dlopen), &g_old_dlopen)) patched++;
         } else if (std::strcmp(sym_name, "android_dlopen_ext") == 0) {
-            if (write_got_slot(slot, reinterpret_cast<void*>(hook_android_dlopen_ext), &g_old_android_dlopen_ext)) patched++;
+            if (page_batch.write_slot(slot, reinterpret_cast<void*>(hook_android_dlopen_ext), &g_old_android_dlopen_ext)) patched++;
         } else if (patch_openxr_dlsym && std::strcmp(sym_name, "dlsym") == 0) {
-            if (write_got_slot(slot, reinterpret_cast<void*>(hook_dlsym), &g_old_dlsym)) patched++;
-        } else if (patch_openxr_dlsym && g_config.simulate_meta_services &&
+            if (page_batch.write_slot(slot, reinterpret_cast<void*>(hook_dlsym), &g_old_dlsym)) patched++;
+        } else if (patch_openxr_dlsym &&
                    g_config.spoof_profile != SpoofProfile::DISABLED &&
                    std::strcmp(sym_name, "__system_property_get") == 0) {
-            if (write_got_slot(slot, reinterpret_cast<void*>(hook_system_property_get), &g_old_system_property_get)) {
+            if (page_batch.write_slot(slot, reinterpret_cast<void*>(hook_system_property_get), &g_old_system_property_get)) {
                 patched++;
             }
         } else if (patch_openxr_dlsym && std::strncmp(sym_name, "xr", 2) == 0) {
             if (slot && *slot) {
-                void* wrapped = pqb::openxr_wrap_proc_addr(sym_name, *slot);
-                if (wrapped && wrapped != *slot && write_got_slot(slot, wrapped, nullptr)) {
+                void* target_fn = *slot;
+                if (g_ovrport_openxr_handle) {
+                    void* shim_fn = dlsym(g_ovrport_openxr_handle, sym_name);
+                    if (shim_fn) {
+                        target_fn = shim_fn;
+                    }
+                }
+                void* wrapped = pqb::openxr_wrap_proc_addr(sym_name, target_fn);
+                void* final_fn = wrapped ? wrapped : target_fn;
+                if (final_fn && final_fn != *slot && page_batch.write_slot(slot, final_fn, nullptr)) {
                     patched++;
                 }
             }
         } else if (patch_lemonloader && std::strcmp(sym_name, "_ZN11AndroidData10GetDataDirEv") == 0) {
-            if (write_got_slot(slot, reinterpret_cast<void*>(hook_lemonloader_get_data_dir), &g_old_lemonloader_get_data_dir)) {
+            if (page_batch.write_slot(slot, reinterpret_cast<void*>(hook_lemonloader_get_data_dir), &g_old_lemonloader_get_data_dir)) {
                 patched++;
             }
         }
@@ -280,7 +337,7 @@ int patch_rela_table(uintptr_t base, const Elf64_Rela* table, size_t count,
     return patched;
 }
 
-int patch_single_elf(dl_phdr_info* info) {
+int patch_single_elf(dl_phdr_info* info, const std::vector<VmaRegion>& regions) {
     if (!info || !info->dlpi_name || !info->dlpi_phdr || info->dlpi_phnum == 0) return 0;
     uintptr_t base = static_cast<uintptr_t>(info->dlpi_addr);
     uintptr_t min_addr = UINTPTR_MAX;
@@ -327,32 +384,50 @@ int patch_single_elf(dl_phdr_info* info) {
 
     bool patch_openxr_dlsym = is_engine_openxr_patch_target(info->dlpi_name);
     bool patch_lemonloader = match_library_name(info->dlpi_name, "libBootstrap.so");
+    PageWriteBatch page_batch(regions);
     int patched = 0;
     if (jmprel_raw && pltrelsz > 0 && pltrel_type == DT_RELA) {
         const Elf64_Rela* jmprel = reinterpret_cast<const Elf64_Rela*>(resolve_dyn_ptr(base, jmprel_raw, min_addr, max_addr));
-        patched += patch_rela_table(base, jmprel, pltrelsz / sizeof(Elf64_Rela), symtab, strtab, patch_openxr_dlsym, patch_lemonloader);
+        patched += patch_rela_table(base, jmprel, pltrelsz / sizeof(Elf64_Rela), symtab, strtab,
+                                    patch_openxr_dlsym, patch_lemonloader, page_batch);
     }
     if (rela_raw && relasz > 0) {
         const Elf64_Rela* rela = reinterpret_cast<const Elf64_Rela*>(resolve_dyn_ptr(base, rela_raw, min_addr, max_addr));
-        patched += patch_rela_table(base, rela, relasz / sizeof(Elf64_Rela), symtab, strtab, patch_openxr_dlsym, patch_lemonloader);
+        patched += patch_rela_table(base, rela, relasz / sizeof(Elf64_Rela), symtab, strtab,
+                                    patch_openxr_dlsym, patch_lemonloader, page_batch);
     }
     return patched;
 }
 
 void patch_loaded_target_elfs() {
     std::lock_guard<std::mutex> lock(g_patch_mutex);
-    dl_iterate_phdr([](dl_phdr_info* info, size_t, void*) -> int {
+    struct PatchCtx {
+        std::vector<VmaRegion> regions;
+        bool maps_loaded = false;
+    } ctx;
+
+    dl_iterate_phdr([](dl_phdr_info* info, size_t, void* data) -> int {
         if (!info || !info->dlpi_name || info->dlpi_addr == 0) return 0;
         if (!is_elf_patch_target(info->dlpi_name)) return 0;
-        uintptr_t base = static_cast<uintptr_t>(info->dlpi_addr);
-        if (g_patched_bases.count(base)) return 0;
-        g_patched_bases.insert(base);
-        int n = patch_single_elf(info);
+
+        char key_buf[64];
+        std::snprintf(key_buf, sizeof(key_buf), "@%llx", static_cast<unsigned long long>(info->dlpi_addr));
+        std::string elf_key = std::string(info->dlpi_name) + key_buf;
+        if (g_patched_elfs.count(elf_key)) return 0;
+        g_patched_elfs.insert(std::move(elf_key));
+
+        auto* c = static_cast<PatchCtx*>(data);
+        if (!c->maps_loaded) {
+            c->regions = snapshot_proc_maps();
+            c->maps_loaded = true;
+        }
+
+        int n = patch_single_elf(info, c->regions);
         if (n > 0) {
             PQB_HOOK(TAG, "ELF64 PLT/GOT patched %s (slots=%d)", info->dlpi_name, n);
         }
         return 0;
-    }, nullptr);
+    }, &ctx);
 }
 
 void* load_via_fd(const std::string& path, const std::string& basename, int flags) {
@@ -551,7 +626,7 @@ void hook_lemonloader_get_data_dir() {
 }
 
 int hook_system_property_get(const char* name, char* value) {
-    if (name && value && g_config.simulate_meta_services && g_config.spoof_profile != SpoofProfile::DISABLED) {
+    if (name && value && g_config.spoof_profile != SpoofProfile::DISABLED) {
         const bool q2 = (g_config.spoof_profile == SpoofProfile::QUEST_2);
         const char* spoofed = nullptr;
         if (std::strcmp(name, "ro.product.brand") == 0 ||
@@ -610,10 +685,16 @@ int hook_system_property_get(const char* name, char* value) {
 }
 
 void* hook_dlsym(void* handle, const char* symbol) {
+    const void* caller = __builtin_return_address(0);
     using DlsymFn = void* (*)(void*, const char*);
-    void* res = g_old_dlsym
-        ? reinterpret_cast<DlsymFn>(g_old_dlsym)(handle, symbol)
-        : dlsym(handle, symbol);
+    void* res = nullptr;
+    if (g_loader_dlsym && caller) {
+        res = g_loader_dlsym(handle, symbol, caller);
+    } else if (g_old_dlsym) {
+        res = reinterpret_cast<DlsymFn>(g_old_dlsym)(handle, symbol);
+    } else {
+        res = dlsym(handle, symbol);
+    }
     if (res != nullptr && symbol != nullptr && !g_in_redirect && std::strncmp(symbol, "xr", 2) == 0) {
         void* wrapped = pqb::openxr_wrap_proc_addr(symbol, res);
         if (wrapped != nullptr) {
@@ -631,6 +712,7 @@ void install_plt_hooks(void* api_ptr, const PackageConfig& config, const std::st
     g_native_lib_dir = shim_lib_dir;
     g_loader_dlopen = reinterpret_cast<LoaderDlopenFn>(dlsym(RTLD_DEFAULT, "__loader_dlopen"));
     g_loader_android_dlopen_ext = reinterpret_cast<LoaderAndroidDlopenExtFn>(dlsym(RTLD_DEFAULT, "__loader_android_dlopen_ext"));
+    g_loader_dlsym = reinterpret_cast<LoaderDlsymFn>(dlsym(RTLD_DEFAULT, "__loader_dlsym"));
 
     zygisk::Api* api = static_cast<zygisk::Api*>(api_ptr);
     if (!api) {
@@ -671,7 +753,7 @@ void install_plt_hooks(void* api_ptr, const PackageConfig& config, const std::st
         if (old_ext_slots[i] && !g_old_android_dlopen_ext) g_old_android_dlopen_ext = old_ext_slots[i];
     }
     g_hooks_installed.store(commit);
-    PQB_INFO(TAG, "pltHookCommit=%d targets=%zu", commit ? 1 : 0, targets.size());
+    PQB_INFO(TAG, "pltHookCommit=%d targets=%zu loaderDlsym=%d", commit ? 1 : 0, targets.size(), g_loader_dlsym ? 1 : 0);
     patch_loaded_target_elfs();
 }
 

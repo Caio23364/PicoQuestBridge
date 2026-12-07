@@ -1,0 +1,85 @@
+name: Build & Release PicoQuestBridge
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Publish GitHub Release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install NDK, CMake, and build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build zip unzip curl python3
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "ndk;26.3.11579264" "cmake;3.22.1" "build-tools;34.0.0" "platforms;android-34"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/26.3.11579264" >> "$GITHUB_ENV"
+          echo "${ANDROID_HOME}/cmake/3.22.1/bin" >> "$GITHUB_PATH"
+
+      - name: Resolve version
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+            echo "${VERSION}" > build.version
+          else
+            VERSION="$(tr -d '[:space:]' < build.version)"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Building PicoQuestBridge v${VERSION}"
+
+      - name: Build native libs, APK, and Magisk ZIP
+        run: |
+          chmod +x ./build.sh ./gradlew
+          bash ./build.sh
+          VERSION="${{ steps.ver.outputs.version }}"
+          APK_SRC="app/build/outputs/apk/release/app-release.apk"
+          APK_OUT="PicoQuestBridge-v${VERSION}.apk"
+          if [ ! -f "$APK_OUT" ] && [ -f "$APK_SRC" ]; then
+            cp "$APK_SRC" "$APK_OUT"
+          fi
+          ls -lh "PicoQuestBridge-v${VERSION}.zip" "PicoQuestBridge-v${VERSION}.apk"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PicoQuestBridge-v${{ steps.ver.outputs.version }}
+          path: |
+            PicoQuestBridge-v${{ steps.ver.outputs.version }}.zip
+            PicoQuestBridge-v${{ steps.ver.outputs.version }}.apk
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: PicoQuestBridge ${{ steps.ver.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            PicoQuestBridge-v${{ steps.ver.outputs.version }}.zip
+            PicoQuestBridge-v${{ steps.ver.outputs.version }}.apk

@@ -12,6 +12,7 @@ import android.content.pm.ProviderInfo
 import android.content.pm.ResolveInfo
 import android.content.pm.ServiceInfo
 import android.content.pm.Signature
+import android.content.pm.SigningInfo
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
@@ -25,15 +26,15 @@ import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import java.util.Collections
-import java.util.IdentityHashMap
 import java.util.Locale
+import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Runtime Meta / Quest 2 Horizon OS service simulator injected into enabled Quest games.
  * Simulates:
  *  - Build & SystemProperties (hollywood / monterey, ro.ovr.os.api.version, ro.vros.build.version)
- *  - PackageManager (packages, features, services, providers, permissions)
+ *  - PackageManager (packages, signingInfo, features, services, providers, permissions)
  *  - Context permissions (com.oculus.permission.*, horizonos.permission.*, org.khronos.openxr.permission.*)
  *  - Context bindService / unbindService / startService (local AIDL Binders for OVRService, HzPlatformService, etc.)
  *  - ContentResolver query / call / getType (Horizon profile, platformsdk, gatekeeper, deviceconfig, sso, OCMS library)
@@ -44,9 +45,48 @@ object MetaServicesSimulator {
     private const val TAG = "PicoQuestBridge"
     private val mainHandler = Handler(Looper.getMainLooper())
     private val simulatedConnections: MutableSet<ServiceConnection> =
-        Collections.synchronizedSet(Collections.newSetFromMap(IdentityHashMap()))
+        Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap()))
     private val loggedEvents = ConcurrentHashMap.newKeySet<String>()
+    private val deviceSpoofedPackages = ConcurrentHashMap.newKeySet<String>()
     private val syntheticSignature by lazy { Signature("3082010a0282010100a1b2c3d4") }
+
+    private val CORE_LISTED_PACKAGES = listOf(
+        "com.oculus.horizon",
+        "horizon.platform.service",
+        "com.oculus.ocms",
+        "com.oculus.vrshell"
+    )
+
+    private val syntheticSigningInfo: SigningInfo? by lazy {
+        for (detailsClassName in listOf(
+            "android.content.pm.SigningDetails",
+            "android.content.pm.PackageParser\$SigningDetails"
+        )) {
+            try {
+                val detailsCls = Class.forName(detailsClassName)
+                val ctor = detailsCls.declaredConstructors.firstOrNull { c ->
+                    val p = c.parameterTypes
+                    p.size == 2 && p[0] == Array<Signature>::class.java && p[1] == Int::class.javaPrimitiveType
+                }
+                if (ctor != null) {
+                    ctor.isAccessible = true
+                    val details = ctor.newInstance(arrayOf(syntheticSignature), 3)
+                    val siCtor = SigningInfo::class.java.getDeclaredConstructor(detailsCls)
+                    siCtor.isAccessible = true
+                    return@lazy siCtor.newInstance(details)
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        runCatching { SigningInfo() }.getOrNull()
+    }
+
+    fun applyDeviceSpoof(pkg: String, cl: ClassLoader, spoofProfile: SpoofProfile) {
+        if (spoofProfile == SpoofProfile.DISABLED) return
+        if (!deviceSpoofedPackages.add(pkg)) return
+        applyExtendedBuildSpoof(pkg, spoofProfile)
+        hookSystemProperties(pkg, cl, spoofProfile)
+    }
 
     fun install(
         pkg: String,
@@ -54,10 +94,7 @@ object MetaServicesSimulator {
         spoofProfile: SpoofProfile,
         onOwnPackageInfo: (ApplicationInfo?) -> Unit
     ) {
-        if (spoofProfile != SpoofProfile.DISABLED) {
-            applyExtendedBuildSpoof(pkg, spoofProfile)
-            hookSystemProperties(pkg, cl, spoofProfile)
-        }
+        applyDeviceSpoof(pkg, cl, spoofProfile)
         hookPackageManager(pkg, cl, onOwnPackageInfo)
         hookContextPermissionsAndServices(pkg, cl)
         hookContentResolver(pkg, cl)
@@ -86,6 +123,7 @@ object MetaServicesSimulator {
             XposedHelpers.setStaticObjectField(Build::class.java, "BOARD", board)
             XposedHelpers.setStaticObjectField(Build::class.java, "HARDWARE", device)
             XposedHelpers.setStaticObjectField(Build::class.java, "FINGERPRINT", fp)
+            logOnce("build/$pkg", "[Xposed][Spoof] ($pkg) Spoofed Build -> Oculus $model ($device)")
         } catch (t: Throwable) {
             Log.w(TAG, "[Xposed][MetaSvc] ($pkg) Extended Build spoof warning: ${t.message}")
         }
@@ -182,8 +220,13 @@ object MetaServicesSimulator {
                     }
                 }.toTypedArray()
             }
-            if ((flags and PackageManager.GET_SIGNATURES.toLong()) != 0L) {
+            val wantsSigs = (flags and PackageManager.GET_SIGNATURES.toLong()) != 0L
+            val wantsCerts = (flags and PackageManager.GET_SIGNING_CERTIFICATES.toLong()) != 0L
+            if (wantsSigs || wantsCerts) {
                 signatures = arrayOf(syntheticSignature)
+            }
+            if (wantsCerts && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                signingInfo = syntheticSigningInfo
             }
         }
     }
@@ -204,8 +247,8 @@ object MetaServicesSimulator {
         }
     }
 
-    private fun extractFlagsArg(args: Array<Any?>): Long {
-        val raw = args.getOrNull(1) ?: return 0L
+    private fun extractFlagsArg(args: Array<Any?>, index: Int = 1): Long {
+        val raw = args.getOrNull(index) ?: return 0L
         return when (raw) {
             is Number -> raw.toLong()
             else -> try {
@@ -254,9 +297,60 @@ object MetaServicesSimulator {
                         if (param.throwable != null || param.result == null) {
                             val spec = MetaOsCatalog.findPackage(requestedPkg) ?: return
                             param.throwable = null
-                            param.result = buildPackageInfo(spec, extractFlagsArg(param.args))
+                            param.result = buildPackageInfo(spec, extractFlagsArg(param.args, 1))
                             logOnce("pm/pkg/$pkg/$requestedPkg", "[Xposed][MetaSvc] ($pkg) Spoofed PackageInfo for $requestedPkg")
                         }
+                    }
+                })
+            }
+
+            for (mName in listOf("getInstalledPackages", "getInstalledPackagesAsUser")) {
+                XposedBridge.hookAllMethods(apmCls, mName, object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val orig = param.result as? List<*> ?: return
+                        val flags = extractFlagsArg(param.args, 0)
+                        val existingNames = HashSet<String>(orig.size)
+                        val out = ArrayList<PackageInfo>(orig.size + CORE_LISTED_PACKAGES.size)
+                        for (item in orig) {
+                            if (item is PackageInfo) {
+                                existingNames.add(item.packageName)
+                                if (item.packageName == pkg) {
+                                    onOwnPackageInfo(item.applicationInfo)
+                                }
+                                out.add(item)
+                            }
+                        }
+                        for (simName in CORE_LISTED_PACKAGES) {
+                            if (simName !in existingNames) {
+                                MetaOsCatalog.findPackage(simName)?.let { out.add(buildPackageInfo(it, flags)) }
+                            }
+                        }
+                        param.result = out
+                    }
+                })
+            }
+
+            for (mName in listOf("getInstalledApplications", "getInstalledApplicationsAsUser")) {
+                XposedBridge.hookAllMethods(apmCls, mName, object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val orig = param.result as? List<*> ?: return
+                        val existingNames = HashSet<String>(orig.size)
+                        val out = ArrayList<ApplicationInfo>(orig.size + CORE_LISTED_PACKAGES.size)
+                        for (item in orig) {
+                            if (item is ApplicationInfo) {
+                                existingNames.add(item.packageName)
+                                if (item.packageName == pkg) {
+                                    onOwnPackageInfo(item)
+                                }
+                                out.add(item)
+                            }
+                        }
+                        for (simName in CORE_LISTED_PACKAGES) {
+                            if (simName !in existingNames) {
+                                MetaOsCatalog.findPackage(simName)?.let { out.add(buildApplicationInfo(it)) }
+                            }
+                        }
+                        param.result = out
                     }
                 })
             }

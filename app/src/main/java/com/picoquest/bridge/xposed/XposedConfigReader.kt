@@ -29,9 +29,11 @@ object XposedConfigReader {
 
     @Volatile var processTag: String = "unknown"
     @Volatile private var cachedPrefs: XSharedPreferences? = null
+    @Volatile private var cachedSystemContext: Context? = null
     private val loggedSources = ConcurrentHashMap.newKeySet<String>()
 
     private fun systemContext(): Context? {
+        cachedSystemContext?.let { return it }
         return try {
             val activityThreadClass = Class.forName("android.app.ActivityThread")
             val currentThread = XposedHelpers.callStaticMethod(activityThreadClass, "currentActivityThread")
@@ -40,7 +42,11 @@ object XposedConfigReader {
             } else {
                 null
             }
-            sysCtx ?: (XposedHelpers.callStaticMethod(activityThreadClass, "currentApplication") as? Context)
+            val resolved = sysCtx ?: (XposedHelpers.callStaticMethod(activityThreadClass, "currentApplication") as? Context)
+            if (resolved != null) {
+                cachedSystemContext = resolved
+            }
+            resolved
         } catch (_: Throwable) {
             null
         }
@@ -176,6 +182,8 @@ object XposedConfigReader {
         }
     )
 
+    fun snapshot(): ConfigSnapshot = resolver.snapshot()
+
     fun loadForPackage(packageName: String): PackageConfig? {
         if (packageName == MODULE_PACKAGE) return null
         val snap = resolver.snapshot()
@@ -189,11 +197,7 @@ object XposedConfigReader {
         return snap.configs
     }
 
-    fun enabledPackages(): Set<String> {
-        val snap = resolver.snapshot()
-        if (snap.bridgeDisabled) return emptySet()
-        return snap.configs.filterValues { it.enabled }.keys
-    }
+    fun enabledPackages(): Set<String> = resolver.snapshot().activePackages
 
     fun isModuleDisabled(): Boolean = resolver.snapshot().bridgeDisabled
 
@@ -201,9 +205,7 @@ object XposedConfigReader {
 
     fun isPackageActive(packageName: String): Boolean {
         if (packageName == MODULE_PACKAGE) return false
-        val snap = resolver.snapshot()
-        if (snap.bridgeDisabled) return false
-        return snap.configs[packageName]?.enabled == true
+        return packageName in resolver.snapshot().activePackages
     }
 
     fun currentGenerationKey(): String = resolver.snapshot().generationKey

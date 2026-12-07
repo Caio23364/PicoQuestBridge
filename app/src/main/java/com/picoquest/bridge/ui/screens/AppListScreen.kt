@@ -7,9 +7,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -19,6 +16,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.picoquest.bridge.data.AppEntry
 import com.picoquest.bridge.data.SystemStatus
+import com.picoquest.bridge.ui.components.PicoIcons
 import com.picoquest.bridge.ui.components.lazyVerticalScrollbar
 
 @Composable
@@ -36,6 +34,7 @@ fun AppListScreen(
     var onlyQuestApps by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
+    val questCount = remember(apps) { apps.count { it.isQuestApp } }
     val filtered = remember(apps, searchQuery, onlyQuestApps) {
         apps.filter { app ->
             val matchesQuery = searchQuery.isBlank() ||
@@ -130,7 +129,7 @@ fun AppListScreen(
             FilterChip(
                 selected = onlyQuestApps,
                 onClick = { onlyQuestApps = !onlyQuestApps },
-                label = { Text("Quest (${apps.count { it.isQuestApp }})", style = MaterialTheme.typography.labelSmall) },
+                label = { Text("Quest ($questCount)", style = MaterialTheme.typography.labelSmall) },
                 modifier = Modifier.height(34.dp)
             )
         }
@@ -219,7 +218,7 @@ fun AppListScreen(
                                 modifier = Modifier.size(32.dp)
                             ) {
                                 Icon(
-                                    Icons.Default.Settings,
+                                    PicoIcons.Settings,
                                     contentDescription = "Configure",
                                     modifier = Modifier.size(18.dp)
                                 )
@@ -229,7 +228,7 @@ fun AppListScreen(
                                 modifier = Modifier.size(32.dp)
                             ) {
                                 Icon(
-                                    Icons.Default.PlayArrow,
+                                    PicoIcons.PlayArrow,
                                     contentDescription = "Launch in VR",
                                     modifier = Modifier.size(18.dp)
                                 )

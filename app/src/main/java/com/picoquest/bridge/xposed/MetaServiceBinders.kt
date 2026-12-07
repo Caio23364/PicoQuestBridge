@@ -2,6 +2,8 @@ package com.picoquest.bridge.xposed
 
 import android.os.Binder
 import android.os.Bundle
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Parcel
 import android.util.Log
@@ -11,7 +13,7 @@ import java.util.Locale
  * In-process Binder stubs speaking the exact AIDL wire protocols extracted from
  * Meta Quest 2 Horizon OS (build 52371960020200150):
  * - com.oculus.aidl.OVRServiceInterface (transactions 1..60)
- * - horizon.platform.service.aidl.IHzPlatformService (transactions 1..5)
+ * - horizon.platform.service.aidl.IHzPlatformService (transactions 1..5, sync & async)
  * - Fallback binder for secondary Oculus/Meta services (Auth, OCMS, Guardian, etc.)
  */
 object MetaServiceBinders {
@@ -19,6 +21,16 @@ object MetaServiceBinders {
     private const val TAG = "PicoQuestBridge"
     private const val OVR_SERVICE_DESCRIPTOR = "com.oculus.aidl.OVRServiceInterface"
     private const val HZ_PLATFORM_DESCRIPTOR = "horizon.platform.service.aidl.IHzPlatformService"
+    private const val HZ_PLATFORM_CALLBACK_FALLBACK_DESCRIPTOR =
+        "horizon.platform.service.aidl.IHzPlatformServiceCallback"
+
+    private val asyncCallbackHandler: Handler by lazy {
+        val thread = HandlerThread("pqb-metasvc-async").apply {
+            isDaemon = true
+            start()
+        }
+        Handler(thread.looper)
+    }
 
     fun createBinderFor(
         gamePkg: String,
@@ -73,6 +85,9 @@ object MetaServiceBinders {
             if (code == INTERFACE_TRANSACTION) {
                 reply?.writeString(OVR_SERVICE_DESCRIPTOR)
                 return true
+            }
+            if (code < FIRST_CALL_TRANSACTION || code > LAST_CALL_TRANSACTION) {
+                return super.onTransact(code, data, reply, flags)
             }
             return try {
                 data.enforceInterface(OVR_SERVICE_DESCRIPTOR)
@@ -223,7 +238,9 @@ object MetaServiceBinders {
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "[Xposed][MetaSvc] ($gamePkg) OVRService tx=$code fallback: ${t.message}")
-                writeBundleReply(reply, okBundle())
+                if (reply != null && reply.dataPosition() == 0) {
+                    writeBundleReply(reply, okBundle())
+                }
                 true
             }
         }
@@ -303,10 +320,38 @@ object MetaServiceBinders {
             }
         }
 
+        private fun dispatchAsyncCallback(callback: IBinder, id: Long, payload: String) {
+            val descriptor = runCatching { callback.interfaceDescriptor }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?: HZ_PLATFORM_CALLBACK_FALLBACK_DESCRIPTOR
+
+            val cbData = Parcel.obtain()
+            val cbReply = Parcel.obtain()
+            try {
+                cbData.writeInterfaceToken(descriptor)
+                cbData.writeInt(1) // non-null Response
+                writeResponseParcelable(cbData, id, payload)
+                val delivered = callback.transact(FIRST_CALL_TRANSACTION, cbData, cbReply, FLAG_ONEWAY)
+                if (!delivered) {
+                    cbData.setDataPosition(0)
+                    callback.transact(FIRST_CALL_TRANSACTION, cbData, cbReply, 0)
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "[Xposed][MetaSvc] ($gamePkg) HzPlatformService async callback err: ${t.message}")
+            } finally {
+                cbReply.recycle()
+                cbData.recycle()
+            }
+        }
+
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
             if (code == INTERFACE_TRANSACTION) {
                 reply?.writeString(HZ_PLATFORM_DESCRIPTOR)
                 return true
+            }
+            if (code < FIRST_CALL_TRANSACTION || code > LAST_CALL_TRANSACTION) {
+                return super.onTransact(code, data, reply, flags)
             }
             return try {
                 data.enforceInterface(HZ_PLATFORM_DESCRIPTOR)
@@ -341,15 +386,27 @@ object MetaServiceBinders {
                         true
                     }
                     5 -> { // makeRequestAsync(IBinder, Request, IBinder) -> void
+                        data.readStrongBinder() // sessionToken
+                        val (id, domain, name) = readRequestHeader(data)
+                        val callback = if (data.dataAvail() > 0) data.readStrongBinder() else null
+                        Log.i(TAG, "[Xposed][MetaSvc] ($gamePkg) HzPlatformService.makeRequestAsync($domain/$name, id=$id)")
                         reply?.writeNoException()
+                        if (callback != null) {
+                            val payload = buildPayloadFor(domain, name)
+                            asyncCallbackHandler.post {
+                                dispatchAsyncCallback(callback, id, payload)
+                            }
+                        }
                         true
                     }
                     else -> super.onTransact(code, data, reply, flags)
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "[Xposed][MetaSvc] ($gamePkg) HzPlatformService tx=$code fallback: ${t.message}")
-                reply?.writeNoException()
-                reply?.writeInt(0)
+                if (reply != null && reply.dataPosition() == 0) {
+                    reply.writeNoException()
+                    reply.writeInt(0)
+                }
                 true
             }
         }
@@ -371,6 +428,9 @@ object MetaServiceBinders {
             if (code == INTERFACE_TRANSACTION) {
                 reply?.writeString(serviceClass)
                 return true
+            }
+            if (code < FIRST_CALL_TRANSACTION || code > LAST_CALL_TRANSACTION) {
+                return super.onTransact(code, data, reply, flags)
             }
             Log.i(TAG, "[Xposed][MetaSvc] ($gamePkg) GenericBinder $targetPkg/$serviceClass tx=$code")
             reply?.writeNoException()

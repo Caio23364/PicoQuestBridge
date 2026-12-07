@@ -12,6 +12,7 @@ import android.view.View;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Lightweight bridge injected via pico_quest_helpers.dex that forwards
@@ -21,33 +22,59 @@ import java.util.Map;
 public final class InputBridge {
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static volatile long sTouchDownTime = 0L;
+    private static final ConcurrentHashMap<Integer, Long> sKeyDownTimes = new ConcurrentHashMap<>();
+
+    private static volatile Method sCurrentThreadMethod;
+    private static volatile Field sActivitiesField;
+    private static volatile Class<?> sRecordClass;
+    private static volatile Field sRecordActivityField;
+    private static volatile Field sRecordPausedField;
 
     private InputBridge() {}
 
+    private static void ensureActivityThreadReflection() throws Exception {
+        if (sCurrentThreadMethod != null && sActivitiesField != null) {
+            return;
+        }
+        synchronized (InputBridge.class) {
+            if (sCurrentThreadMethod == null || sActivitiesField == null) {
+                Class<?> atCls = Class.forName("android.app.ActivityThread");
+                Method cur = atCls.getDeclaredMethod("currentActivityThread");
+                cur.setAccessible(true);
+                Field acts = atCls.getDeclaredField("mActivities");
+                acts.setAccessible(true);
+                sCurrentThreadMethod = cur;
+                sActivitiesField = acts;
+            }
+        }
+    }
+
     private static Activity findResumedActivity() {
         try {
-            Class<?> atCls = Class.forName("android.app.ActivityThread");
-            Method cur = atCls.getDeclaredMethod("currentActivityThread");
-            cur.setAccessible(true);
-            Object thread = cur.invoke(null);
+            ensureActivityThreadReflection();
+            Object thread = sCurrentThreadMethod.invoke(null);
             if (thread == null) return null;
-            Field actsField = atCls.getDeclaredField("mActivities");
-            actsField.setAccessible(true);
-            Object raw = actsField.get(thread);
+            Object raw = sActivitiesField.get(thread);
             if (!(raw instanceof Map)) return null;
             Activity fallback = null;
             for (Object rec : ((Map<?, ?>) raw).values()) {
                 if (rec == null) continue;
-                Field actF = rec.getClass().getDeclaredField("activity");
-                actF.setAccessible(true);
-                Object actObj = actF.get(rec);
+                Class<?> recCls = rec.getClass();
+                if (recCls != sRecordClass || sRecordActivityField == null || sRecordPausedField == null) {
+                    Field actF = recCls.getDeclaredField("activity");
+                    actF.setAccessible(true);
+                    Field pausedF = recCls.getDeclaredField("paused");
+                    pausedF.setAccessible(true);
+                    sRecordActivityField = actF;
+                    sRecordPausedField = pausedF;
+                    sRecordClass = recCls;
+                }
+                Object actObj = sRecordActivityField.get(rec);
                 if (!(actObj instanceof Activity)) continue;
                 Activity act = (Activity) actObj;
                 if (act.isFinishing() || act.isDestroyed()) continue;
                 fallback = act;
-                Field pausedF = rec.getClass().getDeclaredField("paused");
-                pausedF.setAccessible(true);
-                if (!pausedF.getBoolean(rec)) {
+                if (!sRecordPausedField.getBoolean(rec)) {
                     return act;
                 }
             }
@@ -68,6 +95,9 @@ public final class InputBridge {
                     sTouchDownTime = now;
                 }
                 long downTime = sTouchDownTime > 0L ? sTouchDownTime : now;
+                if (!down) {
+                    sTouchDownTime = 0L;
+                }
                 try {
                     View decor = act.getWindow() != null ? act.getWindow().getDecorView() : null;
                     float cx = decor != null && decor.getWidth() > 0 ? decor.getWidth() * 0.5f : 540f;
@@ -94,7 +124,15 @@ public final class InputBridge {
                 Activity act = findResumedActivity();
                 if (act == null) return;
                 long now = SystemClock.uptimeMillis();
-                dispatchKeyOnUi(act, keyCode, down, now, now);
+                final long downTime;
+                if (down) {
+                    Long existing = sKeyDownTimes.putIfAbsent(keyCode, now);
+                    downTime = existing != null ? existing : now;
+                } else {
+                    Long started = sKeyDownTimes.remove(keyCode);
+                    downTime = started != null ? started : now;
+                }
+                dispatchKeyOnUi(act, keyCode, down, downTime, now);
             }
         });
     }

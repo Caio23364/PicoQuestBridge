@@ -12,8 +12,32 @@ VERSION_FILE="$ROOT_DIR/build.version"
 if [ -f "$VERSION_FILE" ]; then
   VERSION="$(tr -d '[:space:]' < "$VERSION_FILE")"
 else
-  VERSION="0.0.17"
+  VERSION="0.0.18"
 fi
+python3 - "$ROOT_DIR" "$VERSION" <<'PY'
+import pathlib, re, sys
+root = pathlib.Path(sys.argv[1])
+ver = sys.argv[2]
+parts = ver.split(".")
+vcode = int(parts[0]) * 10000 + int(parts[1]) * 100 + int(parts[2]) if len(parts) == 3 and all(p.isdigit() for p in parts) else 18
+
+gk = root / "app" / "build.gradle.kts"
+gtxt = gk.read_text(encoding="utf-8")
+gtxt = re.sub(r"versionCode\s*=\s*\d+", f"versionCode = {vcode}", gtxt)
+gtxt = re.sub(r'versionName\s*=\s*"[^"]+"', f'versionName = "{ver}"', gtxt)
+gk.write_text(gtxt, encoding="utf-8")
+
+mp = root / "magisk" / "module.prop"
+mtxt = mp.read_text(encoding="utf-8").replace("\r\n", "\n")
+mtxt = re.sub(r"(?m)^version=.*$", f"version=v{ver}", mtxt)
+mtxt = re.sub(r"(?m)^versionCode=.*$", f"versionCode={vcode}", mtxt)
+mp.write_text(mtxt, encoding="utf-8", newline="\n")
+
+cs = root / "magisk" / "customize.sh"
+ctxt = cs.read_text(encoding="utf-8").replace("\r\n", "\n")
+ctxt = re.sub(r"PicoQuestBridge v\d+\.\d+\.\d+", f"PicoQuestBridge v{ver}", ctxt)
+cs.write_text(ctxt, encoding="utf-8", newline="\n")
+PY
 OUT_ZIP="$ROOT_DIR/PicoQuestBridge-v${VERSION}.zip"
 
 OVRPORT_VERSION="${OVRPORT_VERSION:-3.4.3-aa54c3f}"
@@ -108,7 +132,11 @@ for f in "$JNI_LIBS_DIR"/*.so; do
 done
 
 cd "$ROOT_DIR"
-gradle assembleRelease
+if [ -x "$ROOT_DIR/gradlew" ]; then
+  "$ROOT_DIR/gradlew" assembleRelease
+else
+  gradle assembleRelease
+fi
 
 APK_PATH="$ROOT_DIR/app/build/outputs/apk/release/app-release.apk"
 if [ ! -f "$APK_PATH" ]; then

@@ -14,6 +14,8 @@ public final class DriverLoader {
 
     private static volatile boolean loaded;
     private static volatile Class<?> delegateClass;
+    private static volatile Method delegateLoadMethod;
+    private static volatile Method delegateGetProcAddrMethod;
     private static volatile boolean delegateResolved;
 
     private DriverLoader() {
@@ -27,10 +29,11 @@ public final class DriverLoader {
             if (delegateResolved) {
                 return delegateClass;
             }
+            Application app = null;
             try {
                 Class<?> atClass = Class.forName("android.app.ActivityThread");
                 Method currentApp = atClass.getMethod("currentApplication");
-                Application app = (Application) currentApp.invoke(null);
+                app = (Application) currentApp.invoke(null);
                 if (app != null) {
                     ApplicationInfo ai = app.getPackageManager().getApplicationInfo(RUNTIME_PACKAGE, 0);
                     if (ai != null && ai.sourceDir != null) {
@@ -39,6 +42,14 @@ public final class DriverLoader {
                         Class<?> realCls = pcl.loadClass(RUNTIME_CLASS);
                         if (realCls != DriverLoader.class) {
                             delegateClass = realCls;
+                            try {
+                                delegateLoadMethod = realCls.getMethod("loadXrRuntime", int.class);
+                            } catch (Throwable ignored) {
+                            }
+                            try {
+                                delegateGetProcAddrMethod = realCls.getMethod("getProcAddr", String.class);
+                            } catch (Throwable ignored) {
+                            }
                             Log.i(TAG, "[DexHelper] Resolved real DriverLoader from " + ai.sourceDir);
                         }
                     }
@@ -46,16 +57,18 @@ public final class DriverLoader {
             } catch (Throwable t) {
                 Log.w(TAG, "[DexHelper] Real DriverLoader lookup skipped: " + t.getMessage());
             }
-            delegateResolved = true;
+            if (app != null) {
+                delegateResolved = true;
+            }
             return delegateClass;
         }
     }
 
     public static void loadXrRuntime(int mode) {
         Class<?> real = resolveRealDriverLoader();
-        if (real != null) {
+        Method m = delegateLoadMethod;
+        if (real != null && m != null) {
             try {
-                Method m = real.getMethod("loadXrRuntime", int.class);
                 m.invoke(null, mode);
                 loaded = true;
                 return;
@@ -68,9 +81,9 @@ public final class DriverLoader {
 
     public static long getProcAddr(String name) {
         Class<?> real = resolveRealDriverLoader();
-        if (real != null) {
+        Method m = delegateGetProcAddrMethod;
+        if (real != null && m != null) {
             try {
-                Method m = real.getMethod("getProcAddr", String.class);
                 Object res = m.invoke(null, name);
                 if (res instanceof Long) {
                     return (Long) res;

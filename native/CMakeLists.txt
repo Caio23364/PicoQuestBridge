@@ -44,7 +44,8 @@ target_include_directories(pico_vrapi_shim PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/vrapi_shim
     ${CMAKE_CURRENT_SOURCE_DIR}/vrapi_shim/Headers
 )
-target_compile_options(pico_vrapi_shim PRIVATE -Wno-everything)
+target_compile_options(pico_vrapi_shim PRIVATE -Wall -Wextra -Wno-unused-parameter -Werror=return-type)
+target_link_options(pico_vrapi_shim PRIVATE -Wl,-z,max-page-size=16384)
 target_link_libraries(pico_vrapi_shim PRIVATE
     pxr_api
     GLESv3

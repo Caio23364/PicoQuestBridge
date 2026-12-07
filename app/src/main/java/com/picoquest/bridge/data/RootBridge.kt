@@ -2,7 +2,9 @@ package com.picoquest.bridge.data
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.provider.Settings
 import com.picoquest.bridge.xposed.XposedConfigReader
 import com.picoquest.bridge.xposed.XposedStatus
 import kotlinx.coroutines.Dispatchers
@@ -22,21 +24,83 @@ object RootBridge {
     private const val BASE_DIR = "/data/local/tmp/pico_quest_bridge"
     private const val LEGACY_BASE_DIR = "/data/adb/pico_quest_bridge"
     private const val CONFIG_FILE = "$BASE_DIR/enabled_packages.json"
+    private const val ALL_CONFIG_FILE = "$BASE_DIR/all_packages.json"
     private const val LEGACY_CONFIG_FILE = "$LEGACY_BASE_DIR/enabled_packages.json"
+    private const val LOCAL_ALL_CONFIG_NAME = "all_packages.json"
     private const val LOGS_DIR = "$BASE_DIR/logs"
     private const val LIVE_LOG_FILE = "$LOGS_DIR/pico_quest_bridge_live.txt"
     private const val FILE_LOG_FLAG = "$BASE_DIR/file_log_enabled"
     private const val DISABLE_FLAG = "$BASE_DIR/disable"
     private const val LEGACY_DISABLE_FLAG = "$LEGACY_BASE_DIR/disable"
+    private const val LIB_DIR_FILE = "$BASE_DIR/lib_dir.txt"
     const val PUBLIC_LOG_FILE = "/sdcard/Download/PicoQuestBridge_log.txt"
     private const val MODULE_DIR = "/data/adb/modules/pico_quest_bridge"
     private const val HEARTBEAT_FILE = "$BASE_DIR/zygisk_loaded"
+
+    private val QUEST_PROBE_ABIS = arrayOf("arm64-v8a", "armeabi-v7a")
+    private val QUEST_PROBE_LIBS = arrayOf(
+        "libovrplatformloader.so",
+        "libovrplatformloader_meta.so",
+        "libovrplatformloader_meta_q1.so",
+        "libOVRPlugin.so",
+        "libvrapi.so",
+        "libopenxr_loader.so"
+    )
+    private val LAUNCH_DIAG_LIBS = arrayOf(
+        "libUnityOpenXR.so",
+        "libopenxr_loader.so",
+        "libovrplatformloader.so",
+        "libOVRPlugin.so",
+        "libOculusXRPlugin.so",
+        "libvrapi.so",
+        "libunity.so",
+        "libil2cpp.so",
+        "libUE4.so",
+        "libUnreal.so"
+    )
+    private val TIMESTAMP_PREFIX = Regex("^(\\d{2}:\\d{2}:\\d{2}\\.\\d{3}|\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}:\\d{2}\\.\\d{3})\\s+.*")
 
     private val writeMutex = Mutex()
 
     private fun isValidPackageName(name: String): Boolean = ConfigContract.isValidPackageName(name)
 
     private fun sh(value: String): String = "'" + value.replace("'", "'\\''") + "'"
+
+    private fun safeReadDirect(path: String): String? = try {
+        val f = File(path)
+        if (f.isFile && f.canRead()) f.readText() else null
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun safeWriteDirectAtomic(dir: File, name: String, content: String) {
+        try {
+            if (!dir.exists()) dir.mkdirs()
+            val tmp = File(dir, "$name.tmp")
+            val dst = File(dir, name)
+            tmp.writeText(content)
+            if (!tmp.renameTo(dst)) {
+                dst.writeText(content)
+                tmp.delete()
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun readTailDirect(path: String, maxLines: Int): String? {
+        return try {
+            val f = File(path)
+            if (!f.isFile || !f.canRead()) return null
+            val allLines = f.readLines()
+            if (allLines.size <= maxLines) {
+                allLines.joinToString("\n")
+            } else {
+                allLines.subList(allLines.size - maxLines, allLines.size).joinToString("\n")
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
 
     private fun runSu(command: String, timeoutSeconds: Long = 15L): Pair<Int, String> {
         var process: Process? = null
@@ -138,37 +202,54 @@ object RootBridge {
         context.getSharedPreferences(XposedConfigReader.PREFS_NAME, Context.MODE_PRIVATE)
     }
 
-    suspend fun getSystemStatus(): SystemStatus = withContext(Dispatchers.IO) {
-        val (idCode, idOut) = runSu("id -u")
-        val hasRoot = idCode == 0 && idOut == "0"
-        val moduleActive = if (hasRoot) {
-            val (mCode, _) = runSu("[ -d $MODULE_DIR ] && [ ! -f $MODULE_DIR/disable ]")
-            val (hCode, _) = runSu("[ -f $HEARTBEAT_FILE ]")
-            mCode == 0 && hCode == 0
-        } else false
-        val (_, picoVer) = runSu("getprop ro.build.display.id")
-        val (genCode, genOut) = if (hasRoot) {
-            runSu("settings get global ${ConfigContract.SETTING_GENERATION} 2>/dev/null")
-        } else {
-            -1 to ""
+    suspend fun getSystemStatus(context: Context? = null): SystemStatus = withContext(Dispatchers.IO) {
+        val inProcessGen = runCatching {
+            context?.contentResolver?.let { Settings.Global.getString(it, ConfigContract.SETTING_GENERATION) }
+        }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
+
+        val probeCmd = buildString {
+            append("id -u; ")
+            append("if [ -d $MODULE_DIR ] && [ ! -f $MODULE_DIR/disable ]; then echo 1; else echo 0; fi; ")
+            append("if [ -f $HEARTBEAT_FILE ]; then echo 1; else echo 0; fi; ")
+            append("getprop ro.build.display.id")
+            if (inProcessGen == null) {
+                append("; settings get global ${ConfigContract.SETTING_GENERATION} 2>/dev/null || true")
+            }
         }
-        val settingsGen = if (genCode == 0 && genOut.isNotBlank() && genOut != "null") genOut.trim() else ""
+        val (rc, out) = runSu(probeCmd)
+        val lines = if (rc == 0 && out.isNotEmpty()) out.lines() else emptyList()
+        val hasRoot = lines.getOrNull(0)?.trim() == "0"
+        val modDirOk = lines.getOrNull(1)?.trim() == "1"
+        val hbOk = lines.getOrNull(2)?.trim() == "1" || runCatching { File(HEARTBEAT_FILE).exists() }.getOrDefault(false)
+        val picoVer = lines.getOrNull(3)?.trim().orEmpty()
+        val fallbackGen = lines.getOrNull(4)?.trim()?.takeIf { it.isNotEmpty() && it != "null" }.orEmpty()
+
         SystemStatus(
             hasRoot = hasRoot,
-            zygiskModuleActive = moduleActive,
+            zygiskModuleActive = hasRoot && modDirOk && hbOk,
             xposedModuleActive = XposedStatus.isModuleActive(),
             picoOsVersion = picoVer.ifEmpty { android.os.Build.DISPLAY },
-            settingsSyncGeneration = settingsGen
+            settingsSyncGeneration = inProcessGen ?: fallbackGen
         )
     }
 
     suspend fun isFileLogEnabled(): Boolean = withContext(Dispatchers.IO) {
+        safeReadDirect(FILE_LOG_FLAG)?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            return@withContext it != "0"
+        }
         val (code, content) = runSu("cat $FILE_LOG_FLAG 2>/dev/null")
         if (code != 0 || content.isBlank()) return@withContext true
         content.trim() != "0"
     }
 
     suspend fun isBridgeEnabled(): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val base = File(BASE_DIR)
+            if (base.isDirectory && base.canExecute()) {
+                return@withContext !File(DISABLE_FLAG).exists()
+            }
+        } catch (_: Throwable) {
+        }
         val (code, _) = runSu("[ -f $DISABLE_FLAG ]")
         code != 0
     }
@@ -231,31 +312,61 @@ object RootBridge {
         } catch (_: Exception) {
         }
         val escaped = sh(line)
-        runSu(
+        runSuSilent(
             "mkdir -p $LOGS_DIR /sdcard/Download && chmod 1777 $BASE_DIR 2>/dev/null; chmod 0777 $LOGS_DIR 2>/dev/null; " +
                 "printf '%s' $escaped >> $LIVE_LOG_FILE && printf '%s' $escaped >> $PUBLIC_LOG_FILE"
         )
     }
 
-    suspend fun loadConfigs(): Map<String, PackageConfig> = withContext(Dispatchers.IO) {
-        var (code, content) = runSu("cat $CONFIG_FILE 2>/dev/null")
-        if (code != 0 || content.isBlank()) {
-            val (legacyCode, legacyContent) = runSu("cat $LEGACY_CONFIG_FILE 2>/dev/null")
-            if (legacyCode == 0 && legacyContent.isNotBlank()) {
-                code = legacyCode
-                content = legacyContent
+    suspend fun loadConfigs(context: Context? = null): Map<String, PackageConfig> = withContext(Dispatchers.IO) {
+        val localAllRaw = context?.let { safeReadDirect(File(it.filesDir, LOCAL_ALL_CONFIG_NAME).absolutePath) }
+        val sharedAllRaw = safeReadDirect(ALL_CONFIG_FILE)
+        var enabledRaw = safeReadDirect(CONFIG_FILE)
+
+        if (enabledRaw.isNullOrBlank()) {
+            val (_, suContent) = runSu("cat $CONFIG_FILE 2>/dev/null || cat $LEGACY_CONFIG_FILE 2>/dev/null || true")
+            if (suContent.isNotBlank()) {
+                enabledRaw = suContent
             }
         }
-        if (code != 0 || content.isBlank()) return@withContext emptyMap()
-        return@withContext ConfigContract.decodeValidated(content) ?: emptyMap()
+
+        val allDecoded = ConfigContract.decodeValidated(localAllRaw)
+            ?: ConfigContract.decodeValidated(sharedAllRaw)
+        val enabledDecoded = ConfigContract.decodeValidated(enabledRaw)
+
+        if (allDecoded == null && enabledDecoded == null) {
+            return@withContext emptyMap()
+        }
+
+        // Merge saved inactive/custom configs with authoritative active state from enabled_packages.json.
+        val merged = LinkedHashMap<String, PackageConfig>()
+        if (allDecoded != null) {
+            val hasExplicitEnabledFile = enabledDecoded != null
+            for ((pkg, cfg) in allDecoded) {
+                merged[pkg] = if (hasExplicitEnabledFile && !enabledDecoded!!.containsKey(pkg)) {
+                    cfg.copy(enabled = false)
+                } else {
+                    cfg
+                }
+            }
+        }
+        if (enabledDecoded != null) {
+            for ((pkg, cfg) in enabledDecoded) {
+                merged[pkg] = cfg.copy(enabled = true)
+            }
+        }
+        ConfigContract.sanitizeAll(merged)
     }
 
     suspend fun syncLibDir(context: Context) = withContext(Dispatchers.IO) {
         val libDir = context.applicationInfo.nativeLibraryDir ?: return@withContext
+        if (safeReadDirect(LIB_DIR_FILE)?.trim() == libDir) {
+            return@withContext
+        }
         val escaped = sh(libDir)
-        runSu(
+        runSuSilent(
             "mkdir -p $BASE_DIR && chmod 1777 $BASE_DIR 2>/dev/null && " +
-                "printf '%s' $escaped > $BASE_DIR/lib_dir.txt && chmod 0644 $BASE_DIR/lib_dir.txt"
+                "printf '%s' $escaped > $LIB_DIR_FILE && chmod 0644 $LIB_DIR_FILE"
         )
     }
 
@@ -301,6 +412,41 @@ object RootBridge {
         return null
     }
 
+    private fun inspectAppNativeLibsFast(appInfo: ApplicationInfo): Pair<List<String>, List<String>> {
+        val abis = LinkedHashSet<String>()
+        val keyLibs = LinkedHashSet<String>()
+
+        val nativeDir = appInfo.nativeLibraryDir
+        if (!nativeDir.isNullOrBlank()) {
+            val dir = File(nativeDir)
+            val files = runCatching { dir.list() }.getOrNull()
+            if (!files.isNullOrEmpty()) {
+                if (nativeDir.contains("64")) abis.add("arm64-v8a") else abis.add("armeabi-v7a")
+                for (f in files) {
+                    if (f in LAUNCH_DIAG_LIBS || f in QUEST_PROBE_LIBS) {
+                        keyLibs.add(f)
+                    }
+                }
+            }
+        }
+
+        if (keyLibs.isEmpty() && !appInfo.sourceDir.isNullOrBlank()) {
+            runCatching {
+                ZipFile(appInfo.sourceDir).use { zip ->
+                    for (abi in QUEST_PROBE_ABIS) {
+                        for (lib in LAUNCH_DIAG_LIBS) {
+                            if (zip.getEntry("lib/$abi/$lib") != null) {
+                                abis.add(abi)
+                                keyLibs.add(lib)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return abis.toList() to keyLibs.toList()
+    }
+
     suspend fun launchQuestApp(
         context: Context,
         packageName: String,
@@ -316,19 +462,8 @@ object RootBridge {
 
         val abiInfo = try {
             val appInfo = pm.getApplicationInfo(packageName, 0)
-            val libs = mutableListOf<String>()
-            ZipFile(appInfo.sourceDir).use { zip ->
-                val entries = zip.entries()
-                while (entries.hasMoreElements()) {
-                    val name = entries.nextElement().name
-                    if (name.startsWith("lib/") && name.endsWith(".so")) libs.add(name)
-                }
-            }
-            val abis = libs.map { it.split("/").getOrNull(1) ?: "" }.distinct().joinToString(",")
-            val keyLibs = libs.map { it.substringAfterLast('/') }.filter {
-                it.contains("openxr", true) || it.contains("ovr", true) || it.contains("vrapi", true) || it.contains("oculus", true) || it.contains("unity", true)
-            }.distinct().joinToString(",")
-            "ABI=[$abis] libs=[$keyLibs]"
+            val (abis, keyLibs) = inspectAppNativeLibsFast(appInfo)
+            "ABI=[${abis.joinToString(",")}] libs=[${keyLibs.joinToString(",")}]"
         } catch (_: Exception) {
             "ABI=unknown"
         }
@@ -351,17 +486,17 @@ object RootBridge {
     }
 
     private fun dumpLogcatToFile(focusPkg: String? = null) {
-        val basePattern =
-            "PicoQuestBridge|overport|openxr|ovrplatform|vrapi|OculusUnity|AndroidRuntime|FATAL|SIGSEGV|dlopen|linker"
-        val grepPattern = if (!focusPkg.isNullOrBlank() && isValidPackageName(focusPkg)) {
-            "$basePattern|${Regex.escape(focusPkg)}"
-        } else {
-            basePattern
-        }
-        runSu(
-            "mkdir -p /sdcard/Download && logcat -d 2>/dev/null | grep -iE ${sh(grepPattern)} " +
+        val filterSpecs = "PicoQuestBridge:V overport:V overportOXR:V overportOPL:V AndroidRuntime:E DEBUG:F linker:E *:S"
+        val cmd = if (!focusPkg.isNullOrBlank() && isValidPackageName(focusPkg)) {
+            val pkgEsc = sh("PicoQuestBridge|overport|openxr|ovrplatform|vrapi|OculusUnity|FATAL|SIGSEGV|dlopen|linker|${Regex.escape(focusPkg)}")
+            val noiseEsc = sh("Using default boot image|Leaving lock profiling enabled|NOTE: attach of thread")
+            "mkdir -p /sdcard/Download && logcat -d -v time 2>/dev/null | grep -iE $pkgEsc | grep -vE $noiseEsc " +
                 "| tail -n 300 > /sdcard/Download/PicoQuestBridge_logcat.txt 2>/dev/null || true"
-        )
+        } else {
+            "mkdir -p /sdcard/Download && logcat -d -v time $filterSpecs 2>/dev/null " +
+                "| tail -n 300 > /sdcard/Download/PicoQuestBridge_logcat.txt 2>/dev/null || true"
+        }
+        runSuSilent(cmd)
     }
 
     fun syncXposedPrefs(context: Context, configs: Map<String, PackageConfig>) {
@@ -387,6 +522,21 @@ object RootBridge {
             }
             val disabledVal = if (bridgeEnabled) "0" else "1"
             val fileLogVal = if (fileLogEnabled) "1" else "0"
+
+            val alreadySynced = runCatching {
+                val cr = context.contentResolver
+                val curCfg = Settings.Global.getString(cr, ConfigContract.SETTING_CONFIG)
+                val curDis = Settings.Global.getString(cr, ConfigContract.SETTING_DISABLED)
+                val curLog = Settings.Global.getString(cr, ConfigContract.SETTING_FILE_LOG)
+                val curGen = Settings.Global.getString(cr, ConfigContract.SETTING_GENERATION)
+                curCfg == compact && curDis == disabledVal && curLog == fileLogVal &&
+                    !curGen.isNullOrBlank() && curGen != "null"
+            }.getOrDefault(false)
+
+            if (alreadySynced) {
+                return@withLock true
+            }
+
             val gen = System.currentTimeMillis().toString()
             val cmd = "settings put global ${ConfigContract.SETTING_CONFIG} ${sh(compact)} >/dev/null 2>&1 || true; " +
                 "settings put global ${ConfigContract.SETTING_DISABLED} $disabledVal >/dev/null 2>&1 || true; " +
@@ -398,16 +548,20 @@ object RootBridge {
 
     suspend fun saveConfigs(context: Context, configs: Map<String, PackageConfig>): Boolean = withContext(Dispatchers.IO) {
         writeMutex.withLock {
-            val sanitized = ConfigContract.sanitizeEnabled(configs)
+            val allSanitized = ConfigContract.sanitizeAll(configs)
+            val sanitized = ConfigContract.sanitizeEnabled(allSanitized)
+            val allPretty = ConfigContract.encodePretty(allSanitized)
             val pretty = ConfigContract.encodePretty(sanitized)
             val compact = ConfigContract.encodeCompact(sanitized)
             if (compact.toByteArray(Charsets.UTF_8).size > ConfigContract.MAX_CONFIG_BYTES) {
                 return@withLock false
             }
 
+            safeWriteDirectAtomic(context.filesDir, LOCAL_ALL_CONFIG_NAME, allPretty)
             syncXposedPrefs(context, sanitized)
 
             val libDir = context.applicationInfo.nativeLibraryDir ?: ""
+            val escapedAllPretty = sh(allPretty)
             val escapedPretty = sh(pretty)
             val escapedLibDir = sh(libDir)
             val gen = System.currentTimeMillis().toString()
@@ -432,13 +586,17 @@ object RootBridge {
                 chmod 0644 $CONFIG_FILE.tmp.$$ &&
                 mv -f $CONFIG_FILE.tmp.$$ $CONFIG_FILE
                 rc=$?
+                printf '%s' $escapedAllPretty > $ALL_CONFIG_FILE.tmp.$$ 2>/dev/null &&
+                chown 0:0 $ALL_CONFIG_FILE.tmp.$$ 2>/dev/null;
+                chmod 0644 $ALL_CONFIG_FILE.tmp.$$ 2>/dev/null &&
+                mv -f $ALL_CONFIG_FILE.tmp.$$ $ALL_CONFIG_FILE 2>/dev/null || true
                 printf '%s' $escapedPretty > $LEGACY_CONFIG_FILE.tmp.$$ 2>/dev/null &&
                 chmod 0644 $LEGACY_CONFIG_FILE.tmp.$$ 2>/dev/null &&
                 mv -f $LEGACY_CONFIG_FILE.tmp.$$ $LEGACY_CONFIG_FILE 2>/dev/null || true
-                printf '%s' $escapedLibDir > $BASE_DIR/lib_dir.txt.tmp.$$ 2>/dev/null &&
-                chown 0:0 $BASE_DIR/lib_dir.txt.tmp.$$ 2>/dev/null;
-                chmod 0644 $BASE_DIR/lib_dir.txt.tmp.$$ 2>/dev/null &&
-                mv -f $BASE_DIR/lib_dir.txt.tmp.$$ $BASE_DIR/lib_dir.txt 2>/dev/null || true
+                printf '%s' $escapedLibDir > $LIB_DIR_FILE.tmp.$$ 2>/dev/null &&
+                chown 0:0 $LIB_DIR_FILE.tmp.$$ 2>/dev/null;
+                chmod 0644 $LIB_DIR_FILE.tmp.$$ 2>/dev/null &&
+                mv -f $LIB_DIR_FILE.tmp.$$ $LIB_DIR_FILE 2>/dev/null || true
                 chcon -R u:object_r:system_file:s0 $BASE_DIR 2>/dev/null || true
                 chmod 0644 /data/data/com.picoquest.bridge/shared_prefs/${XposedConfigReader.PREFS_NAME}.xml 2>/dev/null || true
                 settings put global ${ConfigContract.SETTING_CONFIG} ${sh(compact)} >/dev/null 2>&1 || true
@@ -459,7 +617,7 @@ object RootBridge {
                 val pkgName = pkgInfo.packageName
                 if (pkgName == context.packageName) return@mapNotNull null
 
-                val detected = mutableListOf<String>()
+                val detected = LinkedHashSet<String>()
                 val meta = appInfo.metaData
                 if (meta != null) {
                     if (meta.containsKey("com.oculus.supportedDevices") ||
@@ -470,25 +628,60 @@ object RootBridge {
                     }
                 }
 
-                try {
-                    val apkPath = appInfo.sourceDir
-                    if (apkPath != null) {
-                        ZipFile(apkPath).use { zip ->
-                            val entries = zip.entries()
-                            while (entries.hasMoreElements()) {
-                                val name = entries.nextElement().name
-                                if (name.endsWith("libovrplatformloader.so")) detected.add("libovrplatformloader.so")
-                                else if (name.endsWith("libvrapi.so")) detected.add("libvrapi.so")
-                                else if (name.endsWith("libopenxr_loader.so")) detected.add("libopenxr_loader.so")
+                val isPureSystemApp = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0 &&
+                    (appInfo.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
+
+                if (!isPureSystemApp || detected.isNotEmpty() || pkgName in configs) {
+                    val nativeDir = appInfo.nativeLibraryDir
+                    var checkedExtractedDir = false
+                    if (!nativeDir.isNullOrBlank()) {
+                        val list = runCatching { File(nativeDir).list() }.getOrNull()
+                        if (!list.isNullOrEmpty()) {
+                            checkedExtractedDir = true
+                            for (soName in list) {
+                                if (soName == "libovrplatformloader.so" ||
+                                    soName == "libovrplatformloader_meta.so" ||
+                                    soName == "libovrplatformloader_meta_q1.so"
+                                ) {
+                                    detected.add("libovrplatformloader.so")
+                                } else if (soName == "libvrapi.so") {
+                                    detected.add("libvrapi.so")
+                                } else if (soName == "libopenxr_loader.so") {
+                                    detected.add("libopenxr_loader.so")
+                                } else if (soName == "libOVRPlugin.so") {
+                                    detected.add("libOVRPlugin.so")
+                                }
                             }
                         }
                     }
-                } catch (_: Exception) {
+
+                    if (!checkedExtractedDir && !appInfo.sourceDir.isNullOrBlank()) {
+                        runCatching {
+                            ZipFile(appInfo.sourceDir).use { zip ->
+                                for (abi in QUEST_PROBE_ABIS) {
+                                    for (probe in QUEST_PROBE_LIBS) {
+                                        if (zip.getEntry("lib/$abi/$probe") != null) {
+                                            val canonical = if (probe.startsWith("libovrplatformloader")) {
+                                                "libovrplatformloader.so"
+                                            } else {
+                                                probe
+                                            }
+                                            detected.add(canonical)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
-                val uniqueLibs = detected.distinct()
+                val uniqueLibs = detected.toList()
                 val isQuest = uniqueLibs.isNotEmpty()
-                val label = appInfo.loadLabel(pm).toString()
+                val label = if (isPureSystemApp && appInfo.nonLocalizedLabel != null) {
+                    appInfo.nonLocalizedLabel.toString()
+                } else {
+                    appInfo.loadLabel(pm).toString()
+                }
                 AppEntry(
                     packageName = pkgName,
                     appName = label,
@@ -500,55 +693,74 @@ object RootBridge {
             }.sortedWith(compareByDescending<AppEntry> { it.isQuestApp }.thenBy { it.appName.lowercase() })
         }
 
-    suspend fun readLogs(): List<LogEntry> = withContext(Dispatchers.IO) {
-        val (_, fileOut) = runSu("tail -n 200 $LIVE_LOG_FILE 2>/dev/null")
+    private fun groupLogLines(rawBlock: String, out: MutableList<String>) {
+        if (rawBlock.isBlank()) return
+        var current: StringBuilder? = null
+        for (rawLine in rawBlock.lineSequence()) {
+            if (rawLine.isBlank() || rawLine.startsWith("---------")) continue
+            val trimmed = rawLine.trimEnd()
+            if (TIMESTAMP_PREFIX.matches(trimmed) || current == null) {
+                current?.let { out.add(it.toString()) }
+                current = StringBuilder(trimmed.trimStart())
+            } else {
+                current.append('\n').append(trimmed)
+            }
+        }
+        current?.let { out.add(it.toString()) }
+    }
+
+    suspend fun readLogs(exportSnapshot: Boolean = false): List<LogEntry> = withContext(Dispatchers.IO) {
+        val fileOut = readTailDirect(LIVE_LOG_FILE, 200)
+            ?: runSu("tail -n 200 $LIVE_LOG_FILE 2>/dev/null").second
         val (_, logcatOut) = runSu(
-            "logcat -d -s PicoQuestBridge:V overport:V overportOXR:V overportOPL:V AndroidRuntime:E DEBUG:F linker:E 2>/dev/null | tail -n 200"
+            "logcat -d -v time -s PicoQuestBridge:V overport:V overportOXR:V overportOPL:V AndroidRuntime:E DEBUG:F linker:E 2>/dev/null | tail -n 200"
         )
 
-        if (isFileLogEnabled()) {
+        if (exportSnapshot && isFileLogEnabled()) {
             dumpLogcatToFile()
         }
 
-        val lines = LinkedHashSet<String>()
-        if (fileOut.isNotBlank()) {
-            fileOut.lines().forEach { if (it.isNotBlank()) lines.add(it) }
-        }
-        if (logcatOut.isNotBlank()) {
-            logcatOut.lines().forEach { line ->
-                if (line.isNotBlank() && !line.startsWith("---------")) {
-                    val cleaned = line.trim()
-                    if (cleaned.isNotBlank()) lines.add(cleaned)
-                }
-            }
-        }
+        val grouped = ArrayList<String>(256)
+        groupLogLines(fileOut, grouped)
+        groupLogLines(logcatOut, grouped)
 
-        lines.map { line ->
+        val unique = LinkedHashSet<String>(grouped.size)
+        grouped.forEach { unique.add(it) }
+
+        unique.mapIndexed { idx, line ->
             val level = when {
                 line.contains("[MISSING_SYMBOL]") -> LogLevel.MISSING_SYMBOL
                 line.contains("[HOOK]") || line.contains("overportOXR") || line.contains("overportOPL") -> LogLevel.HOOK
-                line.contains("[ERROR]") || line.contains("AndroidRuntime") || line.contains("FATAL") || line.contains("SIGSEGV") -> LogLevel.ERROR
+                line.contains("[ERROR]") || line.contains("E/AndroidRuntime") || line.contains("AndroidRuntime:") || line.contains("FATAL") || line.contains("SIGSEGV") -> LogLevel.ERROR
                 else -> LogLevel.INFO
             }
             val tag = when {
                 line.contains("[Xposed]") -> "Xposed"
                 line.contains("overport") -> "OVRPort"
-                line.contains("[Zygisk]") || line.contains("[NativeHooks]") -> "Zygisk"
+                line.contains("[Zygisk]") || line.contains("[NativeHooks]") || line.contains("[OpenXRHooks]") -> "Zygisk"
                 else -> "System"
             }
+            val firstSpace = line.indexOf(' ')
+            val ts = if (firstSpace > 0) line.substring(0, firstSpace) else ""
+            val msg = if (firstSpace > 0 && firstSpace + 1 < line.length) line.substring(firstSpace + 1) else line
             LogEntry(
-                timestamp = line.substringBefore(' ', ""),
+                timestamp = ts,
                 level = level,
                 tag = tag,
-                message = line.substringAfter(' ', line),
-                raw = line
+                message = msg,
+                raw = line,
+                id = "$idx:${line.hashCode()}"
             )
         }.reversed()
     }
 
-    suspend fun forceStopPackage(packageName: String): Boolean = withContext(Dispatchers.IO) {
-        if (!isValidPackageName(packageName)) return@withContext false
-        runSuSilent("am force-stop ${sh(packageName)}")
+    suspend fun forceStopPackage(packageName: String): Boolean = forceStopPackages(listOf(packageName))
+
+    suspend fun forceStopPackages(packageNames: Collection<String>): Boolean = withContext(Dispatchers.IO) {
+        val valid = packageNames.filter { isValidPackageName(it) }.distinct()
+        if (valid.isEmpty()) return@withContext true
+        val cmd = valid.joinToString("; ") { "am force-stop ${sh(it)}" }
+        runSuSilent(cmd)
     }
 
     suspend fun clearLogs(context: Context): Boolean = withContext(Dispatchers.IO) {

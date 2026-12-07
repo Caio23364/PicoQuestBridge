@@ -786,7 +786,9 @@ bool init_vk_resources_locked(OverlayState& s) {
             im.type = XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR;
             im.next = nullptr;
         }
-        s.xrEnumerateSwapchainImages(s.eyes[eye].swapchain, count, &count, imgs.data());
+        if (s.xrEnumerateSwapchainImages(s.eyes[eye].swapchain, count, &count, imgs.data()) != XR_SUCCESS) {
+            return false;
+        }
         for (uint32_t i = 0; i < count; ++i) {
             s.eyes[eye].images.push_back(imgs[i].image);
             VkImageViewCreateInfo iv_ci{};
@@ -930,16 +932,19 @@ bool vk_overlay_prepare_end_frame(
     XrFovf eye_fovs[2]{};
     bool have_views = false;
 
-    const auto* first_layer = reinterpret_cast<const XrBaseInStructure*>(orig->layers[0]);
-    if (first_layer && first_layer->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
-        const auto* proj = reinterpret_cast<const XrCompositionLayerProjection*>(first_layer);
-        if (proj->space && proj->viewCount >= 2 && proj->views) {
-            render_space = proj->space;
-            eye_poses[0] = proj->views[0].pose;
-            eye_fovs[0]  = proj->views[0].fov;
-            eye_poses[1] = proj->views[1].pose;
-            eye_fovs[1]  = proj->views[1].fov;
-            have_views = true;
+    for (uint32_t li = 0; li < orig->layerCount; ++li) {
+        const auto* cand_layer = reinterpret_cast<const XrBaseInStructure*>(orig->layers[li]);
+        if (cand_layer && cand_layer->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
+            const auto* proj = reinterpret_cast<const XrCompositionLayerProjection*>(cand_layer);
+            if (proj->space && proj->viewCount >= 2 && proj->views) {
+                render_space = proj->space;
+                eye_poses[0] = proj->views[0].pose;
+                eye_fovs[0]  = proj->views[0].fov;
+                eye_poses[1] = proj->views[1].pose;
+                eye_fovs[1]  = proj->views[1].fov;
+                have_views = true;
+                break;
+            }
         }
     }
 

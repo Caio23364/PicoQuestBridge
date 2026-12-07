@@ -33,6 +33,25 @@ class ConfigContractTest {
     }
 
     @Test
+    fun `sanitizeAll preserves disabled valid configs while dropping invalid and self package`() {
+        val customDisabled = PackageConfig(
+            enabled = false,
+            spoofProfile = SpoofProfile.QUEST_1,
+            swapGripTrigger = true,
+            controllerPitchOffsetDeg = -12f
+        )
+        val input = mapOf(
+            "com.bb.Anemirror" to PackageConfig(enabled = true),
+            "com.disabled.app" to customDisabled,
+            "com.picoquest.bridge" to PackageConfig(enabled = true),
+            "bad pkg!" to PackageConfig(enabled = false)
+        )
+        val all = ConfigContract.sanitizeAll(input)
+        assertEquals(setOf("com.bb.Anemirror", "com.disabled.app"), all.keys)
+        assertEquals(customDisabled, all["com.disabled.app"])
+    }
+
+    @Test
     fun `sanitizeEnabled enforces MAX_PACKAGES cap`() {
         val input = (1..(ConfigContract.MAX_PACKAGES + 25)).associate { idx ->
             "com.example.app$idx" to PackageConfig(enabled = true)

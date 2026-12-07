@@ -1,6 +1,7 @@
 #include "logger.hpp"
 
 #include <android/log.h>
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -72,8 +73,12 @@ void log_msg(LogLevel level, const char* tag, const char* fmt, ...) {
                             msg_buf);
     if (len > 0) {
         size_t to_send = static_cast<size_t>(len) < sizeof(line_buf) ? static_cast<size_t>(len) : sizeof(line_buf) - 1;
-        ssize_t written = send(g_companion_fd, line_buf, to_send, MSG_NOSIGNAL);
-        if (written < 0) {
+        ssize_t written = -1;
+        do {
+            written = send(g_companion_fd, line_buf, to_send, MSG_NOSIGNAL);
+        } while (written < 0 && errno == EINTR);
+
+        if (written < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
             close(g_companion_fd);
             g_companion_fd = -1;
         }

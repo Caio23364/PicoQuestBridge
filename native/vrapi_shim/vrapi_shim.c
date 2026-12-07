@@ -1,225 +1,36 @@
-#include <stdio.h>
-#include <stdbool.h>
-#include <inttypes.h>
-#include <time.h>
 #include <android/log.h>
+#include <GLES3/gl3.h>
+#include <inttypes.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <time.h>
 
 #include "Headers/PxrApi.h"
-#include "Headers/PxrTypes.h"
-#include "Headers/PxrInput.h"
 #include "Headers/PxrEnums.h"
-
+#include "Headers/PxrInput.h"
+#include "Headers/PxrTypes.h"
 #include "Headers/VrApi_Config.h"
 
-#include <GLES3/gl3.h>
-
-#define VRAPI_PI 3.14159265358979323846f
-#define VRAPI_ZNEAR 0.1f
-
-int eyeLayerId = 0;
-bool resumed = false;
-uint64_t layerImages[PXR_EYE_MAX][3];
-PxrVector2f joystick[PXR_CONTROLLER_COUNT];
-uint32_t mainController;
-double predictedDisplayTimeMs = 0.0f;
-
-// from android samples
-/* return current time in milliseconds */
-static double now_ms(void) {
-
-    struct timespec res;
-    clock_gettime(CLOCK_REALTIME, &res);
-    return 1000.0 * res.tv_sec + (double) res.tv_nsec / 1e6;
-
-}
-
-#if defined(ANDROID)
+#if defined(ANDROID) || defined(__ANDROID__)
 #include <jni.h>
-#elif defined(__cplusplus)
-typedef struct _JNIEnv JNIEnv;
-typedef struct _JavaVM JavaVM;
-typedef class _jobject* jobject;
 #else
 typedef const struct JNINativeInterface* JNIEnv;
 typedef const struct JNIInvokeInterface* JavaVM;
 typedef void* jobject;
 #endif
 
-/// A VR-capable device.
-typedef enum ovrDeviceType_ {
-        VRAPI_DEVICE_TYPE_OCULUSQUEST_START = 256,
-        VRAPI_DEVICE_TYPE_OCULUSQUEST = VRAPI_DEVICE_TYPE_OCULUSQUEST_START + 3,
-    VRAPI_DEVICE_TYPE_OCULUSQUEST_END = 319,
-    VRAPI_DEVICE_TYPE_OCULUSQUEST2_START = 320,
-    VRAPI_DEVICE_TYPE_OCULUSQUEST2 = VRAPI_DEVICE_TYPE_OCULUSQUEST2_START,
-    VRAPI_DEVICE_TYPE_OCULUSQUEST2_END = 383,
-                VRAPI_DEVICE_TYPE_UNKNOWN = -1,
-} ovrDeviceType;
+#define PQB_VRAPI_TAG "PicoQuestBridge"
+#define VRAPI_LOGI(...) __android_log_print(ANDROID_LOG_INFO, PQB_VRAPI_TAG, "[INFO][VrApiShim] " __VA_ARGS__)
+#define VRAPI_LOGW(...) __android_log_print(ANDROID_LOG_WARN, PQB_VRAPI_TAG, "[WARN][VrApiShim] " __VA_ARGS__)
+#define VRAPI_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, PQB_VRAPI_TAG, "[ERROR][VrApiShim] " __VA_ARGS__)
 
-typedef enum ovrInitializeStatus_ {
-    VRAPI_INITIALIZE_SUCCESS = 0,
-    VRAPI_INITIALIZE_UNKNOWN_ERROR = -1,
-    VRAPI_INITIALIZE_PERMISSIONS_ERROR = -2,
-    VRAPI_INITIALIZE_ALREADY_INITIALIZED = -3,
-    VRAPI_INITIALIZE_SERVICE_CONNECTION_FAILED = -4,
-    VRAPI_INITIALIZE_DEVICE_NOT_SUPPORTED = -5,
-} ovrInitializeStatus;
+#define VRAPI_PI 3.14159265358979323846f
+#define VRAPI_ZNEAR 0.1f
 
-typedef enum ovrStructureType_ {
-    VRAPI_STRUCTURE_TYPE_INIT_PARMS = 1,
-    VRAPI_STRUCTURE_TYPE_MODE_PARMS = 2,
-    VRAPI_STRUCTURE_TYPE_FRAME_PARMS = 3,
-        VRAPI_STRUCTURE_TYPE_MODE_PARMS_VULKAN = 5,
-    } ovrStructureType;
-
-/// Java details about an activity
-typedef struct ovrJava_ {
-    JavaVM* Vm; //< Java Virtual Machine
-    JNIEnv* Env; //< Thread specific environment
-    jobject ActivityObject; //< Java activity object
-} ovrJava;
-
-/// Supported graphics APIs.
-typedef enum ovrGraphicsAPI_ {
-    VRAPI_GRAPHICS_API_TYPE_OPENGL_ES = 0x10000,
-    VRAPI_GRAPHICS_API_OPENGL_ES_2 =
-        (VRAPI_GRAPHICS_API_TYPE_OPENGL_ES | 0x0200), //< OpenGL ES 2.x context
-    VRAPI_GRAPHICS_API_OPENGL_ES_3 =
-        (VRAPI_GRAPHICS_API_TYPE_OPENGL_ES | 0x0300), //< OpenGL ES 3.x context
-
-    VRAPI_GRAPHICS_API_TYPE_OPENGL = 0x20000,
-    VRAPI_GRAPHICS_API_OPENGL_COMPAT =
-        (VRAPI_GRAPHICS_API_TYPE_OPENGL | 0x0100), //< OpenGL Compatibility Profile
-    VRAPI_GRAPHICS_API_OPENGL_CORE_3 =
-        (VRAPI_GRAPHICS_API_TYPE_OPENGL | 0x0300), //< OpenGL Core Profile 3.x
-    VRAPI_GRAPHICS_API_OPENGL_CORE_4 =
-        (VRAPI_GRAPHICS_API_TYPE_OPENGL | 0x0400), //< OpenGL Core Profile 4.x
-
-    VRAPI_GRAPHICS_API_TYPE_VULKAN = 0x40000,
-    VRAPI_GRAPHICS_API_VULKAN_1 = (VRAPI_GRAPHICS_API_TYPE_VULKAN | 0x0100), //< Vulkan 1.x
-} ovrGraphicsAPI;
-
-/// Configuration details specified at initialization.
-typedef struct ovrInitParms_ {
-    ovrStructureType Type;
-    int ProductVersion;
-    int MajorVersion;
-    int MinorVersion;
-    int PatchVersion;
-    ovrGraphicsAPI GraphicsAPI;
-    ovrJava Java;
-} ovrInitParms;
-
-typedef enum ovrSuccessResult_ {
-    ovrSuccess = 0,
-    ovrSuccess_BoundaryInvalid = 1001,
-    ovrSuccess_EventUnavailable = 1002,
-    ovrSuccess_Skipped = 1003,
-
-} ovrSuccessResult;
-
-typedef enum ovrErrorResult_ {
-    ovrError_MemoryAllocationFailure = -1000,
-    ovrError_NotInitialized = -1004,
-    ovrError_InvalidParameter = -1005,
-    ovrError_DeviceUnavailable = -1010, //< device is not connected,
-                                        // or not connected as input device
-    ovrError_InvalidOperation = -1015,
-
-    // enums not in CAPI
-    ovrError_UnsupportedDeviceType = -1050, //< specified device type isn't supported on GearVR
-    ovrError_NoDevice = -1051, //< specified device ID does not map to any current device
-    ovrError_NotImplemented = -1052, //< executed an incomplete code path - this should not be
-                                     // possible in public releases.
-    /// ovrError_NotReady is returned when a subsystem supporting an API is not yet ready.
-    /// For some subsystems, vrapi_PollEvent will return a ready event once the sub-system is
-    /// available.
-    ovrError_NotReady = -1053,
-    /// Data is unavailable
-    ovrError_Unavailable = -1054,
-
-    ovrResult_EnumSize = 0x7fffffff
-} ovrErrorResult;
-
-extern ovrInitializeStatus vrapi_Initialize(const ovrInitParms* initParms) {
-	__android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_Initialize");
-
-    PxrInitParamData initParamData;
-
-    initParamData.activity      = initParms->Java.ActivityObject;
-    initParamData.vm            = initParms->Java.Vm;
-    initParamData.controllerdof = 1;
-    initParamData.headdof       = 1;
-
-    Pxr_SetInitializeData(&initParamData);
-    int ret = Pxr_Initialize();
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_Initialize ret = %d", ret);
-
-    // VRAPI_INITIALIZE_SUCCESS == 0
-
-    if(ret == 0) {
-        return 0;
-    }
-
-	return -1;
-}
-
-/// Built-in convenience swapchains.
-typedef enum ovrDefaultTextureSwapChain_ {
-    VRAPI_DEFAULT_TEXTURE_SWAPCHAIN = 0x1,
-    VRAPI_DEFAULT_TEXTURE_SWAPCHAIN_LOADING_ICON = 0x2
-} ovrDefaultTextureSwapChain;
-
-typedef struct ovrTextureSwapChain ovrTextureSwapChain;
-
-
-
-extern void vrapi_DestroyTextureSwapChain(ovrTextureSwapChain* chain) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_DestroyTextureSwapChain");
-}
-
-typedef signed int ovrResult;
-typedef struct ovrMobile ovrMobile;
-
-/// To be optionally called at the start of the main thread.
-extern ovrResult vrapi_WaitFrame(ovrMobile* ovr, uint64_t frameIndex) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_WaitFrame");
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "NOT IMPLEMENTED YET!");
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_WaitFrame");
-
-    return ovrSuccess;
-}
-
-/// To be optionally called at the start of the render thread.
-extern ovrResult vrapi_BeginFrame(ovrMobile* ovr, uint64_t frameIndex) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_BeginFrame");
-
-    Pxr_BeginFrame();
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_BeginFrame");
-
-    return ovrSuccess;
-}
-
-extern ovrTextureSwapChain* vrapi_CreateAndroidSurfaceSwapChain(int width, int height) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_CreateAndroidSurfaceSwapChain");
-}
-
-extern ovrTextureSwapChain* vrapi_CreateAndroidSurfaceSwapChain2(int width, int height, bool isProtected) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_CreateAndroidSurfaceSwapChain2");
-}
-
-/// 'flags' is specified as a combination of ovrAndroidSurfaceSwapChainFlags flags.
-extern ovrTextureSwapChain* vrapi_CreateAndroidSurfaceSwapChain3(int width, int height, uint64_t flags) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_CreateAndroidSurfaceSwapChain3");
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_CreateAndroidSurfaceSwapChain3");
-}
-
-// From <vulkan/vulkan.h>:
 #if !defined(VK_VERSION_1_0)
 #define VK_DEFINE_HANDLE(object) typedef struct object##_T* object;
 #if defined(__LP64__) || defined(_WIN64) || (defined(__x86_64__) && !defined(__ILP32__)) || \
@@ -238,151 +49,127 @@ VK_DEFINE_NON_DISPATCHABLE_HANDLE(VkDeviceMemory)
 #define VK_NULL_HANDLE 0
 #endif
 
-/// Initialization parameters unique to Vulkan.
+typedef enum ovrDeviceType_ {
+    VRAPI_DEVICE_TYPE_OCULUSQUEST_START = 256,
+    VRAPI_DEVICE_TYPE_OCULUSQUEST = VRAPI_DEVICE_TYPE_OCULUSQUEST_START + 3,
+    VRAPI_DEVICE_TYPE_OCULUSQUEST_END = 319,
+    VRAPI_DEVICE_TYPE_OCULUSQUEST2_START = 320,
+    VRAPI_DEVICE_TYPE_OCULUSQUEST2 = VRAPI_DEVICE_TYPE_OCULUSQUEST2_START,
+    VRAPI_DEVICE_TYPE_OCULUSQUEST2_END = 383,
+    VRAPI_DEVICE_TYPE_UNKNOWN = -1,
+} ovrDeviceType;
+
+typedef enum ovrInitializeStatus_ {
+    VRAPI_INITIALIZE_SUCCESS = 0,
+    VRAPI_INITIALIZE_UNKNOWN_ERROR = -1,
+    VRAPI_INITIALIZE_PERMISSIONS_ERROR = -2,
+    VRAPI_INITIALIZE_ALREADY_INITIALIZED = -3,
+    VRAPI_INITIALIZE_SERVICE_CONNECTION_FAILED = -4,
+    VRAPI_INITIALIZE_DEVICE_NOT_SUPPORTED = -5,
+} ovrInitializeStatus;
+
+typedef enum ovrStructureType_ {
+    VRAPI_STRUCTURE_TYPE_INIT_PARMS = 1,
+    VRAPI_STRUCTURE_TYPE_MODE_PARMS = 2,
+    VRAPI_STRUCTURE_TYPE_FRAME_PARMS = 3,
+    VRAPI_STRUCTURE_TYPE_MODE_PARMS_VULKAN = 5,
+} ovrStructureType;
+
+typedef struct ovrJava_ {
+    JavaVM* Vm;
+    JNIEnv* Env;
+    jobject ActivityObject;
+} ovrJava;
+
+typedef enum ovrGraphicsAPI_ {
+    VRAPI_GRAPHICS_API_TYPE_OPENGL_ES = 0x10000,
+    VRAPI_GRAPHICS_API_OPENGL_ES_2 = (VRAPI_GRAPHICS_API_TYPE_OPENGL_ES | 0x0200),
+    VRAPI_GRAPHICS_API_OPENGL_ES_3 = (VRAPI_GRAPHICS_API_TYPE_OPENGL_ES | 0x0300),
+    VRAPI_GRAPHICS_API_TYPE_OPENGL = 0x20000,
+    VRAPI_GRAPHICS_API_OPENGL_COMPAT = (VRAPI_GRAPHICS_API_TYPE_OPENGL | 0x0100),
+    VRAPI_GRAPHICS_API_OPENGL_CORE_3 = (VRAPI_GRAPHICS_API_TYPE_OPENGL | 0x0300),
+    VRAPI_GRAPHICS_API_OPENGL_CORE_4 = (VRAPI_GRAPHICS_API_TYPE_OPENGL | 0x0400),
+    VRAPI_GRAPHICS_API_TYPE_VULKAN = 0x40000,
+    VRAPI_GRAPHICS_API_VULKAN_1 = (VRAPI_GRAPHICS_API_TYPE_VULKAN | 0x0100),
+} ovrGraphicsAPI;
+
+typedef struct ovrInitParms_ {
+    ovrStructureType Type;
+    int ProductVersion;
+    int MajorVersion;
+    int MinorVersion;
+    int PatchVersion;
+    ovrGraphicsAPI GraphicsAPI;
+    ovrJava Java;
+} ovrInitParms;
+
+typedef enum ovrSuccessResult_ {
+    ovrSuccess = 0,
+    ovrSuccess_BoundaryInvalid = 1001,
+    ovrSuccess_EventUnavailable = 1002,
+    ovrSuccess_Skipped = 1003,
+} ovrSuccessResult;
+
+typedef enum ovrErrorResult_ {
+    ovrError_MemoryAllocationFailure = -1000,
+    ovrError_NotInitialized = -1004,
+    ovrError_InvalidParameter = -1005,
+    ovrError_DeviceUnavailable = -1010,
+    ovrError_InvalidOperation = -1015,
+    ovrError_UnsupportedDeviceType = -1050,
+    ovrError_NoDevice = -1051,
+    ovrError_NotImplemented = -1052,
+    ovrError_NotReady = -1053,
+    ovrError_Unavailable = -1054,
+    ovrResult_EnumSize = 0x7fffffff
+} ovrErrorResult;
+
+typedef signed int ovrResult;
+
+struct ovrMobile {
+    bool active;
+    ovrJava java;
+};
+typedef struct ovrMobile ovrMobile;
+
+struct ovrTextureSwapChain {
+    bool inUse;
+    int layerId;
+    PxrEyeType eye;
+    bool isStereoShared;
+    bool isAndroidSurface;
+    int width;
+    int height;
+    int64_t format;
+    uint32_t length;
+    jobject androidSurface;
+};
+typedef struct ovrTextureSwapChain ovrTextureSwapChain;
+
 typedef struct ovrSystemCreateInfoVulkan_ {
     VkInstance Instance;
     VkPhysicalDevice PhysicalDevice;
     VkDevice Device;
 } ovrSystemCreateInfoVulkan;
 
-/// Initializes the API for Vulkan support.
-/// This is lightweight and does not create any threads.
-/// This is called after vrapi_Initialize and before texture swapchain creation, or
-/// vrapi_enterVrMode.
-/*
-
-typedef struct PxrVulkanBinding_ {
-    VkInstance instance;
-    VkPhysicalDevice physicalDevice;
-    VkDevice device;
-    uint32_t queueFamilyIndex;
-    uint32_t queueIndex;
-    const void* next;
-} PxrVulkanBinding;
-
-*/
-extern ovrResult vrapi_CreateSystemVulkan(ovrSystemCreateInfoVulkan* systemInfo) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_CreateSystemVulkan");
-
-    PxrVulkanBinding binding;
-
-    binding.instance = systemInfo->Instance;
-    binding.physicalDevice = systemInfo->PhysicalDevice;
-    binding.device = systemInfo->Device;
-
-    int ret = Pxr_CreateVulkanSystem(&binding);
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_CreateSystemVulkan");
-
-    if (ret == 0) {
-        return ovrSuccess;
-    }
-
-    return ovrError_InvalidParameter;
-}
-
-/// Texture Swap Chain lifetime is explicitly controlled by the application via calls
-/// to vrapi_CreateTextureSwapChain* or vrapi_CreateAndroidSurfaceSwapChain and
-/// vrapi_DestroyTextureSwapChain. Swap Chains are associated with the VrApi instance,
-/// not the VrApi ovrMobile. Therefore, calls to vrapi_EnterVrMode and vrapi_LeaveVrMode
-/// will not destroy or cause the Swap Chain to become invalid.
-
-/// Create a texture swap chain that can be passed to vrapi_SubmitFrame*().
-/// Must be called from a thread with a valid OpenGL ES context current.
-///
-/// 'bufferCount' used to be a bool that selected either a single texture index
-/// or a triple buffered index, but the new entry point vrapi_CreateTextureSwapChain2,
-/// allows up to 16 buffers to be allocated, which is useful for maintaining a
-/// deep video buffer queue to get better frame timing.
-///
-/// 'format' used to be an ovrTextureFormat but has been expanded to accept
-/// platform specific format types. For GLES, this is the internal format.
-/// If an unsupported format is provided, swapchain creation will fail.
-///
-/// SwapChain creation failures result in a return value of 'nullptr'.
-
 typedef struct ovrSwapChainCreateInfo_ {
-    /// GL/Vulkan format of the texture, e.g. GL_RGBA or VK_FORMAT_R8G8B8A8_UNORM),
-    /// depending on GraphicsAPI used.
     int64_t Format;
-
-    /// Width in pixels.
     int Width;
-
-    /// Height in pixels.
     int Height;
-
-    /// The number of levels of detail available for minified sampling of the image.
     int Levels;
-
-    /// Number of faces, which can be either 6 (for cubemaps) or 1.
     int FaceCount;
-
-    /// Number of array layers, 1 for 2D texture, 2 for texture 2D array (multiview case).
     int ArraySize;
-
-    /// Number of buffers in the texture swap chain.
     int BufferCount;
-
-    /// A bitmask of ovrSwapChainCreateFlags describing additional properties of
-    /// the swapchain.
     uint64_t CreateFlags;
-
-    /// A bitmask of ovrSwapChainUsageFlags describing intended usage of the
-    /// swapchain's images.
     uint64_t UsageFlags;
 } ovrSwapChainCreateInfo;
 
-extern ovrTextureSwapChain* vrapi_CreateTextureSwapChain4(
-    const ovrSwapChainCreateInfo* createInfo) {
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_CreateTextureSwapChain4");
-    }
-
 typedef enum ovrTextureType_ {
-    VRAPI_TEXTURE_TYPE_2D = 0, //< 2D textures.
-    VRAPI_TEXTURE_TYPE_2D_ARRAY = 2, //< Texture array.
-    VRAPI_TEXTURE_TYPE_CUBE = 3, //< Cube maps.
+    VRAPI_TEXTURE_TYPE_2D = 0,
+    VRAPI_TEXTURE_TYPE_2D_ARRAY = 2,
+    VRAPI_TEXTURE_TYPE_CUBE = 3,
     VRAPI_TEXTURE_TYPE_MAX = 4,
-    } ovrTextureType;
-
-uint64_t _chain;
-
-extern ovrTextureSwapChain* vrapi_CreateTextureSwapChain3(
-    ovrTextureType type,
-    int64_t format, // 32856 == GL_RGBA8??
-    int width,
-    int height,
-    int levels,
-    int bufferCount) {
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_CreateTextureSwapChain3");
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "\ntype = %d\nformat = %" PRId64 "\nwidth = %d\nheight = %d\nlevels = %d\nbufferCount = %d", type, format, width, height, levels, bufferCount);
-       
-        PxrLayerParam layerParam = {};
-
-        layerParam.layerId = 0;
-        layerParam.layerShape = PXR_LAYER_PROJECTION;
-        layerParam.layerLayout = PXR_LAYER_LAYOUT_STEREO;
-        layerParam.width = width;
-        layerParam.height = height;
-        layerParam.faceCount = 1;
-        layerParam.mipmapCount = 1;
-        layerParam.sampleCount = 1;
-        layerParam.arraySize = bufferCount;
-        layerParam.format = format;
-        int ret = Pxr_CreateLayer(&layerParam);
-
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "Pxr_CreateLayer (id = %d, ret = %d)", layerParam.layerId, ret);
-       
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_CreateTextureSwapChain3");
-
-        _chain = 0;
-
-        if(ret == 0) {
-            return &_chain;
-        }
-
-        return NULL;
-    }
+} ovrTextureType;
 
 typedef enum ovrTextureFormat_ {
     VRAPI_TEXTURE_FORMAT_NONE = 0,
@@ -396,8 +183,7 @@ typedef enum ovrTextureFormat_ {
     VRAPI_TEXTURE_FORMAT_DEPTH_24 = 8,
     VRAPI_TEXTURE_FORMAT_DEPTH_24_STENCIL_8 = 9,
     VRAPI_TEXTURE_FORMAT_RG16 = 10,
-
-    } ovrTextureFormat;
+} ovrTextureFormat;
 
 typedef enum ovrTextureFilter_ {
     VRAPI_TEXTURE_FILTER_NEAREST = 0,
@@ -425,149 +211,112 @@ typedef struct ovrTextureSamplerState_ {
     float MaxAnisotropy;
 } ovrTextureSamplerState;
 
-extern ovrTextureSwapChain* vrapi_CreateTextureSwapChain2(
-    ovrTextureType type,
-    ovrTextureFormat format,
-    int width,
-    int height,
-    int levels,
-    int bufferCount) {
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_CreateTextureSwapChain2");
-    }
-
-extern ovrTextureSwapChain* vrapi_CreateTextureSwapChain(
-    ovrTextureType type,
-    ovrTextureFormat format,
-    int width,
-    int height,
-    int levels,
-    bool buffered) {
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_CreateTextureSwapChain");
-    }
-
-extern void vrapi_DestroySystemVulkan() {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_DestroySystemVulkan");
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "NOT IMPLEMENTED BY PICO API!");
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_DestroySystemVulkan");
-}
-
 typedef struct ovrModeParms_ {
     ovrStructureType Type;
-
-    /// Combination of ovrModeFlags flags.
     unsigned int Flags;
-
-    /// The Java VM is needed for the time warp thread to create a Java environment.
-    /// A Java environment is needed to access various system services. The thread
-    /// that enters VR mode is responsible for attaching and detaching the Java
-    /// environment. The Java Activity object is needed to get the windowManager,
-    /// packageName, systemService, etc.
     ovrJava Java;
-
-    
     OVR_VRAPI_PADDING_32_BIT(4)
-
-    /// Display to use for asynchronous time warp rendering.
-    /// Using EGL this is an EGLDisplay.
     unsigned long long Display;
-
-    /// The ANativeWIndow associated with the application's Surface (requires
-    /// VRAPI_MODE_FLAG_NATIVE_WINDOW). The ANativeWIndow is used for asynchronous time warp
-    /// rendering.
     unsigned long long WindowSurface;
-
-    /// The resources from this context will be shared with the asynchronous time warp.
-    /// Using EGL this is an EGLContext.
     unsigned long long ShareContext;
 } ovrModeParms;
 
-extern ovrMobile* vrapi_EnterVrMode(const ovrModeParms* parms) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_EnterVrMode");
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "TODO: Grab ovrModeParms");
-    int ret = Pxr_BeginXr();
-
-    if (ret != 0) {
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "Could not initialize using Pxr_BeginXr() -> %d", ret);
-    }
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_EnterVrMode");
-
-    //TODO: Return ovrMobile struct ptr
-}
+typedef struct ovrModeParmsVulkan_ {
+    ovrModeParms ModeParms;
+    unsigned long long SynchronizationQueue;
+} ovrModeParmsVulkan;
 
 typedef enum ovrControllerType_ {
     ovrControllerType_None = 0,
-    ovrControllerType_Reserved0 = (1 << 0), //< LTouch in CAPI
-    ovrControllerType_Reserved1 = (1 << 1), //< RTouch in CAPI
+    ovrControllerType_Reserved0 = (1 << 0),
+    ovrControllerType_Reserved1 = (1 << 1),
     ovrControllerType_TrackedRemote = (1 << 2),
-        ovrControllerType_Gamepad = (1 << 4), // Deprecated, will be removed in a future release
+    ovrControllerType_Gamepad = (1 << 4),
     ovrControllerType_Hand = (1 << 5),
-
-        ovrControllerType_StandardPointer = (1 << 7),
-        ovrControllerType_EnumSize = 0x7fffffff
+    ovrControllerType_StandardPointer = (1 << 7),
+    ovrControllerType_EnumSize = 0x7fffffff
 } ovrControllerType;
 
 typedef uint32_t ovrDeviceID;
+#define OVR_DEVICE_ID_LEFT_HAND  1u
+#define OVR_DEVICE_ID_RIGHT_HAND 2u
 
 typedef struct ovrInputCapabilityHeader_ {
     ovrControllerType Type;
-
-    /// A unique ID for the input device
     ovrDeviceID DeviceID;
 } ovrInputCapabilityHeader;
 
+typedef struct ovrInputTrackedRemoteCapabilities_ {
+    ovrInputCapabilityHeader Header;
+    uint32_t ControllerCapabilities;
+    uint32_t ButtonCapabilities;
+    uint16_t TrackpadMaxX;
+    uint16_t TrackpadMaxY;
+    float TrackpadSizeX;
+    float TrackpadSizeY;
+    uint32_t HapticSamplesMax;
+    uint32_t HapticSampleDurationMS;
+    uint32_t TouchCapabilities;
+    uint32_t Reserved4;
+    uint32_t Reserved5;
+} ovrInputTrackedRemoteCapabilities;
 
-// 0 = PXR_CONTROLLER_LEFT
-// 1 = PXR_CONTROLLER_RIGHT
-// 2 = PXR_CONTROLLER_COUNT
+enum {
+    ovrControllerCap_HasOrientationTracking = 0x00000001,
+    ovrControllerCap_HasPositionTracking = 0x00000002,
+    ovrControllerCap_LeftHand = 0x00000004,
+    ovrControllerCap_RightHand = 0x00000008,
+    ovrControllerCap_ModelOculusTouch = 0x00000800,
+    ovrControllerCap_HasAnalogIndexTrigger = 0x00000040,
+    ovrControllerCap_HasAnalogGripTrigger = 0x00000080,
+    ovrControllerCap_HasSimpleHapticVibration = 0x00000200,
+    ovrControllerCap_HasBufferedHapticVibration = 0x00000400,
+    ovrControllerCap_HasJoystick = 0x00000020,
+};
 
-//TODO: Fix, figure out what device index means on quest 2
-extern ovrResult vrapi_EnumerateInputDevices(
-    ovrMobile* ovr,
-    const uint32_t index,
-    ovrInputCapabilityHeader* capsHeader) {
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_EnumerateInputDevices");
+enum {
+    ovrButton_A = 0x00000001u,
+    ovrButton_B = 0x00000002u,
+    ovrButton_RThumb = 0x00000004u,
+    ovrButton_X = 0x00000100u,
+    ovrButton_Y = 0x00000200u,
+    ovrButton_LThumb = 0x00000400u,
+    ovrButton_Up = 0x00010000u,
+    ovrButton_Down = 0x00020000u,
+    ovrButton_Left = 0x00040000u,
+    ovrButton_Right = 0x00080000u,
+    ovrButton_Enter = 0x00100000u,
+    ovrButton_Back = 0x00200000u,
+    ovrButton_GripTrigger = 0x04000000u,
+    ovrButton_Trigger = 0x20000000u,
+    ovrButton_Joystick = 0x80000000u,
+};
 
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "Application is requesting index %d", index);
+enum {
+    ovrTouch_A = 0x00000001u,
+    ovrTouch_B = 0x00000002u,
+    ovrTouch_X = 0x00000004u,
+    ovrTouch_Y = 0x00000008u,
+    ovrTouch_Joystick = 0x00000020u,
+    ovrTouch_IndexTrigger = 0x00000040u,
+    ovrTouch_ThumbUp = 0x00000100u,
+    ovrTouch_IndexPointing = 0x00000200u,
+    ovrTouch_ThumbRest = 0x00000800u,
+    ovrTouch_LThumbRest = 0x00001000u,
+};
 
-        if (index >= 2) {
-            return -1;
-        }
+typedef struct ovrVector2f_ {
+    float x, y;
+} ovrVector2f;
 
-        PxrControllerCapability capability;
-        
-        int ret = Pxr_GetControllerCapabilities(index, &capability);
-
-        capsHeader->Type = index + 1; //ovrControllerType_Reserved0 + ovrControllerType_Reserved1 = 1 & 2
-        capsHeader->DeviceID = index + 1;
-        
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "Pico Controller caps for index %d (type = %d), ", index, capability.type);
-
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_EnumerateInputDevices");
-
-        return ovrSuccess;
-    }
-
-/// A 3D vector.
 typedef struct ovrVector3f_ {
     float x, y, z;
 } ovrVector3f;
 
-extern ovrResult vrapi_GetBoundaryGeometry(
-    ovrMobile* ovr,
-    const uint32_t pointsCountInput,
-    uint32_t* pointsCountOutput,
-    ovrVector3f* points) {
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_GetBoundaryGeometry");
+typedef struct ovrVector4f_ {
+    float x, y, z, w;
+} ovrVector4f;
 
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "NOT IMPLEMENTED YET!");
-
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_GetBoundaryGeometry");
-    }
-
-/// Quaternion.
 typedef struct ovrQuatf_ {
     float x, y, z, w;
 } ovrQuatf;
@@ -580,109 +329,41 @@ typedef struct ovrPosef_ {
     };
 } ovrPosef;
 
-extern ovrResult
-vrapi_GetBoundaryOrientedBoundingBox(ovrMobile* ovr, ovrPosef* pose, ovrVector3f* scale) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_GetBoundaryOrientedBoundingBox");
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "NOT IMPLEMENTED YET!");
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_GetBoundaryOrientedBoundingBox");
-}
-
-typedef enum ovrTrackedDeviceTypeId_ {
-    VRAPI_TRACKED_DEVICE_NONE = -1,
-    VRAPI_TRACKED_DEVICE_HMD = 0, //< Headset
-    VRAPI_TRACKED_DEVICE_HAND_LEFT = 1, //< Left controller
-    VRAPI_TRACKED_DEVICE_HAND_RIGHT = 2, //< Right controller
-    VRAPI_NUM_TRACKED_DEVICES = 3,
-} ovrTrackedDeviceTypeId;
-
-/// Guardian boundary trigger state information based on a given tracked device type
-typedef struct ovrBoundaryTriggerResult_ {
-    /// Closest point on the boundary surface.
-    ovrVector3f ClosestPoint;
-
-    /// Normal of the closest point on the boundary surface.
-    ovrVector3f ClosestPointNormal;
-
-    /// Distance to the closest guardian boundary surface.
-    float ClosestDistance;
-
-    /// True if the boundary system is being triggered. Note that due to fade in/out effects this
-    /// may not exactly match visibility.
-    bool IsTriggering;
-} ovrBoundaryTriggerResult;
-
-extern ovrResult vrapi_GetBoundaryTriggerState(
-    ovrMobile* ovr,
-    const ovrTrackedDeviceTypeId deviceId,
-    ovrBoundaryTriggerResult* result) {
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_GetBoundaryTriggerState");
-    }
-
-extern ovrResult vrapi_GetBoundaryVisible(ovrMobile* ovr, bool* visible) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_GetBoundaryVisible");
-
-    *visible = false;
-    int ret = Pxr_GetBoundaryVisible();
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_GetBoundaryVisible");
-
-    if (ret == 0) {
-        *visible = true;
-        return ovrSuccess;
-    }
-
-    return ovrError_Unavailable;
-}
-
 typedef struct ovrInputStateHeader_ {
-    /// Type type of controller
     ovrControllerType ControllerType;
-
-    /// System time when the controller state was last updated.
     double TimeInSeconds;
 } ovrInputStateHeader;
 
+typedef struct ovrInputStateTrackedRemote_ {
+    ovrInputStateHeader Header;
+    uint32_t Buttons;
+    uint32_t TrackpadStatus;
+    ovrVector2f TrackpadPosition;
+    uint8_t BatteryPercentRemaining;
+    uint8_t RecenterCount;
+    uint16_t Reserved;
+    float IndexTrigger;
+    float GripTrigger;
+    uint32_t Touches;
+    uint32_t Reserved5a;
+    ovrVector2f Joystick;
+    ovrVector2f JoystickNoDeadZone;
+} ovrInputStateTrackedRemote;
 
-extern ovrResult vrapi_GetCurrentInputState(
-    ovrMobile* ovr,
-    const ovrDeviceID deviceID,
-    ovrInputStateHeader* inputState) {
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_GetCurrentInputState");
-    }
+typedef enum ovrTrackedDeviceTypeId_ {
+    VRAPI_TRACKED_DEVICE_NONE = -1,
+    VRAPI_TRACKED_DEVICE_HMD = 0,
+    VRAPI_TRACKED_DEVICE_HAND_LEFT = 1,
+    VRAPI_TRACKED_DEVICE_HAND_RIGHT = 2,
+    VRAPI_NUM_TRACKED_DEVICES = 3,
+} ovrTrackedDeviceTypeId;
 
-static ovrResult copy_extensions_out(const char** names, uint32_t count,
-                                     char* extensionNames, uint32_t* extensionNamesSize) {
-    uint32_t capacity = extensionNamesSize ? *extensionNamesSize : 0;
-    uint32_t written = 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        if (!names[i]) continue;
-        size_t len = strlen(names[i]) + 1;
-        if (extensionNames && written + len <= capacity) {
-            memcpy(extensionNames + written, names[i], len);
-        }
-        written += (uint32_t) len;
-    }
-    if (extensionNamesSize) *extensionNamesSize = written;
-    if (extensionNames && written > capacity) return ovrError_InvalidParameter;
-    return ovrSuccess;
-}
-
-extern ovrResult
-vrapi_GetDeviceExtensionsVulkan(char* extensionNames, uint32_t* extensionNamesSize) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_GetDeviceExtensionVulkan");
-
-    uint32_t count = extensionNamesSize ? *extensionNamesSize : 0;
-    const char* names[64];
-    if (count > 64) count = 64;
-    int ret = Pxr_GetDeviceExtensionsVk(names, &count);
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_GetDeviceExtensionVulkan");
-
-    if (ret != 0) return ovrError_InvalidParameter;
-    return copy_extensions_out(names, count, extensionNames, extensionNamesSize);
-}
+typedef struct ovrBoundaryTriggerResult_ {
+    ovrVector3f ClosestPoint;
+    ovrVector3f ClosestPointNormal;
+    float ClosestDistance;
+    bool IsTriggering;
+} ovrBoundaryTriggerResult;
 
 typedef enum ovrHandedness_ {
     VRAPI_HAND_UNKNOWN = 0,
@@ -690,109 +371,39 @@ typedef enum ovrHandedness_ {
     VRAPI_HAND_RIGHT = 2
 } ovrHandedness;
 
-/// Unified version struct
 typedef enum ovrHandVersion_ {
-    ovrHandVersion_1 = 0xdf000001, /// Current
-
-    
+    ovrHandVersion_1 = 0xdf000001,
     ovrHandVersion_EnumSize = 0x7fffffff
 } ovrHandVersion;
 
-// Header for all mesh structures.
 typedef struct ovrHandMeshHeader_ {
-    // The version number of the mesh structure.
     ovrHandVersion Version;
 } ovrHandMeshHeader;
 
-extern ovrResult
-vrapi_GetHandMesh(ovrMobile* ovr, const ovrHandedness handedness, ovrHandMeshHeader* header) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_GetHandMesh");
-    
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "NOT IMPLEMENTED YET!");
-    
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_GetHandMesh");
-}
-
-// Header for all hand pose structures.
 typedef struct ovrHandPoseHeader_ {
-    // The version number of the Pose structure.
-    // When requesting a pose with vrapi_GetHandPose this MUST be set to the proper version.
-    // If this is not set to a known version, or if the version it is set to is no longer
-    // supported for the current SDK, ovr_GetHand* functions will return ovrError_InvalidParameter.
     ovrHandVersion Version;
-
-    /// Reserved for later use
     double Reserved;
 } ovrHandPoseHeader;
 
-extern ovrResult vrapi_GetHandPose(
-    ovrMobile* ovr,
-    const ovrDeviceID deviceID,
-    const double absTimeInSeconds,
-    ovrHandPoseHeader* header) {
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_GetHandPose");
-
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "NOT IMPLEMENTED YET!");
-
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_GetHandPose");
-    }
-
-// Header for all mesh structures.
 typedef struct ovrHandSkeletonHeader_ {
-    // The version number of the skeleton structure.
     ovrHandVersion Version;
 } ovrHandSkeletonHeader;
 
-extern ovrResult vrapi_GetHandSkeleton(
-    ovrMobile* ovr,
-    const ovrHandedness handedness,
-    ovrHandSkeletonHeader* header) {
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_GetHandSkeleton");
-
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "NOT IMPLEMENTED YET!");
-        
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_GetHandSkeleton");
-    }
-
-    typedef enum ovrColorSpace_ {
-    /// No color correction, not recommended for production use. See notes above for more info
+typedef enum ovrColorSpace_ {
     VRAPI_COLORSPACE_UNMANAGED = 0,
-    /// Preferred color space for standardized color across all Oculus HMDs with D65 white point
     VRAPI_COLORSPACE_REC_2020 = 1,
-    /// Rec. 709 is used on Oculus Go and shares the same primary color coordinates as sRGB
     VRAPI_COLORSPACE_REC_709 = 2,
-    /// Oculus Rift CV1 uses a unique color space, see enum description for more info
     VRAPI_COLORSPACE_RIFT_CV1 = 3,
-    /// Oculus Rift S uses a unique color space, see enum description for more info
     VRAPI_COLORSPACE_RIFT_S = 4,
-    /// Oculus Quest's native color space is slightly different than Rift CV1
     VRAPI_COLORSPACE_QUEST = 5,
-    /// Similar to DCI-P3. See notes above for more details on P3
     VRAPI_COLORSPACE_P3 = 6,
-    /// Similar to sRGB but with deeper greens using D65 white point
     VRAPI_COLORSPACE_ADOBE_RGB = 7,
 } ovrColorSpace;
 
-    typedef struct ovrHmdColorDesc_ {
-    /// See ovrColorSpace for more info.
+typedef struct ovrHmdColorDesc_ {
     ovrColorSpace ColorSpace;
     OVR_VRAPI_PADDING(4)
 } ovrHmdColorDesc;
-
-extern ovrHmdColorDesc vrapi_GetHmdColorDesc(ovrMobile* ovr) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_GetHmdColorDesc");
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "NOT IMPLEMENTED YET! Find out if Pico supports getting or only setting");
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_GetHmdColorDesc");
-
-    //TODO: Figure out how to return struct, also implement padding?
-}
-
-extern ovrResult
-vrapi_GetInputDeviceCapabilities(ovrMobile* ovr, ovrInputCapabilityHeader* capsHeader) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_GetInputDeviceCapabilities");
-}
 
 typedef struct ovrRigidBodyPosef_ {
     ovrPosef Pose;
@@ -801,143 +412,371 @@ typedef struct ovrRigidBodyPosef_ {
     ovrVector3f AngularAcceleration;
     ovrVector3f LinearAcceleration;
     OVR_VRAPI_PADDING(4)
-    double TimeInSeconds; //< Absolute time of this pose.
-    double PredictionInSeconds; //< Seconds this pose was predicted ahead.
+    double TimeInSeconds;
+    double PredictionInSeconds;
 } ovrRigidBodyPosef;
 
-/// Bit flags describing the current status of sensor tracking.
 typedef enum ovrTrackingStatus_ {
-    VRAPI_TRACKING_STATUS_ORIENTATION_TRACKED = 1 << 0, //< Orientation is currently tracked.
-    VRAPI_TRACKING_STATUS_POSITION_TRACKED = 1 << 1, //< Position is currently tracked.
-    VRAPI_TRACKING_STATUS_ORIENTATION_VALID = 1 << 2, //< Orientation reported is valid.
-    VRAPI_TRACKING_STATUS_POSITION_VALID = 1 << 3, //< Position reported is valid.
-    VRAPI_TRACKING_STATUS_HMD_CONNECTED = 1 << 7 //< HMD is available & connected.
+    VRAPI_TRACKING_STATUS_ORIENTATION_TRACKED = 1 << 0,
+    VRAPI_TRACKING_STATUS_POSITION_TRACKED = 1 << 1,
+    VRAPI_TRACKING_STATUS_ORIENTATION_VALID = 1 << 2,
+    VRAPI_TRACKING_STATUS_POSITION_VALID = 1 << 3,
+    VRAPI_TRACKING_STATUS_HMD_CONNECTED = 1 << 7
 } ovrTrackingStatus;
 
 typedef struct ovrTracking_ {
-    /// Sensor status described by ovrTrackingStatus flags.
     unsigned int Status;
-
     OVR_VRAPI_PADDING(4)
-
-    /// Predicted head configuration at the requested absolute time.
-    /// The pose describes the head orientation and center eye position.
     ovrRigidBodyPosef HeadPose;
 } ovrTracking;
 
-extern ovrResult vrapi_GetInputTrackingState(
-    ovrMobile* ovr,
-    const ovrDeviceID deviceID,
-    const double absTimeInSeconds,
-    ovrTracking* tracking) {
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_GetInputTrackingState");
-    }
-
-extern ovrResult
-vrapi_GetInstanceExtensionsVulkan(char* extensionNames, uint32_t* extensionNamesSize) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_GetInstanceExtensionsVulkan");
-
-    uint32_t count = extensionNamesSize ? *extensionNamesSize : 0;
-    const char* names[64];
-    if (count > 64) count = 64;
-    int ret = Pxr_GetInstanceExtensionsVk(names, &count);
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_GetInstanceExtensionsVulkan");
-
-    if (ret != 0) return ovrError_Unavailable;
-    return copy_extensions_out(names, count, extensionNames, extensionNamesSize);
-}
-
-extern double vrapi_GetPredictedDisplayTime(ovrMobile* ovr, long long frameIndex) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_GetPredictedDisplayTime");
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "Requested Frame: %lld", frameIndex);
-
-    int ret = Pxr_GetPredictedDisplayTime(&predictedDisplayTimeMs);
-
-    if (ret == 0) {
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "Predicted Display Time: %f", predictedDisplayTimeMs);
-    }
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_GetPredictedDisplayTime");
-
-    return predictedDisplayTimeMs;
-}
-
-/// One of the user's eyes.
-typedef enum ovrEye_ { VRAPI_EYE_LEFT = 0, VRAPI_EYE_RIGHT = 1, VRAPI_EYE_COUNT = 2 } ovrEye;
+typedef enum ovrEye_ {
+    VRAPI_EYE_LEFT = 0,
+    VRAPI_EYE_RIGHT = 1,
+    VRAPI_EYE_COUNT = 2
+} ovrEye;
 
 typedef struct ovrMatrix4f_ {
     float M[4][4];
 } ovrMatrix4f;
 
-/// Returns a projection matrix based on the specified dimensions.
-/// The projection matrix transforms -Z=forward, +Y=up, +X=right to the appropriate clip space for
-/// the graphics API. The far plane is placed at infinity if farZ <= nearZ. An infinite projection
-/// matrix is preferred for rasterization because, except for things *right* up against the near
-/// plane, it always provides better precision:
-///		"Tightening the Precision of Perspective Rendering"
-///		Paul Upchurch, Mathieu Desbrun
-///		Journal of Graphics Tools, Volume 16, Issue 1, 2012
-static inline ovrMatrix4f ovrMatrix4f_CreateProjection(
-    const float minX,
-    const float maxX,
-    float const minY,
-    const float maxY,
-    const float nearZ,
-    const float farZ) {
-    const float width = maxX - minX;
-    const float height = maxY - minY;
-    const float offsetZ = nearZ; // set to zero for a [0,1] clip space
+typedef struct ovrTracking2_ {
+    unsigned int Status;
+    OVR_VRAPI_PADDING(4)
+    ovrRigidBodyPosef HeadPose;
+    struct {
+        ovrMatrix4f ProjectionMatrix;
+        ovrMatrix4f ViewMatrix;
+    } Eye[VRAPI_EYE_COUNT];
+} ovrTracking2;
+
+typedef enum ovrProperty_ {
+    VRAPI_FOVEATION_LEVEL = 15,
+    VRAPI_EAT_NATIVE_GAMEPAD_EVENTS = 20,
+    VRAPI_ACTIVE_INPUT_DEVICE_ID = 24,
+    VRAPI_DEVICE_EMULATION_MODE = 29,
+    VRAPI_DYNAMIC_FOVEATION_ENABLED = 30,
+} ovrProperty;
+
+typedef enum ovrSystemProperty_ {
+    VRAPI_SYS_PROP_DEVICE_TYPE = 0,
+    VRAPI_SYS_PROP_MAX_FULLSPEED_FRAMEBUFFER_SAMPLES = 1,
+    VRAPI_SYS_PROP_DISPLAY_PIXELS_WIDE = 2,
+    VRAPI_SYS_PROP_DISPLAY_PIXELS_HIGH = 3,
+    VRAPI_SYS_PROP_DISPLAY_REFRESH_RATE = 4,
+    VRAPI_SYS_PROP_SUGGESTED_EYE_TEXTURE_WIDTH = 5,
+    VRAPI_SYS_PROP_SUGGESTED_EYE_TEXTURE_HEIGHT = 6,
+    VRAPI_SYS_PROP_SUGGESTED_EYE_FOV_DEGREES_X = 7,
+    VRAPI_SYS_PROP_SUGGESTED_EYE_FOV_DEGREES_Y = 8,
+    VRAPI_SYS_PROP_DEVICE_REGION = 10,
+    VRAPI_SYS_PROP_DOMINANT_HAND = 15,
+    VRAPI_SYS_PROP_HAS_ORIENTATION_TRACKING = 16,
+    VRAPI_SYS_PROP_HAS_POSITION_TRACKING = 17,
+    VRAPI_SYS_PROP_NUM_SUPPORTED_DISPLAY_REFRESH_RATES = 64,
+    VRAPI_SYS_PROP_SUPPORTED_DISPLAY_REFRESH_RATES = 65,
+    VRAPI_SYS_PROP_NUM_SUPPORTED_SWAPCHAIN_FORMATS = 66,
+    VRAPI_SYS_PROP_SUPPORTED_SWAPCHAIN_FORMATS = 67,
+    VRAPI_SYS_PROP_FOVEATION_AVAILABLE = 130,
+} ovrSystemProperty;
+
+typedef enum ovrSystemStatus_ {
+    VRAPI_SYS_STATUS_MOUNTED = 1,
+    VRAPI_SYS_STATUS_THROTTLED = 2,
+    VRAPI_SYS_STATUS_RENDER_LATENCY_MILLISECONDS = 5,
+    VRAPI_SYS_STATUS_TIMEWARP_LATENCY_MILLISECONDS = 6,
+    VRAPI_SYS_STATUS_SCANOUT_LATENCY_MILLISECONDS = 7,
+    VRAPI_SYS_STATUS_APP_FRAMES_PER_SECOND = 8,
+    VRAPI_SYS_STATUS_SCREEN_TEARS_PER_SECOND = 9,
+    VRAPI_SYS_STATUS_EARLY_FRAMES_PER_SECOND = 10,
+    VRAPI_SYS_STATUS_STALE_FRAMES_PER_SECOND = 11,
+    VRAPI_SYS_STATUS_RECENTER_COUNT = 13,
+    VRAPI_SYS_STATUS_USER_RECENTER_COUNT = 15,
+    VRAPI_SYS_STATUS_FRONT_BUFFER_SRGB = 130,
+    VRAPI_SYS_STATUS_SCREEN_CAPTURE_RUNNING = 131,
+} ovrSystemStatus;
+
+typedef enum ovrTrackingSpace_ {
+    VRAPI_TRACKING_SPACE_LOCAL = 0,
+    VRAPI_TRACKING_SPACE_LOCAL_FLOOR = 1,
+    VRAPI_TRACKING_SPACE_LOCAL_TILTED = 2,
+    VRAPI_TRACKING_SPACE_STAGE = 3,
+    VRAPI_TRACKING_SPACE_LOCAL_FIXED_YAW = 7,
+} ovrTrackingSpace;
+
+typedef enum ovrEventType_ {
+    VRAPI_EVENT_NONE = 0,
+    VRAPI_EVENT_DATA_LOST = 1,
+    VRAPI_EVENT_VISIBILITY_GAINED = 2,
+    VRAPI_EVENT_VISIBILITY_LOST = 3,
+    VRAPI_EVENT_FOCUS_GAINED = 4,
+    VRAPI_EVENT_FOCUS_LOST = 5,
+    VRAPI_EVENT_DISPLAY_REFRESH_RATE_CHANGE = 11,
+} ovrEventType;
+
+typedef struct ovrEventHeader_ {
+    ovrEventType EventType;
+} ovrEventHeader;
+
+typedef struct ovrEventDisplayRefreshRateChange_ {
+    ovrEventHeader EventHeader;
+    float fromDisplayRefreshRate;
+    float toDisplayRefreshRate;
+} ovrEventDisplayRefreshRateChange;
+
+typedef enum ovrExtraLatencyMode_ {
+    VRAPI_EXTRA_LATENCY_MODE_OFF = 0,
+    VRAPI_EXTRA_LATENCY_MODE_ON = 1,
+    VRAPI_EXTRA_LATENCY_MODE_DYNAMIC = 2
+} ovrExtraLatencyMode;
+
+typedef struct ovrHapticBuffer_ {
+    double BufferTime;
+    uint32_t NumSamples;
+    bool Terminated;
+    uint8_t* HapticBuffer;
+} ovrHapticBuffer;
+
+typedef enum ovrPerfThreadType_ {
+    VRAPI_PERF_THREAD_TYPE_MAIN = 0,
+    VRAPI_PERF_THREAD_TYPE_RENDERER = 1,
+} ovrPerfThreadType;
+
+typedef enum ovrSystemUIType_ {
+    VRAPI_SYS_UI_CONFIRM_QUIT_MENU = 1,
+} ovrSystemUIType;
+
+typedef enum ovrLayerType2_ {
+    VRAPI_LAYER_TYPE_PROJECTION2 = 1,
+    VRAPI_LAYER_TYPE_CYLINDER2 = 3,
+    VRAPI_LAYER_TYPE_CUBE2 = 4,
+    VRAPI_LAYER_TYPE_EQUIRECT2 = 5,
+    VRAPI_LAYER_TYPE_LOADING_ICON2 = 6,
+    VRAPI_LAYER_TYPE_FISHEYE2 = 7,
+    VRAPI_LAYER_TYPE_EQUIRECT3 = 10,
+} ovrLayerType2;
+
+typedef enum ovrFrameLayerBlend_ {
+    VRAPI_FRAME_LAYER_BLEND_ZERO = 0,
+    VRAPI_FRAME_LAYER_BLEND_ONE = 1,
+    VRAPI_FRAME_LAYER_BLEND_SRC_ALPHA = 2,
+    VRAPI_FRAME_LAYER_BLEND_ONE_MINUS_SRC_ALPHA = 5
+} ovrFrameLayerBlend;
+
+typedef struct ovrLayerHeader2_ {
+    ovrLayerType2 Type;
+    uint32_t Flags;
+    ovrVector4f ColorScale;
+    ovrFrameLayerBlend SrcBlend;
+    ovrFrameLayerBlend DstBlend;
+    void* Reserved;
+} ovrLayerHeader2;
+
+typedef struct ovrRectf_ {
+    float x;
+    float y;
+    float width;
+    float height;
+} ovrRectf;
+
+typedef enum ovrFrameLayerEye_ {
+    VRAPI_FRAME_LAYER_EYE_LEFT = 0,
+    VRAPI_FRAME_LAYER_EYE_RIGHT = 1,
+    VRAPI_FRAME_LAYER_EYE_MAX = 2
+} ovrFrameLayerEye;
+
+typedef struct ovrLayerProjection2_ {
+    ovrLayerHeader2 Header;
+    OVR_VRAPI_PADDING_32_BIT(4)
+    ovrRigidBodyPosef HeadPose;
+    struct {
+        ovrTextureSwapChain* ColorSwapChain;
+        int SwapChainIndex;
+        ovrMatrix4f TexCoordsFromTanAngles;
+        ovrRectf TextureRect;
+    } Textures[VRAPI_FRAME_LAYER_EYE_MAX];
+} ovrLayerProjection2;
+
+typedef struct ovrSubmitFrameDescription2_ {
+    uint32_t Flags;
+    uint32_t SwapInterval;
+    uint64_t FrameIndex;
+    double DisplayTime;
+    unsigned char Pad[8];
+    uint32_t LayerCount;
+    const ovrLayerHeader2* const* Layers;
+} ovrSubmitFrameDescription2;
+
+/* ------------------------ Internal Shim State ------------------------ */
+
+#define MAX_SWAPCHAINS 32
+#define MAX_PENDING_EVENTS 16
+
+static ovrMobile g_mobile = {0};
+static ovrTextureSwapChain g_swapchains[MAX_SWAPCHAINS];
+static int g_layer_refcounts[MAX_SWAPCHAINS];
+static int g_next_layer_id = 0;
+static int g_unpaired_stereo_slot = -1;
+
+static bool g_initialized = false;
+static bool g_is_vulkan = false;
+static bool g_frame_begun = false;
+static int g_last_sensor_frame_index = 0;
+static double g_predicted_display_time_ms = 0.0;
+static ovrTrackingSpace g_tracking_space = VRAPI_TRACKING_SPACE_LOCAL_FLOOR;
+static int g_foveation_level = 0;
+static int g_dynamic_foveation = 0;
+static int g_eat_gamepad_events = 0;
+static uint32_t g_recenter_count = 0;
+
+static ovrEventType g_event_queue[MAX_PENDING_EVENTS];
+static int g_event_head = 0;
+static int g_event_tail = 0;
+
+static const char* kVrApiVersionString = "1.1.40.0-0-0 Nov  4 2020 16:13:28";
+
+static void enqueue_event(ovrEventType ev) {
+    int next = (g_event_tail + 1) % MAX_PENDING_EVENTS;
+    if (next != g_event_head) {
+        g_event_queue[g_event_tail] = ev;
+        g_event_tail = next;
+    }
+}
+
+static double now_seconds(void) {
+    struct timespec res;
+    clock_gettime(CLOCK_MONOTONIC, &res);
+    return (double)res.tv_sec + (double)res.tv_nsec * 1e-9;
+}
+
+static float clampf_range(float v, float lo, float hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static float normalize_trigger_axis(float raw) {
+    if (raw > 1.5f) {
+        return clampf_range(raw / 255.0f, 0.0f, 1.0f);
+    }
+    return clampf_range(raw, 0.0f, 1.0f);
+}
+
+static float normalize_stick_axis(float raw) {
+    if (raw > 1.5f || raw < -1.5f) {
+        return clampf_range((raw - 127.5f) / 127.5f, -1.0f, 1.0f);
+    }
+    return clampf_range(raw, -1.0f, 1.0f);
+}
+
+static int64_t translate_ovr_texture_format(ovrTextureFormat fmt) {
+    switch (fmt) {
+        case VRAPI_TEXTURE_FORMAT_565: return 0x8D62; /* GL_RGB565 */
+        case VRAPI_TEXTURE_FORMAT_5551: return 0x8057; /* GL_RGB5_A1 */
+        case VRAPI_TEXTURE_FORMAT_4444: return 0x8056; /* GL_RGBA4 */
+        case VRAPI_TEXTURE_FORMAT_8888: return 0x8058; /* GL_RGBA8 */
+        case VRAPI_TEXTURE_FORMAT_8888_sRGB: return 0x8C43; /* GL_SRGB8_ALPHA8 */
+        case VRAPI_TEXTURE_FORMAT_RGBA16F: return 0x881A; /* GL_RGBA16F */
+        case VRAPI_TEXTURE_FORMAT_DEPTH_16: return 0x81A5; /* GL_DEPTH_COMPONENT16 */
+        case VRAPI_TEXTURE_FORMAT_DEPTH_24: return 0x81A6; /* GL_DEPTH_COMPONENT24 */
+        case VRAPI_TEXTURE_FORMAT_DEPTH_24_STENCIL_8: return 0x88F0; /* GL_DEPTH24_STENCIL8 */
+        default: return g_is_vulkan ? 37 /* VK_FORMAT_R8G8B8A8_UNORM */ : 0x8058;
+    }
+}
+
+static ovrMatrix4f matrix4f_identity(void) {
+    ovrMatrix4f m;
+    memset(&m, 0, sizeof(m));
+    m.M[0][0] = 1.0f;
+    m.M[1][1] = 1.0f;
+    m.M[2][2] = 1.0f;
+    m.M[3][3] = 1.0f;
+    return m;
+}
+
+static ovrPosef pose_identity(void) {
+    ovrPosef p;
+    memset(&p, 0, sizeof(p));
+    p.Orientation.w = 1.0f;
+    return p;
+}
+
+static ovrMatrix4f view_matrix_from_pxr_pose(const PxrPosef* pose) {
+    if (!pose) return matrix4f_identity();
+    float x = pose->orientation.x;
+    float y = pose->orientation.y;
+    float z = pose->orientation.z;
+    float w = pose->orientation.w;
+    float norm = x * x + y * y + z * z + w * w;
+    if (norm < 1e-6f) {
+        x = 0.0f; y = 0.0f; z = 0.0f; w = 1.0f;
+    } else {
+        float inv = 1.0f / sqrtf(norm);
+        x *= inv; y *= inv; z *= inv; w *= inv;
+    }
+
+    const float xx = x * x, yy = y * y, zz = z * z;
+    const float xy = x * y, xz = x * z, yz = y * z;
+    const float wx = w * x, wy = w * y, wz = w * z;
+
+    /* Row-major rotation transposed (inverse rotation) + -R^T * position */
+    float r00 = 1.0f - 2.0f * (yy + zz);
+    float r01 = 2.0f * (xy + wz);
+    float r02 = 2.0f * (xz - wy);
+
+    float r10 = 2.0f * (xy - wz);
+    float r11 = 1.0f - 2.0f * (xx + zz);
+    float r12 = 2.0f * (yz + wx);
+
+    float r20 = 2.0f * (xz + wy);
+    float r21 = 2.0f * (yz - wx);
+    float r22 = 1.0f - 2.0f * (xx + yy);
+
+    const float px = pose->position.x;
+    const float py = pose->position.y;
+    const float pz = pose->position.z;
 
     ovrMatrix4f out;
-    if (farZ <= nearZ) {
-        // place the far plane at infinity
-        out.M[0][0] = 2 * nearZ / width;
-        out.M[0][1] = 0;
-        out.M[0][2] = (maxX + minX) / width;
-        out.M[0][3] = 0;
+    out.M[0][0] = r00; out.M[0][1] = r01; out.M[0][2] = r02;
+    out.M[0][3] = -(r00 * px + r01 * py + r02 * pz);
 
-        out.M[1][0] = 0;
-        out.M[1][1] = 2 * nearZ / height;
-        out.M[1][2] = (maxY + minY) / height;
-        out.M[1][3] = 0;
+    out.M[1][0] = r10; out.M[1][1] = r11; out.M[1][2] = r12;
+    out.M[1][3] = -(r10 * px + r11 * py + r12 * pz);
 
-        out.M[2][0] = 0;
-        out.M[2][1] = 0;
-        out.M[2][2] = -1;
-        out.M[2][3] = -(nearZ + offsetZ);
+    out.M[2][0] = r20; out.M[2][1] = r21; out.M[2][2] = r22;
+    out.M[2][3] = -(r20 * px + r21 * py + r22 * pz);
 
-        out.M[3][0] = 0;
-        out.M[3][1] = 0;
-        out.M[3][2] = -1;
-        out.M[3][3] = 0;
-    } else {
-        // normal projection
-        out.M[0][0] = 2 * nearZ / width;
-        out.M[0][1] = 0;
-        out.M[0][2] = (maxX + minX) / width;
-        out.M[0][3] = 0;
-
-        out.M[1][0] = 0;
-        out.M[1][1] = 2 * nearZ / height;
-        out.M[1][2] = (maxY + minY) / height;
-        out.M[1][3] = 0;
-
-        out.M[2][0] = 0;
-        out.M[2][1] = 0;
-        out.M[2][2] = -(farZ + offsetZ) / (farZ - nearZ);
-        out.M[2][3] = -(farZ * (nearZ + offsetZ)) / (farZ - nearZ);
-
-        out.M[3][0] = 0;
-        out.M[3][1] = 0;
-        out.M[3][2] = -1;
-        out.M[3][3] = 0;
-    }
+    out.M[3][0] = 0.0f; out.M[3][1] = 0.0f; out.M[3][2] = 0.0f; out.M[3][3] = 1.0f;
     return out;
 }
 
-/// Returns a projection matrix based on the given FOV.
+static inline ovrMatrix4f ovrMatrix4f_CreateProjection(
+    const float minX,
+    const float maxX,
+    const float minY,
+    const float maxY,
+    const float nearZ,
+    const float farZ) {
+    const float width = (fabsf(maxX - minX) > 1e-6f) ? (maxX - minX) : 0.2f;
+    const float height = (fabsf(maxY - minY) > 1e-6f) ? (maxY - minY) : 0.2f;
+    const float offsetZ = g_is_vulkan ? 0.0f : nearZ;
+
+    ovrMatrix4f out;
+    memset(&out, 0, sizeof(out));
+    out.M[0][0] = 2.0f * nearZ / width;
+    out.M[0][2] = (maxX + minX) / width;
+    out.M[1][1] = 2.0f * nearZ / height;
+    out.M[1][2] = (maxY + minY) / height;
+    if (farZ <= nearZ) {
+        out.M[2][2] = -1.0f;
+        out.M[2][3] = -(nearZ + offsetZ);
+    } else {
+        out.M[2][2] = -(farZ + offsetZ) / (farZ - nearZ);
+        out.M[2][3] = -(farZ * (nearZ + offsetZ)) / (farZ - nearZ);
+    }
+    out.M[3][2] = -1.0f;
+    return out;
+}
+
 static inline ovrMatrix4f ovrMatrix4f_CreateProjectionFov(
     const float fovDegreesX,
     const float fovDegreesY,
@@ -947,1073 +786,1275 @@ static inline ovrMatrix4f ovrMatrix4f_CreateProjectionFov(
     const float farZ) {
     const float halfWidth = nearZ * tanf(fovDegreesX * (VRAPI_PI / 180.0f * 0.5f));
     const float halfHeight = nearZ * tanf(fovDegreesY * (VRAPI_PI / 180.0f * 0.5f));
-
-    const float minX = offsetX - halfWidth;
-    const float maxX = offsetX + halfWidth;
-
-    const float minY = offsetY - halfHeight;
-    const float maxY = offsetY + halfHeight;
-
-    return ovrMatrix4f_CreateProjection(minX, maxX, minY, maxY, nearZ, farZ);
+    return ovrMatrix4f_CreateProjection(
+        offsetX - halfWidth, offsetX + halfWidth,
+        offsetY - halfHeight, offsetY + halfHeight,
+        nearZ, farZ);
 }
 
-/// Returns a projection matrix based on the given asymmetric FOV.
-static inline ovrMatrix4f ovrMatrix4f_CreateProjectionAsymmetricFov(
-    const float leftDegrees,
-    const float rightDegrees,
-    const float upDegrees,
-    const float downDegrees,
-    const float nearZ,
-    const float farZ) {
-    const float minX = -nearZ * tanf(leftDegrees * (VRAPI_PI / 180.0f));
-    const float maxX = nearZ * tanf(rightDegrees * (VRAPI_PI / 180.0f));
-
-    const float minY = -nearZ * tanf(downDegrees * (VRAPI_PI / 180.0f));
-    const float maxY = nearZ * tanf(upDegrees * (VRAPI_PI / 180.0f));
-
-    return ovrMatrix4f_CreateProjection(minX, maxX, minY, maxY, nearZ, farZ);
+static ovrMatrix4f build_eye_projection(PxrEyeType eye) {
+    float fovL = 0.0f, fovR = 0.0f, fovU = 0.0f, fovD = 0.0f;
+    if (Pxr_GetFov(eye, &fovL, &fovR, &fovU, &fovD) == 0 &&
+        fabsf(fovR - fovL) > 0.05f && fabsf(fovU - fovD) > 0.05f) {
+        const float minX = VRAPI_ZNEAR * tanf(fovL);
+        const float maxX = VRAPI_ZNEAR * tanf(fovR);
+        const float minY = VRAPI_ZNEAR * tanf(fovD);
+        const float maxY = VRAPI_ZNEAR * tanf(fovU);
+        return ovrMatrix4f_CreateProjection(minX, maxX, minY, maxY, VRAPI_ZNEAR, 0.0f);
+    }
+    return ovrMatrix4f_CreateProjectionFov(95.0f, 95.0f, 0.0f, 0.0f, VRAPI_ZNEAR, 0.0f);
 }
 
-typedef struct ovrTracking2_ {
-    /// Sensor status described by ovrTrackingStatus flags.
-    unsigned int Status;
-
-    OVR_VRAPI_PADDING(4)
-
-    /// Predicted head configuration at the requested absolute time.
-    /// The pose describes the head orientation and center eye position.
-    ovrRigidBodyPosef HeadPose;
-    struct {
-        ovrMatrix4f ProjectionMatrix;
-        ovrMatrix4f ViewMatrix;
-    } Eye[VRAPI_EYE_COUNT];
-} ovrTracking2;
-
-extern ovrTracking2 vrapi_GetPredictedTracking2(ovrMobile* ovr, double absTimeInSeconds) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_GetPredictedTracking2");
-
-    // TODO: Hacky, but we'll try
-    Pxr_BeginFrame();
-
-    int sensorFrameIndex;
-    int eyeCount = 2;
-    PxrPosef pose[eyeCount];
-    PxrSensorState sensorState;
-
-    int ret = Pxr_GetPredictedMainSensorStateWithEyePose(predictedDisplayTimeMs, &sensorState, &sensorFrameIndex, eyeCount, pose);
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "NOT IMPLEMENTED YET!");
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_GetPredictedTracking2");
-
-    ovrTracking2 nil;
-    nil.Status = VRAPI_TRACKING_STATUS_POSITION_TRACKED;
-
-    nil.HeadPose.Pose.Orientation.w = pose[0].orientation.w;
-    nil.HeadPose.Pose.Orientation.x = pose[0].orientation.x;
-    nil.HeadPose.Pose.Orientation.y = pose[0].orientation.y;
-    nil.HeadPose.Pose.Orientation.z = pose[0].orientation.z;
-
-    nil.HeadPose.Pose.Position.x = pose[0].position.x;
-    nil.HeadPose.Pose.Position.y = pose[0].position.y;
-    nil.HeadPose.Pose.Position.z = pose[0].position.z;
-
-    nil.Eye[0].ProjectionMatrix = ovrMatrix4f_CreateProjectionFov(90.0f, 90.0f, 0.0f, 0.0f, 0.1f, 0.0f);
-    nil.Eye[1].ProjectionMatrix = ovrMatrix4f_CreateProjectionFov(90.0f, 90.0f, 0.0f, 0.0f, 0.1f, 0.0f);
-
-    // Convert quaternion to 4x4 rotation?
-
-/*    float q0 = pose[0].orientation.x;
-    float q1 = pose[0].orientation.y;
-    float q2 = pose[0].orientation.z;
-    float q3 = pose[0].orientation.w;
-
-
-
-    ovrMatrix4f mat1;*/
-    /*mat1.M[0][0] = pose[0].orientation.
-
-    nil.Eye[0].ProjectionMatrix*/
-
-    return nil;
-}
-
-extern ovrTracking vrapi_GetPredictedTracking(ovrMobile* ovr, double absTimeInSeconds) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_GetPredictedTracking");
-}
-
-typedef enum ovrProperty_ {
-        VRAPI_FOVEATION_LEVEL = 15, //< Used by apps that want to control swapchain foveation levels.
-    
-    VRAPI_EAT_NATIVE_GAMEPAD_EVENTS =
-        20, //< Used to tell the runtime not to eat gamepad events.  If this is false on a native
-    // app, the app must be listening for the events.
-        VRAPI_ACTIVE_INPUT_DEVICE_ID = 24, //< Used by apps to query which input device is most 'active'
-                                       // or primary, a -1 means no active input device
-        VRAPI_DEVICE_EMULATION_MODE = 29, //< Used by apps to determine if they are running in an
-                                      // emulation mode. Is a ovrDeviceEmulationMode value
-
-    VRAPI_DYNAMIC_FOVEATION_ENABLED =
-        30, //< Used by apps to enable / disable dynamic foveation adjustments.
-    } ovrProperty;
-
-/// Returns false if the property cannot be read.
-extern bool
-vrapi_GetPropertyInt(const ovrJava* java, const ovrProperty propType, int* intVal) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_GetPropertyInt");
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "Tryint to read prop %d", propType);
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "NOT IMPLEMENTED YET!");
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_GetPropertyInt");
-}
-
-typedef enum ovrSystemProperty_ {
-    VRAPI_SYS_PROP_DEVICE_TYPE = 0,
-    VRAPI_SYS_PROP_MAX_FULLSPEED_FRAMEBUFFER_SAMPLES = 1,
-    /// Physical width and height of the display in pixels.
-    VRAPI_SYS_PROP_DISPLAY_PIXELS_WIDE = 2,
-    VRAPI_SYS_PROP_DISPLAY_PIXELS_HIGH = 3,
-    /// Returns the refresh rate of the display in cycles per second.
-    VRAPI_SYS_PROP_DISPLAY_REFRESH_RATE = 4,
-    /// With a display resolution of 2560x1440, the pixels at the center
-    /// of each eye cover about 0.06 degrees of visual arc. To wrap a
-    /// full 360 degrees, about 6000 pixels would be needed and about one
-    /// quarter of that would be needed for ~90 degrees FOV. As such, Eye
-    /// images with a resolution of 1536x1536 result in a good 1:1 mapping
-    /// in the center, but they need mip-maps for off center pixels. To
-    /// avoid the need for mip-maps and for significantly improved rendering
-    /// performance this currently returns a conservative 1024x1024.
-    VRAPI_SYS_PROP_SUGGESTED_EYE_TEXTURE_WIDTH = 5,
-    VRAPI_SYS_PROP_SUGGESTED_EYE_TEXTURE_HEIGHT = 6,
-    /// This is a product of the lens distortion and the screen size,
-    /// but there is no truly correct answer.
-    /// There is a tradeoff in resolution and coverage.
-    /// Too small of an FOV will leave unrendered pixels visible, but too
-    /// large wastes resolution or fill rate.  It is unreasonable to
-    /// increase it until the corners are completely covered, but we do
-    /// want most of the outside edges completely covered.
-    /// Applications might choose to render a larger FOV when angular
-    /// acceleration is high to reduce black pull in at the edges by
-    /// the time warp.
-    /// Currently symmetric 90.0 degrees.
-    VRAPI_SYS_PROP_SUGGESTED_EYE_FOV_DEGREES_X = 7,
-    VRAPI_SYS_PROP_SUGGESTED_EYE_FOV_DEGREES_Y = 8,
-    VRAPI_SYS_PROP_DEVICE_REGION = 10,
-    /// Returns an ovrHandedness enum indicating left or right hand.
-    VRAPI_SYS_PROP_DOMINANT_HAND = 15,
-
-    /// Returns VRAPI_TRUE if the system supports orientation tracking.
-    VRAPI_SYS_PROP_HAS_ORIENTATION_TRACKING = 16,
-    /// Returns VRAPI_TRUE if the system supports positional tracking.
-    VRAPI_SYS_PROP_HAS_POSITION_TRACKING = 17,
-
-    /// Returns the number of display refresh rates supported by the system.
-    VRAPI_SYS_PROP_NUM_SUPPORTED_DISPLAY_REFRESH_RATES = 64,
-    /// Returns an array of the supported display refresh rates.
-    VRAPI_SYS_PROP_SUPPORTED_DISPLAY_REFRESH_RATES = 65,
-
-    /// Returns the number of swapchain texture formats supported by the system.
-    VRAPI_SYS_PROP_NUM_SUPPORTED_SWAPCHAIN_FORMATS = 66,
-    /// Returns an array of the supported swapchain formats.
-    /// Formats are platform specific. For GLES, this is an array of
-    /// GL internal formats.
-    VRAPI_SYS_PROP_SUPPORTED_SWAPCHAIN_FORMATS = 67,
-        /// Returns VRAPI_TRUE if on-chip foveated rendering of swapchains is supported
-    /// for this system, otherwise VRAPI_FALSE.
-    VRAPI_SYS_PROP_FOVEATION_AVAILABLE = 130,
-    } ovrSystemProperty;
-
-/// Returns a system property. These are constants for a particular device.
-/// These functions can be called any time from any thread once the VrApi is initialized.
-// VRAPI_DEVICE_TYPE_OCULUSQUEST2
-extern int vrapi_GetSystemPropertyInt(
-    const ovrJava* java,
-    const ovrSystemProperty propType) {
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_GetSystemPropertyInt");
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "%d", propType);
-
-        int ret = 0;
-
-        switch (propType) {
-            case VRAPI_SYS_PROP_DEVICE_TYPE:
-                ret = VRAPI_DEVICE_TYPE_OCULUSQUEST2; //Mock Quest 2 (closest to Pico Neo 3, almost identically actually)
-                break;
-            case VRAPI_SYS_PROP_DISPLAY_REFRESH_RATE:
-                {
-                    float refreshRate = 90;
-                    Pxr_GetDisplayRefreshRate(&refreshRate);
-                    ret = (int)refreshRate;
-                }
-                break;
-            case VRAPI_SYS_PROP_SUGGESTED_EYE_TEXTURE_WIDTH:
-                {
-                    uint32_t maxW,maxH,recommendW,recommendH;
-                    Pxr_GetConfigViewsInfos(&maxW,&maxH,&recommendW,&recommendH);
-                    ret = recommendW;
-                }
-                break;
-                
-            case VRAPI_SYS_PROP_SUGGESTED_EYE_TEXTURE_HEIGHT:
-                {
-                    uint32_t maxW,maxH,recommendW,recommendH;
-                    Pxr_GetConfigViewsInfos(&maxW,&maxH,&recommendW,&recommendH);
-                    ret = recommendH;
-                }
-                break;
-            case VRAPI_SYS_PROP_DISPLAY_PIXELS_WIDE:
-                {
-                    ret = (int)3664; //1832
-                }
-                break;
-            case VRAPI_SYS_PROP_DISPLAY_PIXELS_HIGH:
-                {
-                    ret = (int)1920;
-                }
-                break;
-            default:
-                __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "Unhandled propType = %d", propType);
-                ret = 0;
+static int alloc_swapchain_slot(void) {
+    for (int i = 0; i < MAX_SWAPCHAINS; ++i) {
+        if (!g_swapchains[i].inUse) {
+            memset(&g_swapchains[i], 0, sizeof(g_swapchains[i]));
+            g_swapchains[i].inUse = true;
+            return i;
         }
-
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "Returning %d for propType %d", ret, propType);
-
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_GetSystemPropertyInt");
-
-        return ret;
     }
-
-extern float vrapi_GetSystemPropertyFloat(
-    const ovrJava* java,
-    const ovrSystemProperty propType) {
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_GetSystemPropertyFloat");
-    }
-
-/// Returns the number of elements written to values array.
-extern int vrapi_GetSystemPropertyFloatArray(
-    const ovrJava* java,
-    const ovrSystemProperty propType,
-    float* values,
-    int numArrayValues) {
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_GetSystemPropertyFloatArray");
-    }
-
-extern int vrapi_GetSystemPropertyInt64Array(
-    const ovrJava* java,
-    const ovrSystemProperty propType,
-    int64_t* values,
-    int numArrayValues) {
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_GetSystemPropertyInt64Array");
-    }
-
-/// The return memory is guaranteed to be valid until the next call to
-/// vrapi_GetSystemPropertyString.
-extern const char* vrapi_GetSystemPropertyString(
-    const ovrJava* java,
-    const ovrSystemProperty propType) {
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_GetSystemPropertyString");
-    }
-
-/// System status bits.
-typedef enum ovrSystemStatus_ {
-    // enum 0 used to be VRAPI_SYS_STATUS_DOCKED.
-    VRAPI_SYS_STATUS_MOUNTED = 1, //< Device is mounted.
-    VRAPI_SYS_STATUS_THROTTLED = 2, //< Device is in powersave mode.
-
-    // enum  3 used to be VRAPI_SYS_STATUS_THROTTLED2.
-
-    // enum  4 used to be VRAPI_SYS_STATUS_THROTTLED_WARNING_LEVEL.
-
-    VRAPI_SYS_STATUS_RENDER_LATENCY_MILLISECONDS =
-        5, //< Average time between render tracking sample and scanout.
-    VRAPI_SYS_STATUS_TIMEWARP_LATENCY_MILLISECONDS =
-        6, //< Average time between timewarp tracking sample and scanout.
-    VRAPI_SYS_STATUS_SCANOUT_LATENCY_MILLISECONDS = 7, //< Average time between Vsync and scanout.
-    VRAPI_SYS_STATUS_APP_FRAMES_PER_SECOND =
-        8, //< Number of frames per second delivered through vrapi_SubmitFrame.
-    VRAPI_SYS_STATUS_SCREEN_TEARS_PER_SECOND = 9, //< Number of screen tears per second (per eye).
-    VRAPI_SYS_STATUS_EARLY_FRAMES_PER_SECOND =
-        10, //< Number of frames per second delivered a whole display refresh early.
-    VRAPI_SYS_STATUS_STALE_FRAMES_PER_SECOND = 11, //< Number of frames per second delivered late.
-
-    // enum 12 used to be VRAPI_SYS_STATUS_HEADPHONES_PLUGGED_IN
-
-    VRAPI_SYS_STATUS_RECENTER_COUNT = 13, //< Returns the current HMD recenter count. Defaults to 0.
-    // enum 14 used to be VRAPI_SYS_STATUS_SYSTEM_UX_ACTIVE
-    VRAPI_SYS_STATUS_USER_RECENTER_COUNT = 15, //< Returns the current HMD recenter count for user
-                                               // initiated recenters only. Defaults to 0.
-
-    
-        VRAPI_SYS_STATUS_FRONT_BUFFER_SRGB =
-        130, //< VRAPI_TRUE if the front buffer uses the sRGB color space.
-
-    VRAPI_SYS_STATUS_SCREEN_CAPTURE_RUNNING =
-        131, // VRAPI_TRUE if the screen is currently being recorded.
-
-    } ovrSystemStatus;
-
-    /// Returns a system status. These are variables that may change at run-time.
-/// This function can be called any time from any thread once the VrApi is initialized.
-extern int vrapi_GetSystemStatusInt(
-    const ovrJava* java,
-    const ovrSystemStatus statusType) {
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_GetSystemStatusInt");
-    }
-
-extern float vrapi_GetSystemStatusFloat(
-    const ovrJava* java,
-    const ovrSystemStatus statusType) {
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_GetSystemStatusFloat");
-    }
-
-extern jobject vrapi_GetTextureSwapChainAndroidSurface(ovrTextureSwapChain* chain) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_GetTextureSwapChainAndroidSurface");
+    return -1;
 }
 
-/// Get the foveation VkImage and corresponding size at the given index within the chain.
-/// In case of failure, this returns a null image handle and zero width and height.
+/* ------------------------ Exported VrApi Functions ------------------------ */
+
+extern ovrInitializeStatus vrapi_Initialize(const ovrInitParms* initParms) {
+    if (!initParms) {
+        return VRAPI_INITIALIZE_UNKNOWN_ERROR;
+    }
+
+    g_is_vulkan = ((initParms->GraphicsAPI & VRAPI_GRAPHICS_API_TYPE_VULKAN) != 0);
+    Pxr_SetGraphicOption(g_is_vulkan ? PXR_VULKAN : PXR_OPENGL_ES);
+
+    PxrInitParamData initParamData;
+    memset(&initParamData, 0, sizeof(initParamData));
+    initParamData.activity = initParms->Java.ActivityObject;
+    initParamData.vm = initParms->Java.Vm;
+    initParamData.controllerdof = 1;
+    initParamData.headdof = 1;
+
+    Pxr_SetInitializeData(&initParamData);
+    int ret = Pxr_Initialize();
+    VRAPI_LOGI("vrapi_Initialize(vulkan=%d) -> %d", g_is_vulkan ? 1 : 0, ret);
+    if (ret == 0 || Pxr_IsInitialized()) {
+        g_initialized = true;
+        return VRAPI_INITIALIZE_SUCCESS;
+    }
+    return VRAPI_INITIALIZE_UNKNOWN_ERROR;
+}
+
+extern void vrapi_Shutdown(void) {
+    VRAPI_LOGI("vrapi_Shutdown");
+    if (g_mobile.active) {
+        Pxr_EndXr();
+        g_mobile.active = false;
+    }
+    if (g_initialized) {
+        Pxr_Shutdown();
+        g_initialized = false;
+    }
+    memset(g_swapchains, 0, sizeof(g_swapchains));
+    memset(g_layer_refcounts, 0, sizeof(g_layer_refcounts));
+    g_next_layer_id = 0;
+    g_unpaired_stereo_slot = -1;
+    g_frame_begun = false;
+}
+
+extern ovrResult vrapi_CreateSystemVulkan(ovrSystemCreateInfoVulkan* systemInfo) {
+    if (!systemInfo) {
+        return ovrError_InvalidParameter;
+    }
+    g_is_vulkan = true;
+    PxrVulkanBinding binding;
+    memset(&binding, 0, sizeof(binding));
+    binding.instance = systemInfo->Instance;
+    binding.physicalDevice = systemInfo->PhysicalDevice;
+    binding.device = systemInfo->Device;
+    binding.queueFamilyIndex = 0;
+    binding.queueIndex = 0;
+    binding.next = NULL;
+
+    int ret = Pxr_CreateVulkanSystem(&binding);
+    VRAPI_LOGI("vrapi_CreateSystemVulkan -> %d", ret);
+    return (ret == 0) ? ovrSuccess : ovrError_InvalidParameter;
+}
+
+extern void vrapi_DestroySystemVulkan(void) {
+    VRAPI_LOGI("vrapi_DestroySystemVulkan");
+}
+
+static ovrResult copy_extensions_out(const char** names, uint32_t count,
+                                     char* extensionNames, uint32_t* extensionNamesSize) {
+    if (!extensionNamesSize) {
+        return ovrError_InvalidParameter;
+    }
+    uint32_t capacity = *extensionNamesSize;
+    uint32_t written = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!names[i] || names[i][0] == '\0') continue;
+        size_t name_len = strlen(names[i]);
+        /* VrApi expects space-separated extension names terminated by NUL */
+        size_t needed = name_len + 1;
+        if (extensionNames && written + needed <= capacity) {
+            memcpy(extensionNames + written, names[i], name_len);
+            extensionNames[written + name_len] = (i + 1 < count) ? ' ' : '\0';
+        }
+        written += (uint32_t)needed;
+    }
+    if (written == 0) {
+        if (extensionNames && capacity >= 1) {
+            extensionNames[0] = '\0';
+        }
+        written = 1;
+    } else if (extensionNames && written <= capacity) {
+        extensionNames[written - 1] = '\0';
+    }
+    *extensionNamesSize = written;
+    if (extensionNames && written > capacity) {
+        return ovrError_InvalidParameter;
+    }
+    return ovrSuccess;
+}
+
+extern ovrResult vrapi_GetInstanceExtensionsVulkan(char* extensionNames, uint32_t* extensionNamesSize) {
+    const char* names[64];
+    memset(names, 0, sizeof(names));
+    uint32_t count = 64;
+    int ret = Pxr_GetInstanceExtensionsVk(names, &count);
+    if (ret != 0) return ovrError_Unavailable;
+    if (count > 64) count = 64;
+    return copy_extensions_out(names, count, extensionNames, extensionNamesSize);
+}
+
+extern ovrResult vrapi_GetDeviceExtensionsVulkan(char* extensionNames, uint32_t* extensionNamesSize) {
+    const char* names[64];
+    memset(names, 0, sizeof(names));
+    uint32_t count = 64;
+    int ret = Pxr_GetDeviceExtensionsVk(names, &count);
+    if (ret != 0) return ovrError_InvalidParameter;
+    if (count > 64) count = 64;
+    return copy_extensions_out(names, count, extensionNames, extensionNamesSize);
+}
+
+static ovrTextureSwapChain* create_swapchain_internal(
+    ovrTextureType type,
+    int64_t format,
+    int width,
+    int height,
+    int levels,
+    int arraySize,
+    int bufferCount,
+    bool isAndroidSurface,
+    uint64_t createFlags) {
+    if (width <= 0 || height <= 0) {
+        return NULL;
+    }
+    int slot = alloc_swapchain_slot();
+    if (slot < 0) {
+        return NULL;
+    }
+
+    /* Pair consecutive Left + Right 2D eye swapchains onto a single stereo PXR projection layer */
+    if (!isAndroidSurface && type == VRAPI_TEXTURE_TYPE_2D && arraySize <= 1 &&
+        g_unpaired_stereo_slot >= 0 && g_swapchains[g_unpaired_stereo_slot].inUse) {
+        ovrTextureSwapChain* first = &g_swapchains[g_unpaired_stereo_slot];
+        if (first->width == width && first->height == height && first->format == format) {
+            int sharedId = first->layerId;
+            uint32_t rightCount = 0;
+            if (Pxr_GetLayerImageCount(sharedId, PXR_EYE_RIGHT, &rightCount) == 0 && rightCount > 0) {
+                g_swapchains[slot].layerId = sharedId;
+                g_swapchains[slot].eye = PXR_EYE_RIGHT;
+                g_swapchains[slot].isStereoShared = true;
+                g_swapchains[slot].width = width;
+                g_swapchains[slot].height = height;
+                g_swapchains[slot].format = format;
+                g_swapchains[slot].length = rightCount;
+                if (sharedId >= 0 && sharedId < MAX_SWAPCHAINS) {
+                    g_layer_refcounts[sharedId]++;
+                }
+                g_unpaired_stereo_slot = -1;
+                VRAPI_LOGI("Paired right-eye swapchain to stereo layerId=%d (len=%u)", sharedId, rightCount);
+                return &g_swapchains[slot];
+            }
+        }
+    }
+
+    int layerId = g_next_layer_id % MAX_SWAPCHAINS;
+    g_next_layer_id++;
+
+    PxrLayerParam layerParam;
+    memset(&layerParam, 0, sizeof(layerParam));
+    layerParam.layerId = layerId;
+    layerParam.layerShape = isAndroidSurface ? PXR_LAYER_QUAD : PXR_LAYER_PROJECTION;
+    layerParam.layerType = PXR_OVERLAY;
+    layerParam.layerLayout = (type == VRAPI_TEXTURE_TYPE_2D_ARRAY || arraySize >= 2)
+        ? PXR_LAYER_LAYOUT_ARRAY
+        : (isAndroidSurface ? PXR_LAYER_LAYOUT_MONO : PXR_LAYER_LAYOUT_STEREO);
+    layerParam.format = (uint64_t)format;
+    layerParam.width = (uint32_t)width;
+    layerParam.height = (uint32_t)height;
+    layerParam.sampleCount = 1;
+    layerParam.faceCount = (type == VRAPI_TEXTURE_TYPE_CUBE) ? 6u : 1u;
+    layerParam.arraySize = (uint32_t)((arraySize > 1) ? arraySize : 1);
+    layerParam.mipmapCount = (uint32_t)((levels > 1) ? levels : 1);
+    if (isAndroidSurface) {
+        layerParam.layerFlags |= PXR_LAYER_FLAG_ANDROID_SURFACE;
+    }
+    if ((createFlags & 0x2u) != 0) {
+        layerParam.layerFlags |= PXR_LAYER_FLAG_PROTECTED_CONTENT;
+    }
+    (void)bufferCount;
+
+    int ret = Pxr_CreateLayer(&layerParam);
+    if (ret != 0) {
+        VRAPI_LOGE("Pxr_CreateLayer(id=%d, %dx%d, fmt=%" PRId64 ") failed -> %d",
+                   layerId, width, height, format, ret);
+        g_swapchains[slot].inUse = false;
+        return NULL;
+    }
+
+    uint32_t imgCount = 0;
+    if (!isAndroidSurface) {
+        Pxr_GetLayerImageCount(layerId, PXR_EYE_LEFT, &imgCount);
+    }
+    if (imgCount == 0) {
+        imgCount = (bufferCount > 0) ? (uint32_t)bufferCount : 3u;
+    }
+
+    g_swapchains[slot].layerId = layerId;
+    g_swapchains[slot].eye = PXR_EYE_LEFT;
+    g_swapchains[slot].isStereoShared = (!isAndroidSurface && layerParam.layerLayout == PXR_LAYER_LAYOUT_STEREO);
+    g_swapchains[slot].isAndroidSurface = isAndroidSurface;
+    g_swapchains[slot].width = width;
+    g_swapchains[slot].height = height;
+    g_swapchains[slot].format = format;
+    g_swapchains[slot].length = imgCount;
+    g_layer_refcounts[layerId] = 1;
+
+    if (isAndroidSurface) {
+        jobject surface = NULL;
+        if (Pxr_GetLayerAndroidSurface(layerId, PXR_EYE_LEFT, &surface) == 0) {
+            g_swapchains[slot].androidSurface = surface;
+        }
+    } else if (layerParam.layerLayout == PXR_LAYER_LAYOUT_STEREO) {
+        g_unpaired_stereo_slot = slot;
+    }
+
+    VRAPI_LOGI("Created swapchain slot=%d layerId=%d (%dx%d len=%u layout=%d)",
+               slot, layerId, width, height, imgCount, (int)layerParam.layerLayout);
+    return &g_swapchains[slot];
+}
+
+extern ovrTextureSwapChain* vrapi_CreateTextureSwapChain4(const ovrSwapChainCreateInfo* createInfo) {
+    if (!createInfo) return NULL;
+    ovrTextureType type = (createInfo->FaceCount == 6)
+        ? VRAPI_TEXTURE_TYPE_CUBE
+        : ((createInfo->ArraySize >= 2) ? VRAPI_TEXTURE_TYPE_2D_ARRAY : VRAPI_TEXTURE_TYPE_2D);
+    return create_swapchain_internal(
+        type, createInfo->Format, createInfo->Width, createInfo->Height,
+        createInfo->Levels, createInfo->ArraySize, createInfo->BufferCount,
+        false, createInfo->CreateFlags);
+}
+
+extern ovrTextureSwapChain* vrapi_CreateTextureSwapChain3(
+    ovrTextureType type,
+    int64_t format,
+    int width,
+    int height,
+    int levels,
+    int bufferCount) {
+    int arraySize = (type == VRAPI_TEXTURE_TYPE_2D_ARRAY) ? 2 : 1;
+    return create_swapchain_internal(type, format, width, height, levels, arraySize, bufferCount, false, 0);
+}
+
+extern ovrTextureSwapChain* vrapi_CreateTextureSwapChain2(
+    ovrTextureType type,
+    ovrTextureFormat format,
+    int width,
+    int height,
+    int levels,
+    int bufferCount) {
+    return vrapi_CreateTextureSwapChain3(
+        type, translate_ovr_texture_format(format), width, height, levels, bufferCount);
+}
+
+extern ovrTextureSwapChain* vrapi_CreateTextureSwapChain(
+    ovrTextureType type,
+    ovrTextureFormat format,
+    int width,
+    int height,
+    int levels,
+    bool buffered) {
+    return vrapi_CreateTextureSwapChain2(type, format, width, height, levels, buffered ? 3 : 1);
+}
+
+extern ovrTextureSwapChain* vrapi_CreateAndroidSurfaceSwapChain(int width, int height) {
+    return create_swapchain_internal(VRAPI_TEXTURE_TYPE_2D, 0x8058, width, height, 1, 1, 1, true, 0);
+}
+
+extern ovrTextureSwapChain* vrapi_CreateAndroidSurfaceSwapChain2(int width, int height, bool isProtected) {
+    return create_swapchain_internal(
+        VRAPI_TEXTURE_TYPE_2D, 0x8058, width, height, 1, 1, 1, true, isProtected ? 0x2u : 0u);
+}
+
+extern ovrTextureSwapChain* vrapi_CreateAndroidSurfaceSwapChain3(int width, int height, uint64_t flags) {
+    return create_swapchain_internal(VRAPI_TEXTURE_TYPE_2D, 0x8058, width, height, 1, 1, 1, true, flags);
+}
+
+extern void vrapi_DestroyTextureSwapChain(ovrTextureSwapChain* chain) {
+    if (!chain || !chain->inUse) return;
+    int lid = chain->layerId;
+    if (g_unpaired_stereo_slot >= 0 && &g_swapchains[g_unpaired_stereo_slot] == chain) {
+        g_unpaired_stereo_slot = -1;
+    }
+    chain->inUse = false;
+    if (lid >= 0 && lid < MAX_SWAPCHAINS) {
+        g_layer_refcounts[lid]--;
+        if (g_layer_refcounts[lid] <= 0) {
+            g_layer_refcounts[lid] = 0;
+            Pxr_DestroyLayer(lid);
+        }
+    }
+}
+
+extern int vrapi_GetTextureSwapChainLength(ovrTextureSwapChain* chain) {
+    if (!chain || !chain->inUse) return 0;
+    return (int)chain->length;
+}
+
+extern unsigned int vrapi_GetTextureSwapChainHandle(ovrTextureSwapChain* chain, int index) {
+    if (!chain || !chain->inUse || index < 0) return 0u;
+    uint64_t image = 0;
+    if (Pxr_GetLayerImage(chain->layerId, chain->eye, index, &image) == 0) {
+        return (unsigned int)image;
+    }
+    return 0u;
+}
+
+extern VkImage vrapi_GetTextureSwapChainBufferVulkan(ovrTextureSwapChain* chain, int index) {
+    if (!chain || !chain->inUse || index < 0) return VK_NULL_HANDLE;
+    uint64_t image = 0;
+    if (Pxr_GetLayerImage(chain->layerId, chain->eye, index, &image) == 0) {
+        return (VkImage)(uintptr_t)image;
+    }
+    return VK_NULL_HANDLE;
+}
+
 extern ovrResult vrapi_GetTextureSwapChainBufferFoveationVulkan(
     ovrTextureSwapChain* chain,
     int index,
     VkImage* image,
     uint32_t* imageWidth,
     uint32_t* imageHeight) {
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_GetTextureSwapChainBufferFoveationVulkan");
+    (void)index;
+    if (image) *image = VK_NULL_HANDLE;
+    if (imageWidth) *imageWidth = 0;
+    if (imageHeight) *imageHeight = 0;
+    if (!chain || !chain->inUse || !image || !imageWidth || !imageHeight) {
+        return ovrError_InvalidParameter;
     }
-
-    /// Get the VkImage at the given index within the chain.
-extern VkImage
-vrapi_GetTextureSwapChainBufferVulkan(ovrTextureSwapChain* chain, int index) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_GetTextureSwapChainBufferVulkan");
-}
-
-/// Returns the number of textures in the swap chain.
-extern int vrapi_GetTextureSwapChainLength(ovrTextureSwapChain* chain) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_GetTextureSwapChainLength");
-
-    uint32_t num = 0;
-
-    int ret = Pxr_GetLayerImageCount(0, PXR_EYE_LEFT, &num);
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "SwapChainLength for id %d and eye %d = %d", 0, PXR_EYE_LEFT, num);
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_GetTextureSwapChainLength");
-
-    if ( ret == 0) {
-        return num;
-    }
-
-    return 0;
-}
-
-/// Get the OpenGL name of the texture at the given index.
-extern unsigned int vrapi_GetTextureSwapChainHandle(
-    ovrTextureSwapChain* chain,
-    int index) {
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_GetTextureSwapChainHandle");
-
-        int imageIndex = 0;
-        Pxr_GetLayerNextImageIndex(0, &imageIndex);
-
-        chain = &_chain;
-
-        return 0;
-    }
-
-/// Returns global, absolute high-resolution time in seconds. This is the same value
-/// as used in sensor messages and on Android also the same as Java's system.nanoTime(),
-/// which is what the V-sync timestamp is based on.
-/// \warning Do not use this time as a seed for simulations, animations or other logic.
-/// An animation, for instance, should not be updated based on the "real time" the
-/// animation code is executed. Instead, an animation should be updated based on the
-/// time it will be displayed. Using the "real time" will introduce intra-frame motion
-/// judder when the code is not executed at a consistent point in time every frame.
-/// In other words, for simulations, animations and other logic use the time returned
-/// by vrapi_GetPredictedDisplayTime().
-/// Can be called any time from any thread.
-extern double vrapi_GetTimeInSeconds() {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_GetTimeInSeconds");
-
-    double time = now_ms() / 1000.0;
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "Time: %f", time);
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_GetTimeInSeconds");
-
-    return time;
-}
-
-typedef enum ovrTrackingSpace_ {
-    VRAPI_TRACKING_SPACE_LOCAL = 0, // Eye level origin - controlled by system recentering
-    VRAPI_TRACKING_SPACE_LOCAL_FLOOR = 1, // Floor level origin - controlled by system recentering
-    VRAPI_TRACKING_SPACE_LOCAL_TILTED =
-        2, // Tilted pose for "bed mode" - controlled by system recentering
-    VRAPI_TRACKING_SPACE_STAGE = 3, // Floor level origin - controlled by Guardian setup
-        VRAPI_TRACKING_SPACE_LOCAL_FIXED_YAW = 7, // Position of local space, but yaw stays constant
-} ovrTrackingSpace;
-
-/// Returns the current tracking space
-extern ovrTrackingSpace vrapi_GetTrackingSpace(ovrMobile* ovr) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_GetTrackingSpace");
-    return VRAPI_TRACKING_SPACE_LOCAL_FLOOR;
-}
-
-/// The TrackingTransform API has been deprecated because it was superceded by the
-/// TrackingSpace API. The key difference in the TrackingSpace API is that LOCAL
-/// and LOCAL_FLOOR spaces are mutable, so user/system recentering is transparently
-/// applied without app intervention.
-//OVR_VRAPI_DEPRECATED(OVR_VRAPI_EXPORT ovrPosef vrapi_GetTrackingTransform(
-//    ovrMobile* ovr,
-//    ovrTrackingTransform whichTransform));
-
-char *version = "1.1.40.0-0-0 Nov  4 2020 16:13:28";
-// 1.1.40.0-0-0 Nov  4 2020 16:13:28
-
-/// Returns the version + compile time stamp as a string.
-/// Can be called any time from any thread.
-extern const char* vrapi_GetVersionString() {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_GetVersionString");
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "TODO: Find out what the string is supposed to return?");
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_GetVersionString");
-
-    return version;
-}
-
-/// Shut everything down for window destruction or when the activity is paused.
-/// The ovrMobile object is freed by this function.
-///
-/// Must be called from the same thread that called vrapi_EnterVrMode(). If the
-/// application did not explicitly pass in the Android window surface, then this
-/// thread *must* have the same OpenGL ES context that was current on the Android
-/// window surface before calling vrapi_EnterVrMode(). By calling this function,
-/// the time warp gives up ownership of the Android window surface, and on return,
-/// the context from the calling thread will be current again on the Android window
-/// surface.
-extern void vrapi_LeaveVrMode(ovrMobile* ovr) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_LeaveVrMode");
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_LeaveVrMode");
-}
-
-/// Returns pose of the requested space relative to the current space.
-/// The returned value is not affected by the current tracking transform.
-extern ovrPosef vrapi_LocateTrackingSpace(ovrMobile* ovr, ovrTrackingSpace target) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_LocateTrackingSpace");
-}
-
-typedef enum ovrEventType_ {
-    // No event. This is returned if no events are pending.
-    VRAPI_EVENT_NONE = 0,
-    // Events were lost due to event queue overflow.
-    VRAPI_EVENT_DATA_LOST = 1,
-    // The application's frames are visible to the user.
-    VRAPI_EVENT_VISIBILITY_GAINED = 2,
-    // The application's frames are no longer visible to the user.
-    VRAPI_EVENT_VISIBILITY_LOST = 3,
-    // The current activity is in the foreground and has input focus.
-    VRAPI_EVENT_FOCUS_GAINED = 4,
-    // The current activity is in the background (but possibly still visible) and has lost input
-    // focus.
-    VRAPI_EVENT_FOCUS_LOST = 5,
-            // The display refresh rate has changed
-    VRAPI_EVENT_DISPLAY_REFRESH_RATE_CHANGE = 11,
-} ovrEventType;
-
-typedef struct ovrEventHeader_ {
-    ovrEventType EventType;
-} ovrEventHeader;
-
-/// Returns VrApi state information to the application.
-/// The application should read from the VrApi event queue with regularity.
-///
-/// The caller must pass a pointer to memory that is at least the size of the largest event
-/// structure, VRAPI_LARGEST_EVENT_TYPE. On return, the structure is filled in with the current
-/// event's data. All event structures start with the ovrEventHeader, which contains the
-/// type of the event. Based on this type, the caller can cast the passed ovrEventHeader
-/// pointer to the appropriate event type.
-///
-/// Returns ovrSuccess if no error occured.
-/// If no events are pending the event header EventType will be VRAPI_EVENT_NONE.
-extern ovrResult vrapi_PollEvent(ovrEventHeader* event) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_PollEvent");
-    if (event) {
-        event->EventType = VRAPI_EVENT_NONE;
-    }
-    return ovrSuccess_EventUnavailable;
-}
-
-/// Can be called from any thread while in VR mode. Recenters the tracked remote to the current yaw
-/// of the headset. Input: ovr, device ID Output: None
-//OVR_VRAPI_DEPRECATED(
-//    OVR_VRAPI_EXPORT void vrapi_RecenterInputPose(ovrMobile* ovr, const ovrDeviceID deviceID));
-
-// vrapi_RecenterPose() is being deprecated because it is supported at the user
-// level via system interaction, and at the app level, the app is free to use
-// any means it likes to control the mapping of virtual space to physical space.
-//OVR_VRAPI_DEPRECATED(OVR_VRAPI_EXPORT void vrapi_RecenterPose(ovrMobile* ovr));
-
-/// Used to force Guardian System mesh visibility to true.  Forcing to false will set the Guardian
-/// System back to normal operation.
-extern ovrResult vrapi_RequestBoundaryVisible(ovrMobile* ovr, const bool visible) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_RequestBoundaryVisible");
-}
-
-/// Sets the color space actively being used by the client app.
-///
-/// This value does not have to follow the color space provided in ovr_GetHmdColorDesc. It should
-/// reflect the color space used in the final rendered frame the client has submitted to the SDK.
-/// If this function is never called, the session will keep using the default color space deemed
-/// appropriate by the runtime. See remarks in ovrColorSpace enum for more info on default behavior.
-///
-/// \return Returns an ovrResult indicating success or failure.
-extern ovrResult
-vrapi_SetClientColorDesc(ovrMobile* ovr, const ovrHmdColorDesc* colorDesc) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_SetClientColorDesc");
-}
-
-/// Set the CPU and GPU performance levels.
-///
-/// Increasing the levels increases performance at the cost of higher power consumption
-/// which likely leads to a greater chance of overheating.
-///
-/// Levels will be clamped to the expected range. Default clock levels are cpuLevel = 2, gpuLevel
-/// = 2.
-extern ovrResult
-vrapi_SetClockLevels(ovrMobile* ovr, const int32_t cpuLevel, const int32_t gpuLevel) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_SetClockLevels");
-
-    //TODO: Find out if levels are the same between APIs
-    int a = Pxr_SetPerformanceLevels(PXR_PERF_SETTINGS_CPU, cpuLevel);
-    int b = Pxr_SetPerformanceLevels(PXR_PERF_SETTINGS_GPU, gpuLevel);
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_SetClockLevels");
-
-    if(a == 0 && b == 0) {
+    uint64_t fovImage = 0;
+    uint32_t w = 0, h = 0;
+    if (Pxr_GetLayerFoveationImage(chain->layerId, chain->eye, &fovImage, &w, &h) == 0 && fovImage != 0) {
+        *image = (VkImage)(uintptr_t)fovImage;
+        *imageWidth = w;
+        *imageHeight = h;
         return ovrSuccess;
     }
-
-    return ovrError_InvalidParameter;
+    return ovrError_Unavailable;
 }
 
-/// Set the Display Refresh Rate.
-/// Returns ovrSuccess or an ovrError code.
-/// Returns 'ovrError_InvalidParameter' if requested refresh rate is not supported by the device.
-/// Returns 'ovrError_InvalidOperation' if the display refresh rate request was not allowed (such as
-/// when the device is in low power mode).
-extern ovrResult vrapi_SetDisplayRefreshRate(ovrMobile* ovr, const float refreshRate) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_SetDisplayRefreshRate");
-
-    ovrResult result;
-
-    int ret = Pxr_SetDisplayRefreshRate(refreshRate);
-    if(ret == 0) {
-        result = ovrSuccess;
-    }
-    else {
-        result = ovrError_NotInitialized;
-    }
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_SetDisplayRefreshRate");
-
-    return result;
-}
-
-typedef enum ovrExtraLatencyMode_ {
-    VRAPI_EXTRA_LATENCY_MODE_OFF = 0,
-    VRAPI_EXTRA_LATENCY_MODE_ON = 1,
-    VRAPI_EXTRA_LATENCY_MODE_DYNAMIC = 2
-} ovrExtraLatencyMode;
-
-/// If VRAPI_EXTRA_LATENCY_MODE_ON specified, adds an extra frame of latency for full GPU
-/// utilization. Default is VRAPI_EXTRA_LATENCY_MODE_OFF.
-///
-/// The latency mode specified will be applied on the next call to vrapi_SubmitFrame2().
-extern ovrResult
-vrapi_SetExtraLatencyMode(ovrMobile* ovr, const ovrExtraLatencyMode mode) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_SetExtraLatencyMode");
-}
-
-/// The buffer data for playing haptics
-typedef struct ovrHapticBuffer_ {
-    /// Start time of the buffer
-    double BufferTime;
-
-    /// Number of samples in the buffer;
-    uint32_t NumSamples;
-
-    // True if this is the end of the buffers being sent
-    bool Terminated;
-
-    uint8_t* HapticBuffer;
-} ovrHapticBuffer;
-
-/// Fills the haptic vibration buffer of a haptic device
-/// there should only be one call to vrapi_SetHapticVibrationSimple or
-/// vrapi_SetHapticVibrationBuffer per frame
-///  additional calls of either will return ovrError_InvalidOperation and have undefined behavior
-/// Input: ovr, deviceID, pointer to a hapticBuffer with filled in data.
-extern ovrResult vrapi_SetHapticVibrationBuffer(
-    ovrMobile* ovr,
-    const ovrDeviceID deviceID,
-    const ovrHapticBuffer* hapticBuffer) {
-
-    }
-
-/// Sets the vibration level of a haptic device.
-/// there should only be one call to vrapi_SetHapticVibrationSimple or
-/// vrapi_SetHapticVibrationBuffer per frame
-///  additional calls of either will return ovrError_InvalidOperation and have undefined behavior
-/// Input: ovr, deviceID, intensity: 0.0 - 1.0
-extern ovrResult
-vrapi_SetHapticVibrationSimple(ovrMobile* ovr, const ovrDeviceID deviceID, const float intensity) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_SetHapticVibrationSimple");
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "Vibrating device %d with intensity %f", deviceID, intensity);
-    
-    // TODO: Map DeviceIDs to Controller Left/Right
-
-    Pxr_SetControllerVibration(PXR_CONTROLLER_RIGHT, intensity, 20);
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_SetHapticVibrationSimple");
-}
-
-/// Identifies a VR-related application thread.
-typedef enum ovrPerfThreadType_ {
-    VRAPI_PERF_THREAD_TYPE_MAIN = 0,
-    VRAPI_PERF_THREAD_TYPE_RENDERER = 1,
-} ovrPerfThreadType;
-
-/// Specify which app threads should be given higher scheduling priority.
-extern ovrResult
-vrapi_SetPerfThread(ovrMobile* ovr, const ovrPerfThreadType type, const uint32_t threadId) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_SetPerfThread");
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "Application requests threadId %d (type = %d) to have higher priority", threadId, type);
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "NOT IMPLEMENTED YET!");
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_SetPerfThread");
-
-    return ovrSuccess;
-}
-
-/// Returns a VrApi property.
-/// These functions can be called any time from any thread once the VrApi is initialized.
-extern void
-vrapi_SetPropertyInt(const ovrJava* java, const ovrProperty propType, const int intVal) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_SetPropertyInt");
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "%d = %d", propType, intVal);
-
-    switch(propType) {
-        case VRAPI_FOVEATION_LEVEL:
-            __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "Unhandled VRAPI_FOVEATION_LEVEL");
-            break;
-
-        case VRAPI_EAT_NATIVE_GAMEPAD_EVENTS:
-            __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "Unhandled VRAPI_EAT_NATIVE_GAMEPAD_EVENTS");
-            break;
-
-        case VRAPI_ACTIVE_INPUT_DEVICE_ID:
-            __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "Unhandled VRAPI_ACTIVE_INPUT_DEVICE_ID");
-            break;
-
-        case VRAPI_DEVICE_EMULATION_MODE:
-            __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "Unhandled VRAPI_DEVICE_EMULATION_MODE");
-            break;
-
-        case VRAPI_DYNAMIC_FOVEATION_ENABLED:
-            __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "Unhandled VRAPI_DYNAMIC_FOVEATION_ENABLED");
-            break;
-
-        default:
-            __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "Unhandled UKNOWN PROP (%d)", intVal);
-    }
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_SetPropertyInt");
-}
-
-extern void
-vrapi_SetPropertyFloat(const ovrJava* java, const ovrProperty propType, const float floatVal) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_SetPropertyFloat");
+extern jobject vrapi_GetTextureSwapChainAndroidSurface(ovrTextureSwapChain* chain) {
+    if (!chain || !chain->inUse || !chain->isAndroidSurface) return NULL;
+    return chain->androidSurface;
 }
 
 extern ovrResult vrapi_SetTextureSwapChainSamplerState(
     ovrTextureSwapChain* chain,
     const ovrTextureSamplerState* samplerState) {
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_SetTextureSwapChainSamplerState");
-    }
-
-/// Set the tracking space. There are currently two options:
-///   * VRAPI_TRACKING_SPACE_LOCAL (default)
-///         The local tracking space's origin is at the nominal head position
-///         with +y up, and -z forward. This space is volatile and will change
-///         when system recentering occurs.
-///   * VRAPI_TRACKING_SPACE_LOCAL_FLOOR
-///         The local floor tracking space is the same as the local tracking
-///         space, except its origin is translated down to the floor. The local
-///         floor space differs from the local space only in its y translation.
-///         This space is volatile and will change when system recentering occurs.
-extern ovrResult vrapi_SetTrackingSpace(ovrMobile* ovr, ovrTrackingSpace whichSpace) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_SetTrackingSpace");
-
-    int pico_mode = 0;
-
-    switch(whichSpace) {
-        case VRAPI_TRACKING_SPACE_LOCAL:
-            pico_mode = PXR_EYE_LEVEL;
-            break;
-
-        case VRAPI_TRACKING_SPACE_LOCAL_FLOOR:
-            pico_mode = PXR_FLOOR_LEVEL;
-            break;
-
-        case VRAPI_TRACKING_SPACE_LOCAL_TILTED:
-            pico_mode = PXR_FLOOR_LEVEL; // Pico supports tilted/bed mode, but the enum currently does not reflect that?
-            break;
-
-        case VRAPI_TRACKING_SPACE_STAGE:
-            pico_mode = PXR_STAGE_LEVEL;
-            break;
-
-        case VRAPI_TRACKING_SPACE_LOCAL_FIXED_YAW:
-        default:
-            __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "trackingSpace %d not supportedl,using PXR_EYE_LEVEL/VRAPI_TRACKING_SPACE_LOCAL", VRAPI_TRACKING_SPACE_LOCAL_FIXED_YAW);
-            pico_mode = PXR_EYE_LEVEL;
-            break;
-    }
-
-    int ret = Pxr_SetTrackingOrigin(pico_mode);
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "Tracking Space = %d", whichSpace);
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_SetTrackingSpace");
-
-    if (ret == 0) {
-        return ovrSuccess;
-    }
-
-    return ovrError_InvalidParameter;
+    if (!chain || !samplerState) return ovrError_InvalidParameter;
+    return ovrSuccess;
 }
 
-// Sets the transform used to convert between tracking coordinates and a canonical
-/// application-defined space.
-/// Only the yaw component of the orientation is used.
-//OVR_VRAPI_DEPRECATED(
-//    OVR_VRAPI_EXPORT void vrapi_SetTrackingTransform(ovrMobile* ovr, ovrPosef pose));
-
-//OVR_VRAPI_DEPRECATED(OVR_VRAPI_EXPORT void vrapi_ShowFatalError(
-//    const ovrJava* java,
-//    const char* title,
-//    const char* message,
-//    const char* fileName,
-//    const unsigned int lineNumber));
-
-typedef enum ovrSystemUIType_ {
-    VRAPI_SYS_UI_CONFIRM_QUIT_MENU = 1, // Display the 'Confirm Quit' Menu.
-    } ovrSystemUIType;
-
-/// Display a specific System UI.
-extern bool vrapi_ShowSystemUI(const ovrJava* java, const ovrSystemUIType type) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_ShowSystemUI");
+extern ovrMobile* vrapi_EnterVrMode(const ovrModeParms* parms) {
+    if (parms) {
+        g_mobile.java = parms->Java;
+    }
+    int ret = Pxr_BeginXr();
+    VRAPI_LOGI("vrapi_EnterVrMode -> %d", ret);
+    if (ret != 0 && !Pxr_IsRunning()) {
+        return NULL;
+    }
+    g_mobile.active = true;
+    g_frame_begun = false;
+    enqueue_event(VRAPI_EVENT_VISIBILITY_GAINED);
+    enqueue_event(VRAPI_EVENT_FOCUS_GAINED);
+    return &g_mobile;
 }
 
-/// Shuts down the API on application exit.
-/// This is typically called from onDestroy() or shortly thereafter.
-/// Can be called from any thread.
-extern void vrapi_Shutdown() {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "vrapi_Shutdown");
+extern void vrapi_LeaveVrMode(ovrMobile* ovr) {
+    VRAPI_LOGI("vrapi_LeaveVrMode");
+    if (ovr && ovr->active) {
+        if (g_frame_begun) {
+            Pxr_EndFrame();
+            g_frame_begun = false;
+        }
+        Pxr_EndXr();
+        ovr->active = false;
+    }
+    enqueue_event(VRAPI_EVENT_FOCUS_LOST);
+    enqueue_event(VRAPI_EVENT_VISIBILITY_LOST);
 }
 
-/// \deprecated The vrapi_SubmitFrame2 path with flexible layer types should be used instead.
-//OVR_VRAPI_DEPRECATED(
-//    OVR_VRAPI_EXPORT void vrapi_SubmitFrame(ovrMobile* ovr, const ovrFrameParms* parms));
+extern ovrResult vrapi_WaitFrame(ovrMobile* ovr, uint64_t frameIndex) {
+    (void)ovr;
+    (void)frameIndex;
+    Pxr_GetPredictedDisplayTime(&g_predicted_display_time_ms);
+    return ovrSuccess;
+}
 
+extern ovrResult vrapi_BeginFrame(ovrMobile* ovr, uint64_t frameIndex) {
+    (void)ovr;
+    (void)frameIndex;
+    if (!g_frame_begun) {
+        int ret = Pxr_BeginFrame();
+        if (ret == 0) {
+            g_frame_begun = true;
+        }
+    }
+    return ovrSuccess;
+}
 
-enum { ovrMaxLayerCount = 16 };
+extern ovrResult vrapi_SubmitFrame2(ovrMobile* ovr, const ovrSubmitFrameDescription2* frameDescription) {
+    (void)ovr;
+    if (!frameDescription) {
+        return ovrError_InvalidParameter;
+    }
 
-/// A layer type.
-typedef enum ovrLayerType2_ {
-    VRAPI_LAYER_TYPE_PROJECTION2 = 1,
-        VRAPI_LAYER_TYPE_CYLINDER2 = 3,
-    VRAPI_LAYER_TYPE_CUBE2 = 4,
-    VRAPI_LAYER_TYPE_EQUIRECT2 = 5,
-    VRAPI_LAYER_TYPE_LOADING_ICON2 = 6,
-    VRAPI_LAYER_TYPE_FISHEYE2 = 7,
-        VRAPI_LAYER_TYPE_EQUIRECT3 = 10,
-    } ovrLayerType2;
+    if (!g_frame_begun) {
+        Pxr_BeginFrame();
+        g_frame_begun = true;
+    }
 
+    int last_ret = 0;
+    for (uint32_t i = 0; i < frameDescription->LayerCount; ++i) {
+        const ovrLayerHeader2* hdr = frameDescription->Layers ? frameDescription->Layers[i] : NULL;
+        if (!hdr) continue;
 
-/// A 4D vector.
-typedef struct ovrVector4f_ {
-    float x, y, z, w;
-} ovrVector4f;
+        if (hdr->Type == VRAPI_LAYER_TYPE_PROJECTION2) {
+            const ovrLayerProjection2* proj = (const ovrLayerProjection2*)hdr;
+            const ovrTextureSwapChain* sc0 = proj->Textures[0].ColorSwapChain;
+            int layerId = (sc0 && sc0->inUse) ? sc0->layerId : 0;
+            int imageIndex = proj->Textures[0].SwapChainIndex;
+            int nextIdx = 0;
+            if (Pxr_GetLayerNextImageIndex(layerId, &nextIdx) == 0 && imageIndex < 0) {
+                imageIndex = nextIdx;
+            }
 
-/// Selects an operation for alpha blending two images.
-typedef enum ovrFrameLayerBlend_ {
-    VRAPI_FRAME_LAYER_BLEND_ZERO = 0,
-    VRAPI_FRAME_LAYER_BLEND_ONE = 1,
-    VRAPI_FRAME_LAYER_BLEND_SRC_ALPHA = 2,
-        VRAPI_FRAME_LAYER_BLEND_ONE_MINUS_SRC_ALPHA = 5
-} ovrFrameLayerBlend;
+            PxrLayerProjection pxrProj;
+            memset(&pxrProj, 0, sizeof(pxrProj));
+            pxrProj.header.layerId = layerId;
+            pxrProj.header.layerFlags = PXR_LAYER_FLAG_USE_EXTERNAL_HEAD_POSE | PXR_LAYER_FLAG_USE_EXTERNAL_IMAGE_INDEX;
+            pxrProj.header.colorScale[0] = (hdr->ColorScale.x > 0.0f) ? hdr->ColorScale.x : 1.0f;
+            pxrProj.header.colorScale[1] = (hdr->ColorScale.y > 0.0f) ? hdr->ColorScale.y : 1.0f;
+            pxrProj.header.colorScale[2] = (hdr->ColorScale.z > 0.0f) ? hdr->ColorScale.z : 1.0f;
+            pxrProj.header.colorScale[3] = (hdr->ColorScale.w > 0.0f) ? hdr->ColorScale.w : 1.0f;
+            pxrProj.header.sensorFrameIndex = g_last_sensor_frame_index;
+            pxrProj.header.imageIndex = (imageIndex >= 0) ? imageIndex : 0;
 
-/// Properties shared by any type of layer.
-typedef struct ovrLayerHeader2_ {
-    ovrLayerType2 Type;
-    /// Combination of ovrFrameLayerFlags flags.
-    uint32_t Flags;
+            float qw = proj->HeadPose.Pose.Orientation.w;
+            float qx = proj->HeadPose.Pose.Orientation.x;
+            float qy = proj->HeadPose.Pose.Orientation.y;
+            float qz = proj->HeadPose.Pose.Orientation.z;
+            if ((qx * qx + qy * qy + qz * qz + qw * qw) < 1e-6f) {
+                qw = 1.0f;
+            }
+            pxrProj.header.headPose.orientation.x = qx;
+            pxrProj.header.headPose.orientation.y = qy;
+            pxrProj.header.headPose.orientation.z = qz;
+            pxrProj.header.headPose.orientation.w = qw;
+            pxrProj.header.headPose.position.x = proj->HeadPose.Pose.Position.x;
+            pxrProj.header.headPose.position.y = proj->HeadPose.Pose.Position.y;
+            pxrProj.header.headPose.position.z = proj->HeadPose.Pose.Position.z;
 
-    ovrVector4f ColorScale;
-    ovrFrameLayerBlend SrcBlend;
-    ovrFrameLayerBlend DstBlend;
-        /// \unused parameter.
-    void* Reserved;
-} ovrLayerHeader2;
+            last_ret = Pxr_SubmitLayer((const PxrLayerHeader*)&pxrProj);
+        }
+    }
 
-
-/// A rectangle with 2D size and position.
-typedef struct ovrRectf_ {
-    float x;
-    float y;
-    float width;
-    float height;
-} ovrRectf;
-
-/// The user's eye (left or right) that can see a layer.
-typedef enum ovrFrameLayerEye_ {
-    VRAPI_FRAME_LAYER_EYE_LEFT = 0,
-    VRAPI_FRAME_LAYER_EYE_RIGHT = 1,
-    VRAPI_FRAME_LAYER_EYE_MAX = 2
-} ovrFrameLayerEye;
-
-/// ovrLayerProjection2 provides support for a typical world view layer.
-/// \note Any layer textures that are dynamic must be triple buffered.
-typedef struct ovrLayerProjection2_ {
-    /// Header.Type must be VRAPI_LAYER_TYPE_PROJECTION2.
-    ovrLayerHeader2 Header;
-    OVR_VRAPI_PADDING_32_BIT(4)
-
-    ovrRigidBodyPosef HeadPose;
-
-    struct {
-        ovrTextureSwapChain* ColorSwapChain;
-        int SwapChainIndex;
-        ovrMatrix4f TexCoordsFromTanAngles;
-        ovrRectf TextureRect;
-    } Textures[VRAPI_FRAME_LAYER_EYE_MAX];
-} ovrLayerProjection2;
-
-typedef struct ovrLayerCylinder2_ {
-    /// Header.Type must be VRAPI_LAYER_TYPE_CYLINDER2.
-    ovrLayerHeader2 Header;
-    OVR_VRAPI_PADDING_32_BIT(4)
-
-    ovrRigidBodyPosef HeadPose;
-
-    struct {
-        /// Texture type used to create the swapchain must be a 2D target (VRAPI_TEXTURE_TYPE_2D_*).
-        ovrTextureSwapChain* ColorSwapChain;
-        int SwapChainIndex;
-        ovrMatrix4f TexCoordsFromTanAngles;
-        ovrRectf TextureRect;
-        /// \note textureMatrix is set up like the following:
-        /// sx,  0, tx, 0
-        /// 0,  sy, ty, 0
-        ///	0,   0,  1, 0
-        ///	0,   0,  0, 1
-        /// since we do not need z coord for mapping to 2d texture.
-        ovrMatrix4f TextureMatrix;
-    } Textures[VRAPI_FRAME_LAYER_EYE_MAX];
-} ovrLayerCylinder2;
-
-typedef struct ovrLayerCube2_ {
-    /// Header.Type must be VRAPI_LAYER_TYPE_CUBE2.
-    ovrLayerHeader2 Header;
-    OVR_VRAPI_PADDING_32_BIT(4)
-
-    ovrRigidBodyPosef HeadPose;
-    ovrMatrix4f TexCoordsFromTanAngles;
-
-    ovrVector3f Offset;
-
-    struct {
-        /// Texture type used to create the swapchain must be a cube target
-        /// (VRAPI_TEXTURE_TYPE_CUBE).
-        ovrTextureSwapChain* ColorSwapChain;
-        int SwapChainIndex;
-    } Textures[VRAPI_FRAME_LAYER_EYE_MAX];
-#ifdef __i386__
-    uint32_t Padding;
-#endif
-} ovrLayerCube2;
-
-typedef struct ovrLayerEquirect2_ {
-    /// Header.Type must be VRAPI_LAYER_TYPE_EQUIRECT2.
-    ovrLayerHeader2 Header;
-    OVR_VRAPI_PADDING_32_BIT(4)
-
-    ovrRigidBodyPosef HeadPose;
-    ovrMatrix4f TexCoordsFromTanAngles;
-
-    struct {
-        /// Texture type used to create the swapchain must be a 2D target (VRAPI_TEXTURE_TYPE_2D_*).
-        ovrTextureSwapChain* ColorSwapChain;
-        int SwapChainIndex;
-        ovrRectf TextureRect;
-        /// \note textureMatrix is set up like the following:
-        ///	sx,  0, tx, 0
-        ///	0,  sy, ty, 0
-        ///	0,   0,  1, 0
-        ///	0,   0,  0, 1
-        /// since we do not need z coord for mapping to 2d texture.
-        ovrMatrix4f TextureMatrix;
-    } Textures[VRAPI_FRAME_LAYER_EYE_MAX];
-} ovrLayerEquirect2;
-
-typedef struct ovrLayerEquirect3_ {
-    /// Header.Type must be VRAPI_LAYER_TYPE_EQUIRECT3.
-    ovrLayerHeader2 Header;
-    OVR_VRAPI_PADDING_32_BIT(4)
-
-    ovrRigidBodyPosef HeadPose;
-
-    struct {
-        /// Texture type used to create the swapchain must be a 2D target (VRAPI_TEXTURE_TYPE_2D_*).
-        ovrTextureSwapChain* ColorSwapChain;
-        int SwapChainIndex;
-        ovrMatrix4f TexCoordsFromTanAngles;
-        ovrRectf TextureRect;
-        /// \note textureMatrix is set up like the following:
-        ///	sx,  0, tx, 0
-        ///	0,  sy, ty, 0
-        ///	0,   0,  1, 0
-        ///	0,   0,  0, 1
-        /// since we do not need z coord for mapping to 2d texture.
-        ovrMatrix4f TextureMatrix;
-    } Textures[VRAPI_FRAME_LAYER_EYE_MAX];
-} ovrLayerEquirect3;
-
-/// ovrLayerLoadingIcon2 provides support for a monoscopic spinning layer.
-///
-typedef struct ovrLayerLoadingIcon2_ {
-    /// Header.Type must be VRAPI_LAYER_TYPE_LOADING_ICON2.
-    ovrLayerHeader2 Header;
-
-    float SpinSpeed; //< radians per second
-    float SpinScale;
-
-    /// Only monoscopic texture supported for spinning layer.
-    ovrTextureSwapChain* ColorSwapChain;
-    int SwapChainIndex;
-} ovrLayerLoadingIcon2;
-
-typedef struct ovrLayerFishEye2_ {
-    /// Header.Type must be VRAPI_LAYER_TYPE_FISHEYE2.
-    ovrLayerHeader2 Header;
-    OVR_VRAPI_PADDING_32_BIT(4)
-
-    ovrRigidBodyPosef HeadPose;
-
-    struct {
-        ovrTextureSwapChain* ColorSwapChain;
-        int SwapChainIndex;
-        ovrMatrix4f LensFromTanAngles; //< transforms a tanAngle ray into lens space
-        ovrRectf TextureRect; //< packed stereo images will need to clamp at the mid border
-        ovrMatrix4f TextureMatrix; //< transform from a -1 to 1 ideal fisheye to the texture
-        ovrVector4f Distortion; //< Not currently used.
-    } Textures[VRAPI_FRAME_LAYER_EYE_MAX];
-} ovrLayerFishEye2;
-
-/// Union that combines ovrLayer types in a way that allows them
-/// to be used in a polymorphic way.
-typedef union ovrLayer_Union2_ {
-    ovrLayerHeader2 Header;
-    ovrLayerProjection2 Projection;
-        ovrLayerCylinder2 Cylinder;
-    ovrLayerCube2 Cube;
-    ovrLayerEquirect2 Equirect;
-    ovrLayerEquirect3 Equirect3;
-    ovrLayerLoadingIcon2 LoadingIcon;
-    ovrLayerFishEye2 FishEye;
-    } ovrLayer_Union2;
-
-/// Parameters for frame submission.
-typedef struct ovrSubmitFrameDescription2_ {
-    /// Combination of ovrFrameFlags flags.
-    uint32_t Flags;
-    uint32_t SwapInterval;
-    uint64_t FrameIndex;
-    double DisplayTime;
-            /// \unused parameter.
-        unsigned char Pad[8];
-            uint32_t LayerCount;
-    const ovrLayerHeader2* const* Layers;
-} ovrSubmitFrameDescription2;
-
-/// vrapi_SubmitFrame2 takes a frameDescription describing per-frame information such as:
-/// a flexible list of layers which should be drawn this frame and a frame index.
-extern ovrResult
-vrapi_SubmitFrame2(ovrMobile* ovr, const ovrSubmitFrameDescription2* frameDescription) {
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_SubmitFrame2");
-
-    PxrLayerHeader head;
-    head.layerId = 0;
-
-    int ret = Pxr_SubmitLayer(&head);
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "NOT IMPLEMENTED YET!");
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "ret = %d", ret);
-
-    __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_SubmitFrame2");
-
-    // TODO: Remove either this or submitlayer
     Pxr_EndFrame();
-
-    if (ret == 0) {
-        return ovrSuccess;
-    }
-
-    return ovrError_InvalidParameter;
+    g_frame_begun = false;
+    return (last_ret == 0) ? ovrSuccess : ovrError_InvalidParameter;
 }
 
+extern double vrapi_GetTimeInSeconds(void) {
+    return now_seconds();
+}
 
-/// Tests collision/proximity of a 3D point against the Guardian System Boundary and returns whether
-/// or not a given point is inside or outside of the boundary.  If a more detailed set of boundary
-/// trigger information is requested a ovrBoundaryTriggerResult may be passed in.  However null may
-/// also be passed in to just return whether a point is inside the boundary or not.
-/*
+extern double vrapi_GetPredictedDisplayTime(ovrMobile* ovr, long long frameIndex) {
+    (void)ovr;
+    (void)frameIndex;
+    double ms = 0.0;
+    if (Pxr_GetPredictedDisplayTime(&ms) == 0 && ms > 0.0) {
+        g_predicted_display_time_ms = ms;
+    }
+    return now_seconds() + (g_predicted_display_time_ms * 1e-3);
+}
 
-typedef struct PxrBoundaryTriggerInfo_ {
-	bool                  isTriggering;
-    float                 closestDistance;
-	PxrVector3f           closestPoint;
-	PxrVector3f           closestPointNormal;
-	bool                  valid;
-}PxrBoundaryTriggerInfo;
+extern ovrTracking2 vrapi_GetPredictedTracking2(ovrMobile* ovr, double absTimeInSeconds) {
+    (void)ovr;
+    double nowSec = now_seconds();
+    double predictMs = (absTimeInSeconds > nowSec) ? ((absTimeInSeconds - nowSec) * 1000.0) : g_predicted_display_time_ms;
+    if (predictMs < 0.0) predictMs = 0.0;
+    if (predictMs > 100.0) predictMs = g_predicted_display_time_ms;
 
-*/
+    PxrPosef eyePoses[2];
+    memset(eyePoses, 0, sizeof(eyePoses));
+    eyePoses[0].orientation.w = 1.0f;
+    eyePoses[1].orientation.w = 1.0f;
 
-PxrBoundaryTriggerInfo btinfo;
+    PxrSensorState sensorState;
+    memset(&sensorState, 0, sizeof(sensorState));
+    sensorState.pose.orientation.w = 1.0f;
+
+    int sensorFrameIndex = g_last_sensor_frame_index;
+    int ret = Pxr_GetPredictedMainSensorStateWithEyePose(
+        predictMs, &sensorState, &sensorFrameIndex, 2, eyePoses);
+    if (ret == 0) {
+        g_last_sensor_frame_index = sensorFrameIndex;
+    }
+
+    ovrTracking2 out;
+    memset(&out, 0, sizeof(out));
+    out.Status = VRAPI_TRACKING_STATUS_ORIENTATION_TRACKED |
+                 VRAPI_TRACKING_STATUS_POSITION_TRACKED |
+                 VRAPI_TRACKING_STATUS_ORIENTATION_VALID |
+                 VRAPI_TRACKING_STATUS_POSITION_VALID |
+                 VRAPI_TRACKING_STATUS_HMD_CONNECTED;
+
+    out.HeadPose.Pose.Orientation.x = sensorState.pose.orientation.x;
+    out.HeadPose.Pose.Orientation.y = sensorState.pose.orientation.y;
+    out.HeadPose.Pose.Orientation.z = sensorState.pose.orientation.z;
+    out.HeadPose.Pose.Orientation.w =
+        (sensorState.pose.orientation.x == 0.0f && sensorState.pose.orientation.y == 0.0f &&
+         sensorState.pose.orientation.z == 0.0f && sensorState.pose.orientation.w == 0.0f)
+            ? 1.0f
+            : sensorState.pose.orientation.w;
+    out.HeadPose.Pose.Position.x = sensorState.pose.position.x;
+    out.HeadPose.Pose.Position.y = sensorState.pose.position.y;
+    out.HeadPose.Pose.Position.z = sensorState.pose.position.z;
+
+    out.HeadPose.AngularVelocity.x = sensorState.angularVelocity.x;
+    out.HeadPose.AngularVelocity.y = sensorState.angularVelocity.y;
+    out.HeadPose.AngularVelocity.z = sensorState.angularVelocity.z;
+    out.HeadPose.LinearVelocity.x = sensorState.linearVelocity.x;
+    out.HeadPose.LinearVelocity.y = sensorState.linearVelocity.y;
+    out.HeadPose.LinearVelocity.z = sensorState.linearVelocity.z;
+    out.HeadPose.AngularAcceleration.x = sensorState.angularAcceleration.x;
+    out.HeadPose.AngularAcceleration.y = sensorState.angularAcceleration.y;
+    out.HeadPose.AngularAcceleration.z = sensorState.angularAcceleration.z;
+    out.HeadPose.LinearAcceleration.x = sensorState.linearAcceleration.x;
+    out.HeadPose.LinearAcceleration.y = sensorState.linearAcceleration.y;
+    out.HeadPose.LinearAcceleration.z = sensorState.linearAcceleration.z;
+    out.HeadPose.TimeInSeconds = (absTimeInSeconds > 0.0) ? absTimeInSeconds : nowSec;
+    out.HeadPose.PredictionInSeconds = predictMs * 1e-3;
+
+    out.Eye[0].ProjectionMatrix = build_eye_projection(PXR_EYE_LEFT);
+    out.Eye[1].ProjectionMatrix = build_eye_projection(PXR_EYE_RIGHT);
+    out.Eye[0].ViewMatrix = view_matrix_from_pxr_pose(&eyePoses[0]);
+    out.Eye[1].ViewMatrix = view_matrix_from_pxr_pose(&eyePoses[1]);
+    return out;
+}
+
+extern ovrTracking vrapi_GetPredictedTracking(ovrMobile* ovr, double absTimeInSeconds) {
+    ovrTracking2 t2 = vrapi_GetPredictedTracking2(ovr, absTimeInSeconds);
+    ovrTracking t;
+    memset(&t, 0, sizeof(t));
+    t.Status = t2.Status;
+    t.HeadPose = t2.HeadPose;
+    return t;
+}
+
+extern ovrResult vrapi_EnumerateInputDevices(
+    ovrMobile* ovr,
+    const uint32_t index,
+    ovrInputCapabilityHeader* capsHeader) {
+    (void)ovr;
+    if (!capsHeader) return ovrError_InvalidParameter;
+    if (index >= 2) return ovrError_NoDevice;
+
+    capsHeader->Type = ovrControllerType_TrackedRemote;
+    capsHeader->DeviceID = (index == 0) ? OVR_DEVICE_ID_LEFT_HAND : OVR_DEVICE_ID_RIGHT_HAND;
+    return ovrSuccess;
+}
+
+extern ovrResult vrapi_GetInputDeviceCapabilities(ovrMobile* ovr, ovrInputCapabilityHeader* capsHeader) {
+    (void)ovr;
+    if (!capsHeader) return ovrError_InvalidParameter;
+    if (capsHeader->Type != ovrControllerType_TrackedRemote) {
+        return ovrError_UnsupportedDeviceType;
+    }
+    if (capsHeader->DeviceID != OVR_DEVICE_ID_LEFT_HAND &&
+        capsHeader->DeviceID != OVR_DEVICE_ID_RIGHT_HAND) {
+        return ovrError_NoDevice;
+    }
+
+    const bool isLeft = (capsHeader->DeviceID == OVR_DEVICE_ID_LEFT_HAND);
+    ovrInputTrackedRemoteCapabilities* caps = (ovrInputTrackedRemoteCapabilities*)capsHeader;
+    uint32_t savedId = capsHeader->DeviceID;
+    memset(caps, 0, sizeof(*caps));
+    caps->Header.Type = ovrControllerType_TrackedRemote;
+    caps->Header.DeviceID = savedId;
+
+    caps->ControllerCapabilities =
+        ovrControllerCap_HasOrientationTracking |
+        ovrControllerCap_HasPositionTracking |
+        ovrControllerCap_ModelOculusTouch |
+        ovrControllerCap_HasAnalogIndexTrigger |
+        ovrControllerCap_HasAnalogGripTrigger |
+        ovrControllerCap_HasSimpleHapticVibration |
+        ovrControllerCap_HasBufferedHapticVibration |
+        ovrControllerCap_HasJoystick |
+        (isLeft ? ovrControllerCap_LeftHand : ovrControllerCap_RightHand);
+
+    caps->ButtonCapabilities =
+        ovrButton_Trigger |
+        ovrButton_GripTrigger |
+        ovrButton_Joystick |
+        (isLeft ? (ovrButton_X | ovrButton_Y | ovrButton_LThumb | ovrButton_Enter)
+                : (ovrButton_A | ovrButton_B | ovrButton_RThumb));
+
+    caps->TouchCapabilities =
+        ovrTouch_Joystick |
+        ovrTouch_IndexTrigger |
+        ovrTouch_ThumbUp |
+        ovrTouch_IndexPointing |
+        (isLeft ? (ovrTouch_X | ovrTouch_Y | ovrTouch_LThumbRest)
+                : (ovrTouch_A | ovrTouch_B | ovrTouch_ThumbRest));
+
+    caps->HapticSamplesMax = 256;
+    caps->HapticSampleDurationMS = 2;
+    return ovrSuccess;
+}
+
+extern ovrResult vrapi_GetCurrentInputState(
+    ovrMobile* ovr,
+    const ovrDeviceID deviceID,
+    ovrInputStateHeader* inputState) {
+    (void)ovr;
+    if (!inputState) return ovrError_InvalidParameter;
+    if (inputState->ControllerType != ovrControllerType_TrackedRemote) {
+        return ovrError_UnsupportedDeviceType;
+    }
+    if (deviceID != OVR_DEVICE_ID_LEFT_HAND && deviceID != OVR_DEVICE_ID_RIGHT_HAND) {
+        return ovrError_DeviceUnavailable;
+    }
+
+    const uint32_t pxrHand = (deviceID == OVR_DEVICE_ID_LEFT_HAND)
+        ? PXR_CONTROLLER_LEFT
+        : PXR_CONTROLLER_RIGHT;
+
+    PxrControllerInputState pxrState;
+    memset(&pxrState, 0, sizeof(pxrState));
+    if (Pxr_GetControllerInputState(pxrHand, &pxrState) != 0) {
+        return ovrError_DeviceUnavailable;
+    }
+
+    ovrInputStateTrackedRemote* out = (ovrInputStateTrackedRemote*)inputState;
+    memset(out, 0, sizeof(*out));
+    out->Header.ControllerType = ovrControllerType_TrackedRemote;
+    out->Header.TimeInSeconds = now_seconds();
+
+    out->IndexTrigger = normalize_trigger_axis(pxrState.triggerValue);
+    out->GripTrigger = normalize_trigger_axis(pxrState.gripValue || pxrState.sideValue
+        ? (pxrState.gripValue > 0.0f ? pxrState.gripValue : (float)pxrState.sideValue)
+        : 0.0f);
+    out->Joystick.x = normalize_stick_axis(pxrState.Joystick.x);
+    out->Joystick.y = normalize_stick_axis(pxrState.Joystick.y);
+    out->JoystickNoDeadZone = out->Joystick;
+    out->BatteryPercentRemaining = (uint8_t)clampf_range((float)(pxrState.batteryValue * 20), 20.0f, 100.0f);
+    out->RecenterCount = (uint8_t)(g_recenter_count & 0xFFu);
+
+    const bool isLeft = (deviceID == OVR_DEVICE_ID_LEFT_HAND);
+    uint32_t buttons = 0;
+    uint32_t touches = 0;
+
+    if (out->IndexTrigger > 0.55f) buttons |= ovrButton_Trigger;
+    if (out->GripTrigger > 0.55f || pxrState.sideValue != 0) buttons |= ovrButton_GripTrigger;
+    if (pxrState.touchpadValue != 0) {
+        buttons |= ovrButton_Joystick | (isLeft ? ovrButton_LThumb : ovrButton_RThumb);
+    }
+    if (pxrState.AXValue != 0) buttons |= isLeft ? ovrButton_X : ovrButton_A;
+    if (pxrState.BYValue != 0) buttons |= isLeft ? ovrButton_Y : ovrButton_B;
+    if (pxrState.backValue != 0 || (isLeft && pxrState.homeValue != 0)) {
+        buttons |= ovrButton_Enter;
+    }
+
+    if (pxrState.AXTouchValue != 0) touches |= isLeft ? ovrTouch_X : ovrTouch_A;
+    if (pxrState.BYTouchValue != 0) touches |= isLeft ? ovrTouch_Y : ovrTouch_B;
+    if (pxrState.rockerTouchValue != 0) touches |= ovrTouch_Joystick;
+    if (pxrState.triggerTouchValue != 0) touches |= ovrTouch_IndexTrigger;
+    if (pxrState.thumbrestTouchValue != 0) touches |= isLeft ? ovrTouch_LThumbRest : ovrTouch_ThumbRest;
+    if (pxrState.triggerTouchValue == 0 && out->IndexTrigger < 0.1f) {
+        touches |= ovrTouch_IndexPointing;
+    }
+    if (pxrState.AXTouchValue == 0 && pxrState.BYTouchValue == 0 &&
+        pxrState.rockerTouchValue == 0 && pxrState.thumbrestTouchValue == 0) {
+        touches |= ovrTouch_ThumbUp;
+    }
+
+    out->Buttons = buttons;
+    out->Touches = touches;
+    return ovrSuccess;
+}
+
+extern ovrResult vrapi_GetInputTrackingState(
+    ovrMobile* ovr,
+    const ovrDeviceID deviceID,
+    const double absTimeInSeconds,
+    ovrTracking* tracking) {
+    (void)ovr;
+    if (!tracking) return ovrError_InvalidParameter;
+    if (deviceID != OVR_DEVICE_ID_LEFT_HAND && deviceID != OVR_DEVICE_ID_RIGHT_HAND) {
+        return ovrError_DeviceUnavailable;
+    }
+
+    const uint32_t pxrHand = (deviceID == OVR_DEVICE_ID_LEFT_HAND)
+        ? PXR_CONTROLLER_LEFT
+        : PXR_CONTROLLER_RIGHT;
+
+    double nowSec = now_seconds();
+    double predictMs = (absTimeInSeconds > nowSec) ? ((absTimeInSeconds - nowSec) * 1000.0) : g_predicted_display_time_ms;
+    if (predictMs < 0.0) predictMs = 0.0;
+    if (predictMs > 100.0) predictMs = g_predicted_display_time_ms;
+
+    PxrControllerTracking ctrl;
+    memset(&ctrl, 0, sizeof(ctrl));
+    ctrl.localControllerPose.pose.orientation.w = 1.0f;
+
+    if (Pxr_GetControllerTrackingState(pxrHand, predictMs, NULL, &ctrl) != 0) {
+        return ovrError_DeviceUnavailable;
+    }
+
+    const PxrSensorState* s = &ctrl.localControllerPose;
+    memset(tracking, 0, sizeof(*tracking));
+    tracking->Status = VRAPI_TRACKING_STATUS_ORIENTATION_TRACKED |
+                       VRAPI_TRACKING_STATUS_POSITION_TRACKED |
+                       VRAPI_TRACKING_STATUS_ORIENTATION_VALID |
+                       VRAPI_TRACKING_STATUS_POSITION_VALID |
+                       VRAPI_TRACKING_STATUS_HMD_CONNECTED;
+
+    tracking->HeadPose.Pose.Orientation.x = s->pose.orientation.x;
+    tracking->HeadPose.Pose.Orientation.y = s->pose.orientation.y;
+    tracking->HeadPose.Pose.Orientation.z = s->pose.orientation.z;
+    tracking->HeadPose.Pose.Orientation.w =
+        (s->pose.orientation.x == 0.0f && s->pose.orientation.y == 0.0f &&
+         s->pose.orientation.z == 0.0f && s->pose.orientation.w == 0.0f)
+            ? 1.0f
+            : s->pose.orientation.w;
+    tracking->HeadPose.Pose.Position.x = s->pose.position.x;
+    tracking->HeadPose.Pose.Position.y = s->pose.position.y;
+    tracking->HeadPose.Pose.Position.z = s->pose.position.z;
+
+    tracking->HeadPose.AngularVelocity.x = s->angularVelocity.x;
+    tracking->HeadPose.AngularVelocity.y = s->angularVelocity.y;
+    tracking->HeadPose.AngularVelocity.z = s->angularVelocity.z;
+    tracking->HeadPose.LinearVelocity.x = s->linearVelocity.x;
+    tracking->HeadPose.LinearVelocity.y = s->linearVelocity.y;
+    tracking->HeadPose.LinearVelocity.z = s->linearVelocity.z;
+    tracking->HeadPose.AngularAcceleration.x = s->angularAcceleration.x;
+    tracking->HeadPose.AngularAcceleration.y = s->angularAcceleration.y;
+    tracking->HeadPose.AngularAcceleration.z = s->angularAcceleration.z;
+    tracking->HeadPose.LinearAcceleration.x = s->linearAcceleration.x;
+    tracking->HeadPose.LinearAcceleration.y = s->linearAcceleration.y;
+    tracking->HeadPose.LinearAcceleration.z = s->linearAcceleration.z;
+    tracking->HeadPose.TimeInSeconds = (absTimeInSeconds > 0.0) ? absTimeInSeconds : nowSec;
+    tracking->HeadPose.PredictionInSeconds = predictMs * 1e-3;
+    return ovrSuccess;
+}
+
+extern ovrResult vrapi_SetHapticVibrationSimple(
+    ovrMobile* ovr,
+    const ovrDeviceID deviceID,
+    const float intensity) {
+    (void)ovr;
+    if (deviceID != OVR_DEVICE_ID_LEFT_HAND && deviceID != OVR_DEVICE_ID_RIGHT_HAND) {
+        return ovrError_InvalidParameter;
+    }
+    uint32_t hand = (deviceID == OVR_DEVICE_ID_LEFT_HAND) ? PXR_CONTROLLER_LEFT : PXR_CONTROLLER_RIGHT;
+    float clamped = clampf_range(intensity, 0.0f, 1.0f);
+    int durationMs = (clamped > 0.001f) ? 20 : 0;
+    int ret = Pxr_SetControllerVibration(hand, clamped, durationMs);
+    return (ret == 0) ? ovrSuccess : ovrError_InvalidOperation;
+}
+
+extern ovrResult vrapi_SetHapticVibrationBuffer(
+    ovrMobile* ovr,
+    const ovrDeviceID deviceID,
+    const ovrHapticBuffer* hapticBuffer) {
+    (void)ovr;
+    if (!hapticBuffer || (deviceID != OVR_DEVICE_ID_LEFT_HAND && deviceID != OVR_DEVICE_ID_RIGHT_HAND)) {
+        return ovrError_InvalidParameter;
+    }
+    uint32_t hand = (deviceID == OVR_DEVICE_ID_LEFT_HAND) ? PXR_CONTROLLER_LEFT : PXR_CONTROLLER_RIGHT;
+    float avg = 0.0f;
+    if (hapticBuffer->HapticBuffer && hapticBuffer->NumSamples > 0) {
+        uint32_t sum = 0;
+        for (uint32_t i = 0; i < hapticBuffer->NumSamples; ++i) {
+            sum += hapticBuffer->HapticBuffer[i];
+        }
+        avg = (float)sum / ((float)hapticBuffer->NumSamples * 255.0f);
+    }
+    int durationMs = (int)(hapticBuffer->NumSamples * 2u);
+    if (durationMs > 200) durationMs = 200;
+    int ret = Pxr_SetControllerVibration(hand, clampf_range(avg, 0.0f, 1.0f), durationMs);
+    return (ret == 0) ? ovrSuccess : ovrError_InvalidOperation;
+}
+
+extern ovrResult vrapi_GetHandMesh(ovrMobile* ovr, const ovrHandedness handedness, ovrHandMeshHeader* header) {
+    (void)ovr; (void)handedness; (void)header;
+    return ovrError_Unavailable;
+}
+
+extern ovrResult vrapi_GetHandPose(
+    ovrMobile* ovr,
+    const ovrDeviceID deviceID,
+    const double absTimeInSeconds,
+    ovrHandPoseHeader* header) {
+    (void)ovr; (void)deviceID; (void)absTimeInSeconds; (void)header;
+    return ovrError_Unavailable;
+}
+
+extern ovrResult vrapi_GetHandSkeleton(
+    ovrMobile* ovr,
+    const ovrHandedness handedness,
+    ovrHandSkeletonHeader* header) {
+    (void)ovr; (void)handedness; (void)header;
+    return ovrError_Unavailable;
+}
+
+extern ovrResult vrapi_GetBoundaryGeometry(
+    ovrMobile* ovr,
+    const uint32_t pointsCountInput,
+    uint32_t* pointsCountOutput,
+    ovrVector3f* points) {
+    (void)ovr;
+    if (!pointsCountOutput) return ovrError_InvalidParameter;
+    *pointsCountOutput = 0;
+    int ret = Pxr_GetBoundaryGeometry(true, pointsCountInput, pointsCountOutput, (PxrVector3f*)points);
+    if (ret != 0) return ovrSuccess_BoundaryInvalid;
+    return ovrSuccess;
+}
+
+extern ovrResult vrapi_GetBoundaryOrientedBoundingBox(ovrMobile* ovr, ovrPosef* pose, ovrVector3f* scale) {
+    (void)ovr;
+    if (pose) *pose = pose_identity();
+    if (scale) {
+        PxrVector3f dim;
+        memset(&dim, 0, sizeof(dim));
+        if (Pxr_GetBoundaryDimensions(true, &dim) == 0 && (dim.x > 0.0f || dim.z > 0.0f)) {
+            scale->x = dim.x * 0.5f;
+            scale->y = (dim.y > 0.0f) ? (dim.y * 0.5f) : 1.5f;
+            scale->z = dim.z * 0.5f;
+            return ovrSuccess;
+        }
+        scale->x = 1.5f;
+        scale->y = 1.5f;
+        scale->z = 1.5f;
+    }
+    return Pxr_GetBoundaryConfigured() ? ovrSuccess : ovrSuccess_BoundaryInvalid;
+}
+
+extern ovrResult vrapi_GetBoundaryTriggerState(
+    ovrMobile* ovr,
+    const ovrTrackedDeviceTypeId deviceId,
+    ovrBoundaryTriggerResult* result) {
+    (void)ovr;
+    if (!result) return ovrError_InvalidParameter;
+    memset(result, 0, sizeof(*result));
+
+    PxrBoundaryTestNode node = PXR_BOUNDARY_TEST_NODE_HEAD;
+    if (deviceId == VRAPI_TRACKED_DEVICE_HAND_LEFT) node = PXR_BOUNDARY_TEST_NODE_LEFT_HAND;
+    else if (deviceId == VRAPI_TRACKED_DEVICE_HAND_RIGHT) node = PXR_BOUNDARY_TEST_NODE_RIGHT_HAND;
+
+    PxrBoundaryTriggerInfo info;
+    memset(&info, 0, sizeof(info));
+    if (Pxr_TestNodeIsInBoundary(node, true, &info) == 0 && info.valid) {
+        result->ClosestPoint.x = info.closestPoint.x;
+        result->ClosestPoint.y = info.closestPoint.y;
+        result->ClosestPoint.z = info.closestPoint.z;
+        result->ClosestPointNormal.x = info.closestPointNormal.x;
+        result->ClosestPointNormal.y = info.closestPointNormal.y;
+        result->ClosestPointNormal.z = info.closestPointNormal.z;
+        result->ClosestDistance = info.closestDistance;
+        result->IsTriggering = info.isTriggering;
+        return ovrSuccess;
+    }
+    return ovrSuccess_BoundaryInvalid;
+}
+
+extern ovrResult vrapi_GetBoundaryVisible(ovrMobile* ovr, bool* visible) {
+    (void)ovr;
+    if (!visible) return ovrError_InvalidParameter;
+    *visible = Pxr_GetBoundaryVisible();
+    return ovrSuccess;
+}
+
+extern ovrResult vrapi_RequestBoundaryVisible(ovrMobile* ovr, const bool visible) {
+    (void)ovr;
+    return (Pxr_SetBoundaryVisible(visible) == 0) ? ovrSuccess : ovrSuccess_BoundaryInvalid;
+}
 
 extern ovrResult vrapi_TestPointIsInBoundary(
     ovrMobile* ovr,
     const ovrVector3f point,
     bool* pointInsideBoundary,
     ovrBoundaryTriggerResult* result) {
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "+vrapi_TextPointIsInBoundary");
+    (void)ovr;
+    if (!pointInsideBoundary) return ovrError_InvalidParameter;
+    *pointInsideBoundary = true;
 
-        *pointInsideBoundary = false;
-        PxrVector3f _point;
-        _point.x = point.x;
-        _point.y = point.y;
-        _point.z = point.z;
+    PxrVector3f p = {point.x, point.y, point.z};
+    PxrBoundaryTriggerInfo info;
+    memset(&info, 0, sizeof(info));
+    int ret = Pxr_TestPointIsInBoundary(&p, true, &info);
+    if (result) {
+        memset(result, 0, sizeof(*result));
+        if (ret == 0 && info.valid) {
+            result->ClosestPoint.x = info.closestPoint.x;
+            result->ClosestPoint.y = info.closestPoint.y;
+            result->ClosestPoint.z = info.closestPoint.z;
+            result->ClosestPointNormal.x = info.closestPointNormal.x;
+            result->ClosestPointNormal.y = info.closestPointNormal.y;
+            result->ClosestPointNormal.z = info.closestPointNormal.z;
+            result->ClosestDistance = info.closestDistance;
+            result->IsTriggering = info.isTriggering;
+        }
+    }
+    if (ret == 0 && info.valid) {
+        *pointInsideBoundary = (info.closestDistance >= 0.0f);
+        return ovrSuccess;
+    }
+    return ovrSuccess_BoundaryInvalid;
+}
 
-        int ret = Pxr_TestPointIsInBoundary(&_point, true, &btinfo);
+extern ovrHmdColorDesc vrapi_GetHmdColorDesc(ovrMobile* ovr) {
+    (void)ovr;
+    ovrHmdColorDesc desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.ColorSpace = VRAPI_COLORSPACE_QUEST;
+    return desc;
+}
 
-        __android_log_print(ANDROID_LOG_DEBUG, "piccolo", "-vrapi_TextPointIsInBoundary");
+extern ovrResult vrapi_SetClientColorDesc(ovrMobile* ovr, const ovrHmdColorDesc* colorDesc) {
+    (void)ovr;
+    if (!colorDesc) return ovrError_InvalidParameter;
+    PxrColorSpace cs = (colorDesc->ColorSpace == VRAPI_COLORSPACE_REC_709)
+        ? PXR_COLOR_SPACE_SRGB
+        : PXR_COLOR_SPACE_LINEAR;
+    Pxr_SetColorSpace(cs);
+    return ovrSuccess;
+}
 
-        if (ret == 0) {
-            *pointInsideBoundary = true;
+extern bool vrapi_GetPropertyInt(const ovrJava* java, const ovrProperty propType, int* intVal) {
+    (void)java;
+    if (!intVal) return false;
+    switch (propType) {
+        case VRAPI_FOVEATION_LEVEL:
+            *intVal = g_foveation_level;
+            return true;
+        case VRAPI_DYNAMIC_FOVEATION_ENABLED:
+            *intVal = g_dynamic_foveation;
+            return true;
+        case VRAPI_EAT_NATIVE_GAMEPAD_EVENTS:
+            *intVal = g_eat_gamepad_events;
+            return true;
+        case VRAPI_ACTIVE_INPUT_DEVICE_ID: {
+            uint32_t mainHand = PXR_CONTROLLER_RIGHT;
+            if (Pxr_GetControllerMainInputHandle(&mainHand) == 0 && mainHand == PXR_CONTROLLER_LEFT) {
+                *intVal = (int)OVR_DEVICE_ID_LEFT_HAND;
+            } else {
+                *intVal = (int)OVR_DEVICE_ID_RIGHT_HAND;
+            }
+            return true;
+        }
+        case VRAPI_DEVICE_EMULATION_MODE:
+            *intVal = 0;
+            return true;
+        default:
+            *intVal = 0;
+            return false;
+    }
+}
+
+extern void vrapi_SetPropertyInt(const ovrJava* java, const ovrProperty propType, const int intVal) {
+    (void)java;
+    switch (propType) {
+        case VRAPI_FOVEATION_LEVEL: {
+            g_foveation_level = intVal;
+            PxrFoveationLevel lvl = PXR_FOVEATION_LEVEL_NONE;
+            if (intVal == 1) lvl = PXR_FOVEATION_LEVEL_LOW;
+            else if (intVal == 2) lvl = PXR_FOVEATION_LEVEL_MID;
+            else if (intVal == 3) lvl = PXR_FOVEATION_LEVEL_HIGH;
+            else if (intVal >= 4) lvl = PXR_FOVEATION_LEVEL_TOP_HIGH;
+            Pxr_SetFoveationLevel(lvl);
+            break;
+        }
+        case VRAPI_DYNAMIC_FOVEATION_ENABLED:
+            g_dynamic_foveation = intVal;
+            break;
+        case VRAPI_EAT_NATIVE_GAMEPAD_EVENTS:
+            g_eat_gamepad_events = intVal;
+            break;
+        default:
+            break;
+    }
+}
+
+extern void vrapi_SetPropertyFloat(const ovrJava* java, const ovrProperty propType, const float floatVal) {
+    (void)java; (void)propType; (void)floatVal;
+}
+
+extern int vrapi_GetSystemPropertyInt(const ovrJava* java, const ovrSystemProperty propType) {
+    (void)java;
+    switch (propType) {
+        case VRAPI_SYS_PROP_DEVICE_TYPE:
+            return VRAPI_DEVICE_TYPE_OCULUSQUEST2;
+        case VRAPI_SYS_PROP_MAX_FULLSPEED_FRAMEBUFFER_SAMPLES:
+            return 4;
+        case VRAPI_SYS_PROP_DISPLAY_PIXELS_WIDE:
+            return 3664;
+        case VRAPI_SYS_PROP_DISPLAY_PIXELS_HIGH:
+            return 1920;
+        case VRAPI_SYS_PROP_DISPLAY_REFRESH_RATE: {
+            float refreshRate = 72.0f;
+            Pxr_GetDisplayRefreshRate(&refreshRate);
+            return (refreshRate > 0.0f) ? (int)refreshRate : 72;
+        }
+        case VRAPI_SYS_PROP_SUGGESTED_EYE_TEXTURE_WIDTH: {
+            uint32_t maxW = 0, maxH = 0, recW = 1832, recH = 1920;
+            Pxr_GetConfigViewsInfos(&maxW, &maxH, &recW, &recH);
+            return (recW > 0) ? (int)recW : 1832;
+        }
+        case VRAPI_SYS_PROP_SUGGESTED_EYE_TEXTURE_HEIGHT: {
+            uint32_t maxW = 0, maxH = 0, recW = 1832, recH = 1920;
+            Pxr_GetConfigViewsInfos(&maxW, &maxH, &recW, &recH);
+            return (recH > 0) ? (int)recH : 1920;
+        }
+        case VRAPI_SYS_PROP_SUGGESTED_EYE_FOV_DEGREES_X:
+        case VRAPI_SYS_PROP_SUGGESTED_EYE_FOV_DEGREES_Y:
+            return 95;
+        case VRAPI_SYS_PROP_DOMINANT_HAND:
+            return VRAPI_HAND_RIGHT;
+        case VRAPI_SYS_PROP_HAS_ORIENTATION_TRACKING:
+        case VRAPI_SYS_PROP_HAS_POSITION_TRACKING:
+            return 1;
+        case VRAPI_SYS_PROP_NUM_SUPPORTED_DISPLAY_REFRESH_RATES:
+            return 2;
+        case VRAPI_SYS_PROP_NUM_SUPPORTED_SWAPCHAIN_FORMATS:
+            return 4;
+        case VRAPI_SYS_PROP_FOVEATION_AVAILABLE:
+            return Pxr_GetFeatureSupported(PXR_FEATURE_FOVEATION) ? 1 : 0;
+        default:
+            return 0;
+    }
+}
+
+extern float vrapi_GetSystemPropertyFloat(const ovrJava* java, const ovrSystemProperty propType) {
+    switch (propType) {
+        case VRAPI_SYS_PROP_DISPLAY_REFRESH_RATE: {
+            float refreshRate = 72.0f;
+            Pxr_GetDisplayRefreshRate(&refreshRate);
+            return (refreshRate > 0.0f) ? refreshRate : 72.0f;
+        }
+        case VRAPI_SYS_PROP_SUGGESTED_EYE_FOV_DEGREES_X:
+        case VRAPI_SYS_PROP_SUGGESTED_EYE_FOV_DEGREES_Y:
+            return 95.0f;
+        default:
+            return (float)vrapi_GetSystemPropertyInt(java, propType);
+    }
+}
+
+extern int vrapi_GetSystemPropertyFloatArray(
+    const ovrJava* java,
+    const ovrSystemProperty propType,
+    float* values,
+    int numArrayValues) {
+    (void)java;
+    if (propType == VRAPI_SYS_PROP_SUPPORTED_DISPLAY_REFRESH_RATES) {
+        if (values && numArrayValues >= 1) values[0] = 72.0f;
+        if (values && numArrayValues >= 2) values[1] = 90.0f;
+        return (numArrayValues < 2 && values) ? numArrayValues : 2;
+    }
+    return 0;
+}
+
+extern int vrapi_GetSystemPropertyInt64Array(
+    const ovrJava* java,
+    const ovrSystemProperty propType,
+    int64_t* values,
+    int numArrayValues) {
+    (void)java;
+    if (propType == VRAPI_SYS_PROP_SUPPORTED_SWAPCHAIN_FORMATS) {
+        const int64_t glFmts[4] = {0x8058, 0x8C43, 0x881A, 0x88F0};
+        const int64_t vkFmts[4] = {37, 43, 44, 50};
+        const int64_t* src = g_is_vulkan ? vkFmts : glFmts;
+        int n = (numArrayValues < 4 && values) ? numArrayValues : 4;
+        if (values && n > 0) {
+            for (int i = 0; i < n; ++i) values[i] = src[i];
+        }
+        return n;
+    }
+    return 0;
+}
+
+extern const char* vrapi_GetSystemPropertyString(const ovrJava* java, const ovrSystemProperty propType) {
+    (void)java;
+    (void)propType;
+    return "";
+}
+
+extern int vrapi_GetSystemStatusInt(const ovrJava* java, const ovrSystemStatus statusType) {
+    (void)java;
+    switch (statusType) {
+        case VRAPI_SYS_STATUS_MOUNTED:
+            return 1;
+        case VRAPI_SYS_STATUS_THROTTLED:
+            return 0;
+        case VRAPI_SYS_STATUS_APP_FRAMES_PER_SECOND:
+            return vrapi_GetSystemPropertyInt(java, VRAPI_SYS_PROP_DISPLAY_REFRESH_RATE);
+        case VRAPI_SYS_STATUS_RECENTER_COUNT:
+        case VRAPI_SYS_STATUS_USER_RECENTER_COUNT:
+            return (int)g_recenter_count;
+        case VRAPI_SYS_STATUS_FRONT_BUFFER_SRGB:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+extern float vrapi_GetSystemStatusFloat(const ovrJava* java, const ovrSystemStatus statusType) {
+    switch (statusType) {
+        case VRAPI_SYS_STATUS_RENDER_LATENCY_MILLISECONDS:
+        case VRAPI_SYS_STATUS_TIMEWARP_LATENCY_MILLISECONDS:
+        case VRAPI_SYS_STATUS_SCANOUT_LATENCY_MILLISECONDS:
+            return 11.1f;
+        case VRAPI_SYS_STATUS_APP_FRAMES_PER_SECOND:
+            return vrapi_GetSystemPropertyFloat(java, VRAPI_SYS_PROP_DISPLAY_REFRESH_RATE);
+        default:
+            return (float)vrapi_GetSystemStatusInt(java, statusType);
+    }
+}
+
+extern ovrTrackingSpace vrapi_GetTrackingSpace(ovrMobile* ovr) {
+    (void)ovr;
+    return g_tracking_space;
+}
+
+extern ovrResult vrapi_SetTrackingSpace(ovrMobile* ovr, ovrTrackingSpace whichSpace) {
+    (void)ovr;
+    PxrTrackingOrigin pico_mode = PXR_FLOOR_LEVEL;
+    switch (whichSpace) {
+        case VRAPI_TRACKING_SPACE_LOCAL:
+        case VRAPI_TRACKING_SPACE_LOCAL_FIXED_YAW:
+            pico_mode = PXR_EYE_LEVEL;
+            break;
+        case VRAPI_TRACKING_SPACE_LOCAL_FLOOR:
+        case VRAPI_TRACKING_SPACE_LOCAL_TILTED:
+            pico_mode = PXR_FLOOR_LEVEL;
+            break;
+        case VRAPI_TRACKING_SPACE_STAGE:
+            pico_mode = PXR_STAGE_LEVEL;
+            break;
+        default:
+            pico_mode = PXR_FLOOR_LEVEL;
+            break;
+    }
+    int ret = Pxr_SetTrackingOrigin(pico_mode);
+    if (ret == 0) {
+        g_tracking_space = whichSpace;
+        return ovrSuccess;
+    }
+    return ovrError_InvalidParameter;
+}
+
+extern ovrPosef vrapi_LocateTrackingSpace(ovrMobile* ovr, ovrTrackingSpace target) {
+    (void)ovr;
+    (void)target;
+    return pose_identity();
+}
+
+extern const char* vrapi_GetVersionString(void) {
+    return kVrApiVersionString;
+}
+
+extern ovrResult vrapi_PollEvent(ovrEventHeader* event) {
+    if (!event) return ovrError_InvalidParameter;
+
+    if (g_event_head != g_event_tail) {
+        event->EventType = g_event_queue[g_event_head];
+        g_event_head = (g_event_head + 1) % MAX_PENDING_EVENTS;
+        return ovrSuccess;
+    }
+
+    int count = 0;
+    PxrEventDataBuffer* pxrEvents = NULL;
+    if (Pxr_PollEvent(1, &count, &pxrEvents) && count > 0 && pxrEvents != NULL) {
+        if (pxrEvents->type == PXR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
+            const PxrEventDataSessionStateChanged* sc = (const PxrEventDataSessionStateChanged*)pxrEvents;
+            if (sc->state == PXR_SESSION_STATE_FOCUSED) {
+                event->EventType = VRAPI_EVENT_FOCUS_GAINED;
+                return ovrSuccess;
+            } else if (sc->state == PXR_SESSION_STATE_VISIBLE) {
+                event->EventType = VRAPI_EVENT_VISIBILITY_GAINED;
+                return ovrSuccess;
+            } else if (sc->state == PXR_SESSION_STATE_STOPPING) {
+                event->EventType = VRAPI_EVENT_FOCUS_LOST;
+                return ovrSuccess;
+            }
+        } else if (pxrEvents->type == PXR_TYPE_EVENT_DATA_REFRESH_RATE_CHANGED) {
+            const PxrEventDataRefreshRateChanged* rc = (const PxrEventDataRefreshRateChanged*)pxrEvents;
+            ovrEventDisplayRefreshRateChange* out = (ovrEventDisplayRefreshRateChange*)event;
+            out->EventHeader.EventType = VRAPI_EVENT_DISPLAY_REFRESH_RATE_CHANGE;
+            out->fromDisplayRefreshRate = rc->refrashRate;
+            out->toDisplayRefreshRate = rc->refrashRate;
             return ovrSuccess;
         }
-
-        return ovrError_Unavailable;
     }
+
+    event->EventType = VRAPI_EVENT_NONE;
+    return ovrSuccess_EventUnavailable;
+}
+
+extern ovrResult vrapi_SetClockLevels(ovrMobile* ovr, const int32_t cpuLevel, const int32_t gpuLevel) {
+    (void)ovr;
+    int a = Pxr_SetPerformanceLevels(PXR_PERF_SETTINGS_CPU, cpuLevel);
+    int b = Pxr_SetPerformanceLevels(PXR_PERF_SETTINGS_GPU, gpuLevel);
+    return (a == 0 && b == 0) ? ovrSuccess : ovrSuccess;
+}
+
+extern ovrResult vrapi_SetDisplayRefreshRate(ovrMobile* ovr, const float refreshRate) {
+    (void)ovr;
+    int ret = Pxr_SetDisplayRefreshRate(refreshRate);
+    return (ret == 0) ? ovrSuccess : ovrError_InvalidParameter;
+}
+
+extern ovrResult vrapi_SetExtraLatencyMode(ovrMobile* ovr, const ovrExtraLatencyMode mode) {
+    (void)ovr;
+    Pxr_SetExtraLatencyMode((int)mode);
+    return ovrSuccess;
+}
+
+extern ovrResult vrapi_SetPerfThread(ovrMobile* ovr, const ovrPerfThreadType type, const uint32_t threadId) {
+    (void)ovr;
+    (void)type;
+    if (threadId > 0) {
+        setpriority(PRIO_PROCESS, (id_t)threadId, -8);
+    }
+    return ovrSuccess;
+}
+
+extern bool vrapi_ShowSystemUI(const ovrJava* java, const ovrSystemUIType type) {
+    (void)java;
+    (void)type;
+    return false;
+}

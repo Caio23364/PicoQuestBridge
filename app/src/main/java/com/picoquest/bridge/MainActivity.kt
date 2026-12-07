@@ -4,19 +4,20 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.*
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Apps
-import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.picoquest.bridge.data.AppEntry
 import com.picoquest.bridge.data.PackageConfig
 import com.picoquest.bridge.data.RootBridge
 import com.picoquest.bridge.data.SystemStatus
 import com.picoquest.bridge.ui.PicoHaptics
+import com.picoquest.bridge.ui.components.PicoIcons
 import com.picoquest.bridge.ui.screens.AppListScreen
 import com.picoquest.bridge.ui.screens.DiagnosticsScreen
 import com.picoquest.bridge.ui.screens.GameConfigSheet
@@ -29,18 +30,14 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             PicoQuestBridgeTheme {
-                PicoQuestBridgeApp(
-                    onLaunchPackage = { pkg ->
-                        packageManager.getLaunchIntentForPackage(pkg)?.let { startActivity(it) }
-                    }
-                )
+                PicoQuestBridgeApp()
             }
         }
     }
 }
 
 @Composable
-fun PicoQuestBridgeApp(onLaunchPackage: (String) -> Unit) {
+fun PicoQuestBridgeApp() {
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -57,15 +54,15 @@ fun PicoQuestBridgeApp(onLaunchPackage: (String) -> Unit) {
     LaunchedEffect(Unit) {
         isLoading = true
         RootBridge.syncLibDir(context)
-        val loadedConfigs = RootBridge.loadConfigs()
+        val loadedConfigs = RootBridge.loadConfigs(context)
         configs = loadedConfigs
         RootBridge.syncXposedPrefs(context, loadedConfigs)
         fileLogEnabled = RootBridge.isFileLogEnabled()
         bridgeEnabled = RootBridge.isBridgeEnabled()
         RootBridge.syncSettingsMirror(context, loadedConfigs, bridgeEnabled, fileLogEnabled)
         apps = RootBridge.loadInstalledApps(context, loadedConfigs)
-        systemStatus = RootBridge.getSystemStatus()
-        logs = RootBridge.readLogs()
+        systemStatus = RootBridge.getSystemStatus(context)
+        logs = RootBridge.readLogs(exportSnapshot = false)
         RootBridge.appendLocalLog(
             context,
             "INFO",
@@ -74,10 +71,21 @@ fun PicoQuestBridgeApp(onLaunchPackage: (String) -> Unit) {
         isLoading = false
     }
 
-    LaunchedEffect(selectedTab) {
-        while (selectedTab == 1) {
-            logs = RootBridge.readLogs()
-            delay(2000)
+    LaunchedEffect(selectedTab, context) {
+        if (selectedTab != 1) return@LaunchedEffect
+        val owner = context as? LifecycleOwner
+        if (owner != null) {
+            owner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                while (true) {
+                    logs = RootBridge.readLogs(exportSnapshot = false)
+                    delay(2500L)
+                }
+            }
+        } else {
+            while (selectedTab == 1) {
+                logs = RootBridge.readLogs(exportSnapshot = false)
+                delay(2500L)
+            }
         }
     }
 
@@ -120,7 +128,7 @@ fun PicoQuestBridgeApp(onLaunchPackage: (String) -> Unit) {
                 NavigationBarItem(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
-                    icon = { Icon(Icons.Default.Apps, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    icon = { Icon(PicoIcons.Apps, contentDescription = null, modifier = Modifier.size(18.dp)) },
                     label = { Text("Apps", style = MaterialTheme.typography.labelSmall) }
                 )
                 NavigationBarItem(
@@ -128,12 +136,12 @@ fun PicoQuestBridgeApp(onLaunchPackage: (String) -> Unit) {
                     onClick = {
                         selectedTab = 1
                         scope.launch {
-                            systemStatus = RootBridge.getSystemStatus()
+                            systemStatus = RootBridge.getSystemStatus(context)
                             fileLogEnabled = RootBridge.isFileLogEnabled()
-                            logs = RootBridge.readLogs()
+                            logs = RootBridge.readLogs(exportSnapshot = false)
                         }
                     },
-                    icon = { Icon(Icons.Default.BugReport, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    icon = { Icon(PicoIcons.BugReport, contentDescription = null, modifier = Modifier.size(18.dp)) },
                     label = { Text("Debug", style = MaterialTheme.typography.labelSmall) }
                 )
             }
@@ -153,11 +161,9 @@ fun PicoQuestBridgeApp(onLaunchPackage: (String) -> Unit) {
                             if (!RootBridge.setBridgeEnabled(context, enabled)) {
                                 bridgeEnabled = !enabled
                             } else if (!enabled) {
-                                configs.filterValues { it.enabled }.keys.forEach { pkg ->
-                                    RootBridge.forceStopPackage(pkg)
-                                }
+                                RootBridge.forceStopPackages(configs.filterValues { it.enabled }.keys)
                             }
-                            logs = RootBridge.readLogs()
+                            logs = RootBridge.readLogs(exportSnapshot = false)
                         }
                     },
                     onToggleApp = { app, enabled ->
@@ -184,7 +190,6 @@ fun PicoQuestBridgeApp(onLaunchPackage: (String) -> Unit) {
                     onLaunchApp = { app ->
                         PicoHaptics.click()
                         scope.launch {
-                            RootBridge.saveConfigs(context, configs)
                             RootBridge.launchQuestApp(
                                 context,
                                 app.packageName,
@@ -204,15 +209,15 @@ fun PicoQuestBridgeApp(onLaunchPackage: (String) -> Unit) {
                             RootBridge.setFileLogEnabled(context, enabled)
                             if (enabled) {
                                 RootBridge.appendLocalLog(context, "INFO", "Local .txt logging ENABLED")
-                                logs = RootBridge.readLogs()
+                                logs = RootBridge.readLogs(exportSnapshot = true)
                             }
                         }
                     },
                     onRefresh = {
                         scope.launch {
-                            systemStatus = RootBridge.getSystemStatus()
+                            systemStatus = RootBridge.getSystemStatus(context)
                             fileLogEnabled = RootBridge.isFileLogEnabled()
-                            logs = RootBridge.readLogs()
+                            logs = RootBridge.readLogs(exportSnapshot = fileLogEnabled)
                         }
                     },
                     onClearLogs = {

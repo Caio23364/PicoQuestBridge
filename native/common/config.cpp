@@ -2,6 +2,7 @@
 
 #include <cctype>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 
@@ -27,27 +28,80 @@ std::string read_first_available() {
     return read_file(p.c_str());
 }
 
+// Advances past a quoted JSON string starting at open_quote_idx ('"'), returning index of closing '"'.
+size_t skip_json_string(const std::string& s, size_t open_quote_idx) {
+    for (size_t i = open_quote_idx + 1; i < s.size(); ++i) {
+        if (s[i] == '\\') {
+            ++i;
+            continue;
+        }
+        if (s[i] == '"') return i;
+    }
+    return std::string::npos;
+}
+
+// Finds the matching '}' for an object starting at brace_start ('{'), ignoring braces inside strings.
+size_t find_matching_brace(const std::string& s, size_t brace_start) {
+    if (brace_start >= s.size() || s[brace_start] != '{') return std::string::npos;
+    int depth = 0;
+    for (size_t i = brace_start; i < s.size(); ++i) {
+        char c = s[i];
+        if (c == '"') {
+            size_t end_q = skip_json_string(s, i);
+            if (end_q == std::string::npos) return std::string::npos;
+            i = end_q;
+        } else if (c == '{') {
+            ++depth;
+        } else if (c == '}') {
+            --depth;
+            if (depth == 0) return i;
+        }
+    }
+    return std::string::npos;
+}
+
+// Finds the value start position (first non-space after ':') for a direct depth-1 property of an object block.
+size_t find_direct_field_value(const std::string& obj, const char* key) {
+    if (obj.size() < 2 || obj[0] != '{' || !key) return std::string::npos;
+    const size_t key_len = std::strlen(key);
+    int depth = 0;
+    for (size_t i = 0; i < obj.size(); ++i) {
+        char c = obj[i];
+        if (c == '"') {
+            size_t end_q = skip_json_string(obj, i);
+            if (end_q == std::string::npos) return std::string::npos;
+            if (depth == 1 && (end_q - i - 1) == key_len &&
+                obj.compare(i + 1, key_len, key) == 0) {
+                size_t p = end_q + 1;
+                while (p < obj.size() && std::isspace(static_cast<unsigned char>(obj[p]))) ++p;
+                if (p < obj.size() && obj[p] == ':') {
+                    ++p;
+                    while (p < obj.size() && std::isspace(static_cast<unsigned char>(obj[p]))) ++p;
+                    return p < obj.size() ? p : std::string::npos;
+                }
+            }
+            i = end_q;
+        } else if (c == '{' || c == '[') {
+            ++depth;
+        } else if (c == '}' || c == ']') {
+            --depth;
+            if (depth <= 0) break;
+        }
+    }
+    return std::string::npos;
+}
+
 bool extract_bool(const std::string& block, const char* key, bool def_val) {
-    std::string pattern = std::string("\"") + key + "\"";
-    auto pos = block.find(pattern);
+    size_t pos = find_direct_field_value(block, key);
     if (pos == std::string::npos) return def_val;
-    pos = block.find(':', pos + pattern.size());
-    if (pos == std::string::npos) return def_val;
-    ++pos;
-    while (pos < block.size() && std::isspace(static_cast<unsigned char>(block[pos]))) ++pos;
     if (block.compare(pos, 4, "true") == 0) return true;
     if (block.compare(pos, 5, "false") == 0) return false;
     return def_val;
 }
 
 int extract_int(const std::string& block, const char* key, int def_val) {
-    std::string pattern = std::string("\"") + key + "\"";
-    auto pos = block.find(pattern);
+    size_t pos = find_direct_field_value(block, key);
     if (pos == std::string::npos) return def_val;
-    pos = block.find(':', pos + pattern.size());
-    if (pos == std::string::npos) return def_val;
-    ++pos;
-    while (pos < block.size() && std::isspace(static_cast<unsigned char>(block[pos]))) ++pos;
     char* end = nullptr;
     long val = std::strtol(block.c_str() + pos, &end, 10);
     if (end == block.c_str() + pos) return def_val;
@@ -55,13 +109,8 @@ int extract_int(const std::string& block, const char* key, int def_val) {
 }
 
 float extract_float(const std::string& block, const char* key, float def_val) {
-    std::string pattern = std::string("\"") + key + "\"";
-    auto pos = block.find(pattern);
+    size_t pos = find_direct_field_value(block, key);
     if (pos == std::string::npos) return def_val;
-    pos = block.find(':', pos + pattern.size());
-    if (pos == std::string::npos) return def_val;
-    ++pos;
-    while (pos < block.size() && std::isspace(static_cast<unsigned char>(block[pos]))) ++pos;
     char* end = nullptr;
     float val = std::strtof(block.c_str() + pos, &end);
     if (end == block.c_str() + pos) return def_val;
@@ -69,16 +118,19 @@ float extract_float(const std::string& block, const char* key, float def_val) {
 }
 
 std::string extract_string(const std::string& block, const char* key, const std::string& def_val) {
-    std::string pattern = std::string("\"") + key + "\"";
-    auto pos = block.find(pattern);
-    if (pos == std::string::npos) return def_val;
-    pos = block.find(':', pos + pattern.size());
-    if (pos == std::string::npos) return def_val;
-    auto q1 = block.find('"', pos + 1);
-    if (q1 == std::string::npos) return def_val;
-    auto q2 = block.find('"', q1 + 1);
-    if (q2 == std::string::npos) return def_val;
-    return block.substr(q1 + 1, q2 - q1 - 1);
+    size_t pos = find_direct_field_value(block, key);
+    if (pos == std::string::npos || block[pos] != '"') return def_val;
+    size_t end_q = skip_json_string(block, pos);
+    if (end_q == std::string::npos) return def_val;
+    return block.substr(pos + 1, end_q - pos - 1);
+}
+
+std::string extract_object(const std::string& block, const char* key) {
+    size_t pos = find_direct_field_value(block, key);
+    if (pos == std::string::npos || block[pos] != '{') return {};
+    size_t end_brace = find_matching_brace(block, pos);
+    if (end_brace == std::string::npos) return {};
+    return block.substr(pos, end_brace - pos + 1);
 }
 
 ControllerInputSource parse_input_source(const std::string& val) {
@@ -91,51 +143,21 @@ ControllerInputSource parse_input_source(const std::string& val) {
     return ControllerInputSource::DEFAULT;
 }
 
-std::string extract_object(const std::string& block, const char* key) {
-    std::string pattern = std::string("\"") + key + "\"";
-    auto pos = block.find(pattern);
-    if (pos == std::string::npos) return {};
-    auto brace_start = block.find('{', pos + pattern.size());
-    if (brace_start == std::string::npos) return {};
-    int depth = 0;
-    for (size_t i = brace_start; i < block.size(); ++i) {
-        if (block[i] == '{') ++depth;
-        else if (block[i] == '}') {
-            --depth;
-            if (depth == 0) return block.substr(brace_start, i - brace_start + 1);
-        }
-    }
-    return {};
-}
-
 } // namespace
 
 bool parse_package_config(const std::string& json, const std::string& package_name,
                           PackageConfig& out_config) {
-    if (json.empty()) return false;
+    if (json.empty() || package_name.empty()) return false;
 
-    std::string key = "\"" + package_name + "\"";
-    auto pos = json.find(key);
-    if (pos == std::string::npos) return false;
+    size_t root_start = json.find('{');
+    if (root_start == std::string::npos) return false;
+    size_t root_end = find_matching_brace(json, root_start);
+    if (root_end == std::string::npos) return false;
 
-    auto brace_start = json.find('{', pos + key.size());
-    if (brace_start == std::string::npos) return false;
+    std::string root = json.substr(root_start, root_end - root_start + 1);
+    std::string block = extract_object(root, package_name.c_str());
+    if (block.empty()) return false;
 
-    int depth = 0;
-    size_t brace_end = std::string::npos;
-    for (size_t i = brace_start; i < json.size(); ++i) {
-        if (json[i] == '{') ++depth;
-        else if (json[i] == '}') {
-            --depth;
-            if (depth == 0) {
-                brace_end = i;
-                break;
-            }
-        }
-    }
-    if (brace_end == std::string::npos) return false;
-
-    std::string block = json.substr(brace_start, brace_end - brace_start + 1);
     out_config.enabled = extract_bool(block, "enabled", false);
     if (!out_config.enabled) return false;
 

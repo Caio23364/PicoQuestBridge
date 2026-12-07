@@ -37,12 +37,16 @@ public class SettingsManager {
 
     public SettingsManager(Context context) {}
 
+    private static Object lookup(String name) {
+        return name != null ? STORE.get(name) : null;
+    }
+
     public boolean getBoolean(String name, boolean defaultValue) {
         return getBoolean(name, defaultValue, 0);
     }
 
     public boolean getBoolean(String name, boolean defaultValue, int userId) {
-        Object v = STORE.get(name);
+        Object v = lookup(name);
         if (v instanceof Boolean) return (Boolean) v;
         if (v instanceof String) return Boolean.parseBoolean((String) v);
         return defaultValue;
@@ -53,7 +57,7 @@ public class SettingsManager {
     }
 
     public double getDouble(String name, double defaultValue, int userId) {
-        Object v = STORE.get(name);
+        Object v = lookup(name);
         if (v instanceof Number) return ((Number) v).doubleValue();
         return defaultValue;
     }
@@ -63,7 +67,7 @@ public class SettingsManager {
     }
 
     public float getFloat(String name, float defaultValue, int userId) {
-        Object v = STORE.get(name);
+        Object v = lookup(name);
         if (v instanceof Number) return ((Number) v).floatValue();
         return defaultValue;
     }
@@ -73,7 +77,7 @@ public class SettingsManager {
     }
 
     public int getInt(String name, int defaultValue, int userId) {
-        Object v = STORE.get(name);
+        Object v = lookup(name);
         if (v instanceof Number) return ((Number) v).intValue();
         return defaultValue;
     }
@@ -83,7 +87,7 @@ public class SettingsManager {
     }
 
     public long getLong(String name, long defaultValue, int userId) {
-        Object v = STORE.get(name);
+        Object v = lookup(name);
         if (v instanceof Number) return ((Number) v).longValue();
         return defaultValue;
     }
@@ -93,7 +97,7 @@ public class SettingsManager {
     }
 
     public String getString(String name, String defaultValue, int userId) {
-        Object v = STORE.get(name);
+        Object v = lookup(name);
         return v != null ? String.valueOf(v) : defaultValue;
     }
 

@@ -30,6 +30,24 @@ object ConfigContract {
     fun isValidPackageName(name: String): Boolean =
         name.length in 3..255 && packageNamePattern.matches(name)
 
+    fun sanitizeAll(configs: Map<String, PackageConfig>): Map<String, PackageConfig> {
+        val result = LinkedHashMap<String, PackageConfig>()
+        // Prioritize enabled entries first so disabled entries can never evict active games at MAX_PACKAGES.
+        for ((pkg, cfg) in configs) {
+            if (!cfg.enabled) continue
+            if (pkg == MODULE_PACKAGE || !isValidPackageName(pkg)) continue
+            result[pkg] = cfg
+            if (result.size >= MAX_PACKAGES) return result
+        }
+        for ((pkg, cfg) in configs) {
+            if (cfg.enabled) continue
+            if (pkg == MODULE_PACKAGE || !isValidPackageName(pkg)) continue
+            result[pkg] = cfg
+            if (result.size >= MAX_PACKAGES) break
+        }
+        return result
+    }
+
     fun sanitizeEnabled(configs: Map<String, PackageConfig>): Map<String, PackageConfig> {
         val result = LinkedHashMap<String, PackageConfig>()
         for ((pkg, cfg) in configs) {

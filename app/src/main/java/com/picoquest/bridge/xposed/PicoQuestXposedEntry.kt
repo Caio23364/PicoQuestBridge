@@ -1,5 +1,6 @@
 package com.picoquest.bridge.xposed
 
+import android.app.Activity
 import android.app.ActivityManager
 import android.content.ComponentName
 import android.content.Context
@@ -10,8 +11,12 @@ import android.content.pm.PackageInfo
 import android.content.pm.ResolveInfo
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.Parcel
 import android.util.Log
+import android.widget.Toast
+import java.util.concurrent.atomic.AtomicBoolean
 import com.picoquest.bridge.data.ConfigContract
 import com.picoquest.bridge.data.SpoofProfile
 import dalvik.system.DexClassLoader
@@ -36,6 +41,7 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
         private const val TAG = "PicoQuestBridge"
         private const val SELF_PACKAGE = "com.picoquest.bridge"
         private const val MARKER_INJECTED_VR = "pqb.injected_vr"
+        private const val MARKER_INJECTED_GEN = "pqb.injected_gen"
         private const val EXTRA_PUSHED_PKG = "pqb_pushed_pkg"
         private const val HORIZON_PACKAGE = "com.oculus.horizon"
         private const val HELPER_DEX_PATH = "/system/framework/pico_quest_helpers.dex"
@@ -54,6 +60,9 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
         private val touchedPackages = ConcurrentHashMap.newKeySet<String>()
         private val dexInjectedPackages = ConcurrentHashMap.newKeySet<String>()
         private val GETTER_CACHE = ConcurrentHashMap<Class<*>, Optional<Method>>()
+        private val TIME_FORMATTER = object : ThreadLocal<SimpleDateFormat>() {
+            override fun initialValue(): SimpleDateFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+        }
 
         @Volatile private var lastGenerationKey: String = ""
     }
@@ -87,12 +96,14 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
 
         if (XposedConfigReader.isModuleDisabled()) {
             log("INFO", pkg, "Global bridge DISABLED - no hooks applied")
+            scheduleInactiveToast(pkg, lpparam.classLoader, "PicoQuestBridge desativado globalmente")
             return
         }
 
         val config = XposedConfigReader.loadForPackage(pkg)
         if (config == null || !config.enabled) {
             log("INFO", pkg, "Vector/Xposed inactive for $pkg (missing or disabled config)")
+            scheduleInactiveToast(pkg, lpparam.classLoader, "PicoQuestBridge inativo para este app")
             return
         }
 
@@ -101,13 +112,13 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
         hookUnityActivityPreOnCreate(pkg, lpparam.classLoader)
 
         if (config.spoofProfile != SpoofProfile.DISABLED) {
-            applyBuildSpoof(pkg, config.spoofProfile)
+            MetaServicesSimulator.applyDeviceSpoof(pkg, lpparam.classLoader, config.spoofProfile)
         }
         hookOculusUnity(pkg, lpparam.classLoader)
         hookUnrealForceQuit(pkg, lpparam.classLoader)
         if (config.simulateMetaServices) {
             MetaServicesSimulator.install(pkg, lpparam.classLoader, config.spoofProfile) { ai ->
-                injectVrMetadata(ai)
+                injectVrMetadata(ai, XposedConfigReader.currentGenerationKey())
                 forcePicoVrFlags(null, ai)
             }
         } else {
@@ -116,19 +127,45 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
         hookOculusPlatformSdk(pkg, lpparam.classLoader)
     }
 
-    private fun syncGeneration() {
-        val gen = XposedConfigReader.currentGenerationKey()
+    private fun scheduleInactiveToast(pkg: String, cl: ClassLoader, message: String) {
+        val shown = AtomicBoolean(false)
+        try {
+            XposedHelpers.findAndHookMethod(
+                Activity::class.java,
+                "onResume",
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        if (!shown.compareAndSet(false, true)) return
+                        val act = param.thisObject as? Activity ?: return
+                        val appCtx = act.applicationContext ?: act
+                        Handler(Looper.getMainLooper()).post {
+                            try {
+                                Toast.makeText(appCtx, message, Toast.LENGTH_SHORT).show()
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    }
+                }
+            )
+        } catch (t: Throwable) {
+            log("WARN", pkg, "Failed to schedule inactive toast: ${t.message}")
+        }
+    }
+
+    private fun syncSnapshot(): ConfigSnapshot {
+        val snap = XposedConfigReader.snapshot()
+        val gen = snap.generationKey
         if (gen != lastGenerationKey) {
             lastGenerationKey = gen
             injectedLogged.clear()
             lastRoute.clear()
         }
+        return snap
     }
 
     private fun isPackageActive(pkg: String?): Boolean {
         if (pkg.isNullOrBlank() || pkg == SELF_PACKAGE) return false
-        syncGeneration()
-        return XposedConfigReader.isPackageActive(pkg)
+        return pkg in syncSnapshot().activePackages
     }
 
     private fun findClassQuietly(name: String, cl: ClassLoader): Class<*>? =
@@ -303,6 +340,7 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
 
     private fun removeVrMetadataKeys(bundle: Bundle) {
         bundle.remove(MARKER_INJECTED_VR)
+        bundle.remove(MARKER_INJECTED_GEN)
         bundle.remove("pvr.app.type")
         bundle.remove("com.picovr.type")
         bundle.remove("pvr.display.orientation")
@@ -343,16 +381,20 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
         if (actInfo == null) return
         val targetPkg = actInfo.packageName ?: actInfo.applicationInfo?.packageName ?: return
         if (targetPkg == SELF_PACKAGE) return
-        if (!isPackageActive(targetPkg)) {
+        val snap = syncSnapshot()
+        if (targetPkg !in snap.activePackages) {
             revertVrMetadataIfTouched(actInfo, actInfo.applicationInfo, source)
             return
         }
         val orig = actInfo.metaData
-        val bundle = if (orig != null) Bundle(orig) else Bundle()
-        putVrMetadataKeys(bundle)
-        actInfo.metaData = bundle
+        if (orig == null || !orig.getBoolean(MARKER_INJECTED_VR, false) || orig.getString(MARKER_INJECTED_GEN) != snap.generationKey) {
+            val bundle = if (orig != null) Bundle(orig) else Bundle()
+            putVrMetadataKeys(bundle)
+            bundle.putString(MARKER_INJECTED_GEN, snap.generationKey)
+            actInfo.metaData = bundle
+        }
         touchedPackages.add(targetPkg)
-        injectVrMetadata(actInfo.applicationInfo)
+        injectVrMetadata(actInfo.applicationInfo, snap.generationKey)
         forcePicoVrFlags(actInfo, actInfo.applicationInfo, enable = true)
         if (injectedLogged.add("$source/$targetPkg")) {
             log("INFO", source, "Injected pvr.app.type=vr into $targetPkg")
@@ -363,11 +405,12 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
         if (appInfo == null) return
         val targetPkg = appInfo.packageName ?: return
         if (targetPkg == SELF_PACKAGE) return
-        if (!isPackageActive(targetPkg)) {
+        val snap = syncSnapshot()
+        if (targetPkg !in snap.activePackages) {
             revertVrMetadataIfTouched(null, appInfo, source)
             return
         }
-        injectVrMetadata(appInfo)
+        injectVrMetadata(appInfo, snap.generationKey)
         forcePicoVrFlags(null, appInfo, enable = true)
         if (injectedLogged.add("$source/$targetPkg")) {
             log("INFO", source, "Injected pvr.app.type=vr into $targetPkg")
@@ -657,8 +700,7 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
     @Suppress("DEPRECATION")
     private fun topRunningEnabledPackage(context: Context?): String? {
         if (context == null) return null
-        syncGeneration()
-        val enabled = XposedConfigReader.enabledPackages()
+        val enabled = syncSnapshot().activePackages
         if (enabled.isEmpty()) return null
         return try {
             val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return null
@@ -1005,23 +1047,6 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
         }
     }
 
-    private fun applyBuildSpoof(pkg: String, profile: SpoofProfile) {
-        try {
-            val q2 = profile == SpoofProfile.QUEST_2
-            val model = if (q2) "Quest 2" else "Quest"
-            val device = if (q2) "hollywood" else "monterey"
-
-            XposedHelpers.setStaticObjectField(Build::class.java, "MANUFACTURER", "Oculus")
-            XposedHelpers.setStaticObjectField(Build::class.java, "MODEL", model)
-            XposedHelpers.setStaticObjectField(Build::class.java, "DEVICE", device)
-            XposedHelpers.setStaticObjectField(Build::class.java, "PRODUCT", device)
-
-            log("HOOK", pkg, "Spoofed Build -> Oculus $model ($device)")
-        } catch (t: Throwable) {
-            log("ERROR", pkg, "Build spoof failed: ${t.message}")
-        }
-    }
-
     private fun hookOculusUnity(pkg: String, cl: ClassLoader) {
         val cls = XposedHelpers.findClassIfExists("com.unity.oculus.OculusUnity", cl) ?: return
         try {
@@ -1030,7 +1055,9 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
                 "getIsOnOculusHardware",
                 object : XC_MethodReplacement() {
                     override fun replaceHookedMethod(param: MethodHookParam): Any {
-                        log("HOOK", pkg, "OculusUnity.getIsOnOculusHardware() -> true")
+                        if (injectedLogged.add("oculusUnity/$pkg")) {
+                            log("HOOK", pkg, "OculusUnity.getIsOnOculusHardware() -> true")
+                        }
                         return true
                     }
                 }
@@ -1059,11 +1086,19 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
         }
     }
 
-    private fun injectVrMetadata(appInfo: ApplicationInfo?) {
+    private fun injectVrMetadata(appInfo: ApplicationInfo?, generationKey: String = "") {
         if (appInfo == null) return
         val orig = appInfo.metaData
+        if (orig != null && orig.getBoolean(MARKER_INJECTED_VR, false) &&
+            generationKey.isNotEmpty() && orig.getString(MARKER_INJECTED_GEN) == generationKey
+        ) {
+            return
+        }
         val bundle = if (orig != null) Bundle(orig) else Bundle()
         putVrMetadataKeys(bundle)
+        if (generationKey.isNotEmpty()) {
+            bundle.putString(MARKER_INJECTED_GEN, generationKey)
+        }
         bundle.putString("com.oculus.supportedDevices", "all")
         bundle.putBoolean("com.oculus.vr.focusaware", true)
         bundle.putString("com.yvr.intent.category.VR", "vr_only")
@@ -1165,7 +1200,9 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
                             XposedBridge.hookMethod(method, object : XC_MethodHook() {
                                 override fun beforeHookedMethod(param: MethodHookParam) {
                                     param.result = true
-                                    log("HOOK", pkg, "$className.${method.name}() -> true")
+                                    if (injectedLogged.add("opl/$pkg/$className/${method.name}")) {
+                                        log("HOOK", pkg, "$className.${method.name}() -> true")
+                                    }
                                 }
                             })
                         }
@@ -1192,7 +1229,7 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
     }
 
     private fun log(level: String, pkg: String, message: String) {
-        val ts = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
+        val ts = TIME_FORMATTER.get()?.format(Date()) ?: ""
         val line = "$ts [$level] [Xposed] ($pkg) $message"
         Log.i(TAG, line)
         XposedBridge.log("$TAG: $line")

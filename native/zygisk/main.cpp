@@ -4,12 +4,15 @@
 #include "openxr_hooks.hpp"
 #include "zygisk.hpp"
 
+#include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
 #include <fstream>
 #include <jni.h>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -35,14 +38,52 @@ struct CompanionReply {
     char lib_dir[256] = {};
 };
 
+struct FileStamp {
+    dev_t dev = 0;
+    ino_t ino = 0;
+    off_t size = -1;
+    time_t mtime_sec = 0;
+    long mtime_nsec = 0;
+
+    bool matches(const struct stat& st) const {
+        return dev == st.st_dev &&
+               ino == st.st_ino &&
+               size == st.st_size &&
+               mtime_sec == st.st_mtim.tv_sec &&
+               mtime_nsec == st.st_mtim.tv_nsec;
+    }
+
+    static FileStamp from(const struct stat& st) {
+        return {st.st_dev, st.st_ino, st.st_size, st.st_mtim.tv_sec, st.st_mtim.tv_nsec};
+    }
+};
+
 std::mutex g_companion_file_mutex;
+std::mutex g_companion_cache_mutex;
+bool g_heartbeat_written = false;
+bool g_log_dirs_created = false;
+
+FileStamp g_cfg_stamp{};
+std::string g_cfg_path_cached;
+std::string g_cfg_json_cached;
+
+FileStamp g_filelog_stamp{};
+std::string g_filelog_path_cached;
+bool g_filelog_cached = true;
+
+FileStamp g_libdir_stamp{};
+std::string g_libdir_cached;
 
 bool read_exact(int fd, void* buf, size_t len) {
     uint8_t* p = static_cast<uint8_t*>(buf);
     size_t got = 0;
     while (got < len) {
         ssize_t n = read(fd, p + got, len - got);
-        if (n <= 0) return false;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
         got += static_cast<size_t>(n);
     }
     return true;
@@ -53,24 +94,95 @@ bool write_exact(int fd, const void* buf, size_t len) {
     size_t sent = 0;
     while (sent < len) {
         ssize_t n = write(fd, p + sent, len - sent);
-        if (n <= 0) return false;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
         sent += static_cast<size_t>(n);
     }
     return true;
+}
+
+bool is_safe_package_name(const std::string& name) {
+    if (name.size() < 3 || name.size() > 255) return false;
+    if (!std::isalpha(static_cast<unsigned char>(name[0]))) return false;
+    bool prev_dot = false;
+    for (char c : name) {
+        const auto uc = static_cast<unsigned char>(c);
+        if (c == '.') {
+            if (prev_dot) return false;
+            prev_dot = true;
+        } else if (std::isalnum(uc) || c == '_') {
+            prev_dot = false;
+        } else {
+            return false;
+        }
+    }
+    return !prev_dot;
 }
 
 bool flag_present(const char* primary, const char* legacy) {
     return access(primary, F_OK) == 0 || access(legacy, F_OK) == 0;
 }
 
-bool is_file_logging_enabled() {
-    const char* path = access(kFileLogFlagPath, F_OK) == 0 ? kFileLogFlagPath
-                                                           : kLegacyFileLogFlagPath;
+std::string read_text_file(const char* path) {
     std::ifstream ifs(path);
-    if (!ifs.is_open()) return true;
-    char c = '1';
-    ifs >> c;
-    return c != '0';
+    if (!ifs.is_open()) return {};
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return oss.str();
+}
+
+bool is_file_logging_enabled_cached() {
+    std::lock_guard<std::mutex> lock(g_companion_cache_mutex);
+    const char* candidates[2] = {kFileLogFlagPath, kLegacyFileLogFlagPath};
+    for (const char* path : candidates) {
+        struct stat st{};
+        if (stat(path, &st) == 0) {
+            if (g_filelog_path_cached == path && g_filelog_stamp.matches(st)) {
+                return g_filelog_cached;
+            }
+            std::ifstream ifs(path);
+            char c = '1';
+            if (ifs.is_open()) {
+                ifs >> c;
+            }
+            g_filelog_path_cached = path;
+            g_filelog_stamp = FileStamp::from(st);
+            g_filelog_cached = (c != '0');
+            return g_filelog_cached;
+        }
+    }
+    return true;
+}
+
+bool load_package_config_cached(const std::string& pkg, pqb::PackageConfig& out_cfg) {
+    std::string json;
+    {
+        std::lock_guard<std::mutex> lock(g_companion_cache_mutex);
+        const std::string primary = std::string(pqb::kRuntimeDir) + "/" + pqb::kConfigName;
+        const std::string legacy = std::string(pqb::kLegacyDir) + "/" + pqb::kConfigName;
+        const std::string* chosen = nullptr;
+        struct stat st{};
+        if (stat(primary.c_str(), &st) == 0 && st.st_size > 0) {
+            chosen = &primary;
+        } else if (stat(legacy.c_str(), &st) == 0 && st.st_size > 0) {
+            chosen = &legacy;
+        }
+        if (!chosen) return false;
+
+        if (g_cfg_path_cached == *chosen && g_cfg_stamp.matches(st) && !g_cfg_json_cached.empty()) {
+            json = g_cfg_json_cached;
+        } else {
+            json = read_text_file(chosen->c_str());
+            if (json.empty()) return false;
+            g_cfg_path_cached = *chosen;
+            g_cfg_stamp = FileStamp::from(st);
+            g_cfg_json_cached = json;
+        }
+    }
+    return pqb::parse_package_config(json, pkg, out_cfg);
 }
 
 std::string find_installed_manager_lib_dir() {
@@ -120,12 +232,39 @@ std::string read_lib_dir_from(const char* path) {
     return {};
 }
 
-std::string read_lib_dir() {
-    std::string dir = read_lib_dir_from(kLibDirPath);
+std::string read_lib_dir_cached() {
+    std::lock_guard<std::mutex> lock(g_companion_cache_mutex);
+    struct stat st{};
+    if (stat(kLibDirPath, &st) == 0 && st.st_size > 0) {
+        if (!g_libdir_cached.empty() && g_libdir_stamp.matches(st)) {
+            return g_libdir_cached;
+        }
+        std::string dir = read_lib_dir_from(kLibDirPath);
+        if (!dir.empty()) {
+            g_libdir_stamp = FileStamp::from(st);
+            g_libdir_cached = dir;
+            return dir;
+        }
+    }
+    std::string dir = read_lib_dir_from(kLegacyLibDirPath);
     if (!dir.empty()) return dir;
-    dir = read_lib_dir_from(kLegacyLibDirPath);
-    if (!dir.empty()) return dir;
-    return find_installed_manager_lib_dir();
+    if (!g_libdir_cached.empty() && access((g_libdir_cached + "/libpqb_ovrport_openxr.so").c_str(), R_OK) == 0) {
+        return g_libdir_cached;
+    }
+    g_libdir_cached = find_installed_manager_lib_dir();
+    return g_libdir_cached;
+}
+
+void ensure_heartbeat_once() {
+    std::lock_guard<std::mutex> lock(g_companion_file_mutex);
+    if (g_heartbeat_written && access(kHeartbeatPath, F_OK) == 0) return;
+    mkdir(pqb::kRuntimeDir, 0777);
+    if (FILE* hb = std::fopen(kHeartbeatPath, "w")) {
+        std::fputs("v4\n", hb);
+        std::fclose(hb);
+        chmod(kHeartbeatPath, 0644);
+        g_heartbeat_written = true;
+    }
 }
 
 void append_capped(const std::string& path, const char* data, size_t len) {
@@ -139,11 +278,14 @@ void append_capped(const std::string& path, const char* data, size_t len) {
 }
 
 void append_log_bytes(const std::string& pkg, const char* data, size_t len) {
-    if (!is_file_logging_enabled()) return;
+    if (!is_file_logging_enabled_cached()) return;
 
     std::lock_guard<std::mutex> lock(g_companion_file_mutex);
-    mkdir(pqb::kRuntimeDir, 0777);
-    mkdir(kLogsDir, 0777);
+    if (!g_log_dirs_created) {
+        mkdir(pqb::kRuntimeDir, 0777);
+        mkdir(kLogsDir, 0777);
+        g_log_dirs_created = (access(kLogsDir, W_OK) == 0);
+    }
 
     append_capped(std::string(kLogsDir) + "/" + pkg + ".log", data, len);
     append_capped(kLiveLogPath, data, len);
@@ -151,30 +293,26 @@ void append_log_bytes(const std::string& pkg, const char* data, size_t len) {
 }
 
 void companion_handler(int client_fd) {
-    if (FILE* hb = std::fopen(kHeartbeatPath, "w")) {
-        std::fputs("v4\n", hb);
-        std::fclose(hb);
-    }
+    ensure_heartbeat_once();
 
     uint32_t pkg_len = 0;
-    if (!read_exact(client_fd, &pkg_len, sizeof(pkg_len)) || pkg_len == 0 || pkg_len > 256) {
+    if (!read_exact(client_fd, &pkg_len, sizeof(pkg_len)) || pkg_len == 0 || pkg_len > 255) {
         close(client_fd);
         return;
     }
 
     std::string pkg(pkg_len, '\0');
-    if (!read_exact(client_fd, pkg.data(), pkg_len)) {
+    if (!read_exact(client_fd, pkg.data(), pkg_len) || !is_safe_package_name(pkg)) {
         close(client_fd);
         return;
     }
 
     CompanionReply reply{};
-    reply.file_log_enabled = is_file_logging_enabled() ? 1 : 0;
-
     if (!flag_present(kDisableFlagPath, kLegacyDisableFlagPath)) {
-        if (pqb::load_package_config(pkg, reply.config) && reply.config.enabled) {
+        if (load_package_config_cached(pkg, reply.config) && reply.config.enabled) {
             reply.enabled = 1;
-            std::string dir = read_lib_dir();
+            reply.file_log_enabled = is_file_logging_enabled_cached() ? 1 : 0;
+            std::string dir = read_lib_dir_cached();
             if (!dir.empty()) {
                 std::strncpy(reply.lib_dir, dir.c_str(), sizeof(reply.lib_dir) - 1);
             }
@@ -189,7 +327,11 @@ void companion_handler(int client_fd) {
     char buf[4096];
     while (true) {
         ssize_t n = read(client_fd, buf, sizeof(buf));
-        if (n <= 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
         append_log_bytes(pkg, buf, static_cast<size_t>(n));
     }
     close(client_fd);
@@ -210,6 +352,8 @@ bool is_protected_system_package(const std::string& pkg) {
            pkg.rfind("com.android.", 0) == 0 ||
            pkg.rfind("com.pico.", 0) == 0 ||
            pkg.rfind("com.picovr.", 0) == 0 ||
+           pkg.rfind("com.picoxr.", 0) == 0 ||
+           pkg.rfind("com.pvr.", 0) == 0 ||
            pkg.rfind("com.bytedance.", 0) == 0 ||
            pkg.rfind("com.qualcomm.", 0) == 0 ||
            pkg.rfind("com.qti.", 0) == 0;
@@ -235,9 +379,8 @@ public:
             pkg_name_ = strip_process_suffix(raw_name);
             env_->ReleaseStringUTFChars(args->nice_name, raw_name);
         }
-        PQB_INFO("Zygisk", "preAppSpecialize: pkg=%s uid=%d", pkg_name_.c_str(), args->uid);
 
-        if (is_protected_system_package(pkg_name_)) {
+        if (is_protected_system_package(pkg_name_) || !is_safe_package_name(pkg_name_)) {
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
@@ -256,7 +399,6 @@ public:
                   read_exact(cfd, &reply, sizeof(reply));
 
         if (!ok || !reply.enabled) {
-            PQB_INFO("Zygisk", "config: %s not enabled (ok=%d)", pkg_name_.c_str(), ok ? 1 : 0);
             close(cfd);
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;

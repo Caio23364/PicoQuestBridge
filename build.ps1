@@ -1,7 +1,8 @@
 param(
     [string]$GradleVersion = "9.2.0",
     [switch]$SkipNative,
-    [switch]$SkipApk
+    [switch]$SkipApk,
+    [switch]$NoBump
 )
 
 $ErrorActionPreference = "Stop"
@@ -24,13 +25,17 @@ if (Test-Path $VersionFile) {
 }
 $parts = $Version.Split('.')
 if ($parts.Length -eq 3) {
-    $parts[2] = ([int]$parts[2] + 1).ToString()
-    $Version = ($parts -join '.')
+    if (-not $NoBump) {
+        $parts[2] = ([int]$parts[2] + 1).ToString()
+        $Version = ($parts -join '.')
+    }
     $VersionCode = [int]$parts[0] * 10000 + [int]$parts[1] * 100 + [int]$parts[2]
 } else {
     $VersionCode = 10
 }
-[System.IO.File]::WriteAllText($VersionFile, $Version, (New-Object System.Text.UTF8Encoding($false)))
+if (-not $NoBump) {
+    [System.IO.File]::WriteAllText($VersionFile, $Version, (New-Object System.Text.UTF8Encoding($false)))
+}
 
 # Keep app/build.gradle.kts, magisk/module.prop, and magisk/customize.sh in sync with $Version
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -119,6 +124,7 @@ foreach ($src in $sonameMap.Keys) {
 
 Copy-Item (Join-Path $NativeBuild "libpico_vrapi_shim.so") (Join-Path $JniLibs "libpico_vrapi_shim.so") -Force
 python (Join-Path $Root "tools\patch_soname.py") (Join-Path $JniLibs "libpico_vrapi_shim.so") "libpico_vrapi_shim.so" @neededMap | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "SONAME patch failed for libpico_vrapi_shim.so" }
 Copy-Item (Join-Path $Root "native\vrapi_shim\libpxr_api.so") (Join-Path $JniLibs "libpqb_pxr_api.so") -Force
 python (Join-Path $Root "tools\patch_soname.py") (Join-Path $JniLibs "libpqb_pxr_api.so") "libpqb_pxr_api.so" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "SONAME patch failed for libpqb_pxr_api.so" }
@@ -133,7 +139,10 @@ foreach ($f in Get-ChildItem (Join-Path $JniLibs "*.so")) {
 }
 
 if (-not $SkipApk) {
-    $gradleBat = Get-ChildItem (Join-Path $env:USERPROFILE ".gradle\wrapper\dists\gradle-$GradleVersion-*") -Recurse -Filter "gradle.bat" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+    $localGradlew = Join-Path $Root "gradlew.bat"
+    $gradleBat = if (Test-Path $localGradlew) { $localGradlew } else {
+        Get-ChildItem (Join-Path $env:USERPROFILE ".gradle\wrapper\dists\gradle-$GradleVersion-*") -Recurse -Filter "gradle.bat" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+    }
     if (-not $gradleBat) { throw "gradle $GradleVersion not found in ~/.gradle/wrapper/dists" }
     Push-Location $Root
     try {

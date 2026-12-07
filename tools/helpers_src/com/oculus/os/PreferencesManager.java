@@ -15,6 +15,7 @@ public class PreferencesManager {
     }
 
     private static final Map<String, Object> STORE = new ConcurrentHashMap<>();
+    private volatile PreferencesListener activeListener;
 
     public PreferencesManager() {}
 
@@ -66,33 +67,78 @@ public class PreferencesManager {
         return Pair.create(Boolean.FALSE, "");
     }
 
+    private void notifyChanged(String key) {
+        PreferencesListener l = activeListener;
+        if (l != null && key != null) {
+            try {
+                l.onChanged(new String[]{key});
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     public boolean set(String key, boolean value) { return set(key, value, 0); }
-    public boolean set(String key, boolean value, int userId) { if (key != null) STORE.put(key, value); return true; }
+    public boolean set(String key, boolean value, int userId) {
+        if (key != null) { STORE.put(key, value); notifyChanged(key); }
+        return true;
+    }
     public boolean setBooleanCurrent(String key, boolean value) { return set(key, value, 0); }
 
     public boolean set(String key, double value) { return set(key, value, 0); }
-    public boolean set(String key, double value, int userId) { if (key != null) STORE.put(key, value); return true; }
+    public boolean set(String key, double value, int userId) {
+        if (key != null) { STORE.put(key, value); notifyChanged(key); }
+        return true;
+    }
     public boolean setDoubleCurrent(String key, double value) { return set(key, value, 0); }
 
     public boolean set(String key, float value) { return set(key, value, 0); }
-    public boolean set(String key, float value, int userId) { if (key != null) STORE.put(key, value); return true; }
+    public boolean set(String key, float value, int userId) {
+        if (key != null) { STORE.put(key, value); notifyChanged(key); }
+        return true;
+    }
     public boolean setFloatCurrent(String key, float value) { return set(key, value, 0); }
 
     public boolean set(String key, int value) { return set(key, value, 0); }
-    public boolean set(String key, int value, int userId) { if (key != null) STORE.put(key, value); return true; }
+    public boolean set(String key, int value, int userId) {
+        if (key != null) { STORE.put(key, value); notifyChanged(key); }
+        return true;
+    }
     public boolean setIntegerCurrent(String key, int value) { return set(key, value, 0); }
 
     public boolean set(String key, long value) { return set(key, value, 0); }
-    public boolean set(String key, long value, int userId) { if (key != null) STORE.put(key, value); return true; }
+    public boolean set(String key, long value, int userId) {
+        if (key != null) { STORE.put(key, value); notifyChanged(key); }
+        return true;
+    }
     public boolean setLongCurrent(String key, long value) { return set(key, value, 0); }
 
     public boolean set(String key, String value) { return set(key, value, 0); }
-    public boolean set(String key, String value, int userId) { if (key != null && value != null) STORE.put(key, value); return true; }
+    public boolean set(String key, String value, int userId) {
+        if (key != null && value != null) { STORE.put(key, value); notifyChanged(key); }
+        return true;
+    }
     public boolean setStringCurrent(String key, String value) { return set(key, value, 0); }
 
     public boolean reset(String key) { if (key != null) STORE.remove(key); return true; }
-    public boolean setListener(PreferencesListener listener, String[] keys) { return true; }
-    public boolean setListener(PreferencesListener listener, String[] keys, boolean initial) { return true; }
-    public boolean clearListener() { return true; }
-    public void close() {}
+
+    public boolean setListener(PreferencesListener listener, String[] keys) {
+        return setListener(listener, keys, false);
+    }
+
+    public boolean setListener(PreferencesListener listener, String[] keys, boolean initial) {
+        activeListener = listener;
+        if (listener != null) {
+            try {
+                listener.onConnectionEstablished();
+                if (initial && keys != null && keys.length > 0) {
+                    listener.onChanged(keys);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return true;
+    }
+
+    public boolean clearListener() { activeListener = null; return true; }
+    public void close() { activeListener = null; }
 }

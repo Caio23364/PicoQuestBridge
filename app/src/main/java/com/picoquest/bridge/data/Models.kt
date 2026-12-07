@@ -1,5 +1,6 @@
 package com.picoquest.bridge.data
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -28,6 +29,7 @@ enum class ControllerInputSource(val label: String) {
     MENU("Menu")
 }
 
+@Immutable
 @Serializable
 data class InputRemapConfig(
     val swapHands: Boolean = false,
@@ -42,6 +44,7 @@ data class InputRemapConfig(
     val bridgeTriggerToTouch: Boolean = false
 )
 
+@Immutable
 @Serializable
 data class PackageConfig(
     val enabled: Boolean = false,
@@ -59,6 +62,7 @@ data class PackageConfig(
     val inputRemap: InputRemapConfig = InputRemapConfig()
 )
 
+@Immutable
 data class AppEntry(
     val packageName: String,
     val appName: String,
@@ -75,14 +79,17 @@ enum class LogLevel {
     ERROR
 }
 
+@Immutable
 data class LogEntry(
     val timestamp: String,
     val level: LogLevel,
     val tag: String,
     val message: String,
-    val raw: String
+    val raw: String,
+    val id: String = raw
 )
 
+@Immutable
 data class SystemStatus(
     val hasRoot: Boolean = false,
     val zygiskModuleActive: Boolean = false,

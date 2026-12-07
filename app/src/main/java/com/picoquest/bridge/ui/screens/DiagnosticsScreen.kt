@@ -8,10 +8,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -28,6 +24,7 @@ import com.picoquest.bridge.data.LogEntry
 import com.picoquest.bridge.data.LogLevel
 import com.picoquest.bridge.data.RootBridge
 import com.picoquest.bridge.data.SystemStatus
+import com.picoquest.bridge.ui.components.PicoIcons
 import com.picoquest.bridge.ui.components.lazyVerticalScrollbar
 
 @Composable
@@ -209,7 +206,7 @@ fun DiagnosticsScreen(
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         modifier = Modifier.height(32.dp)
                     ) {
-                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Icon(PicoIcons.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Refresh", style = MaterialTheme.typography.labelSmall)
                     }
@@ -221,7 +218,7 @@ fun DiagnosticsScreen(
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         modifier = Modifier.height(32.dp)
                     ) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Icon(PicoIcons.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Copy", style = MaterialTheme.typography.labelSmall)
                     }
@@ -230,7 +227,7 @@ fun DiagnosticsScreen(
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         modifier = Modifier.height(32.dp)
                     ) {
-                        Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Icon(PicoIcons.Delete, contentDescription = null, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Clear", style = MaterialTheme.typography.labelSmall)
                     }
@@ -255,7 +252,7 @@ fun DiagnosticsScreen(
                 }
             }
         } else {
-            items(filteredLogs) { entry ->
+            items(filteredLogs, key = { it.id }) { entry ->
                 val color = when (entry.level) {
                     LogLevel.ERROR -> MaterialTheme.colorScheme.error
                     LogLevel.MISSING_SYMBOL -> MaterialTheme.colorScheme.tertiary

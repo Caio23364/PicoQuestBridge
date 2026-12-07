@@ -23,8 +23,12 @@ class ConfigSnapshotResolverTest {
         val existingFiles = mutableSetOf<String>()
         val fileTexts = mutableMapOf<String, String?>()
 
+        var configReads = 0
         override fun readSettingsGeneration(): String? = settingsGeneration
-        override fun readSettingsConfig(): String? = settingsConfig
+        override fun readSettingsConfig(): String? {
+            configReads++
+            return settingsConfig
+        }
         override fun readSettingsDisabled(): Boolean? = settingsDisabled
         override fun readSettingsFileLog(): Boolean? = settingsFileLog
         override fun readXposedPrefsConfig(): String? = prefsConfig
@@ -165,5 +169,38 @@ class ConfigSnapshotResolverTest {
         nowMs = 2000L
         val snap3 = resolver.snapshot()
         assertNotEquals(snap2.generationKey, snap3.generationKey)
+    }
+
+    @Test
+    fun `unchanged settings generation skips redundant JSON reads after probe interval`() {
+        var nowMs = 1000L
+        val sources = FakeSources().apply {
+            settingsGeneration = "500"
+            settingsDisabled = false
+            settingsConfig = ConfigContract.encodeCompact(
+                mapOf("com.bb.Anemirror" to PackageConfig(enabled = true))
+            )
+        }
+        val resolver = ConfigSnapshotResolver(sources, elapsedRealtimeMs = { nowMs }, probeIntervalMs = 400L)
+
+        val first = resolver.snapshot()
+        assertEquals(setOf("com.bb.Anemirror"), first.activePackages)
+        assertEquals(1, sources.configReads)
+
+        // Advance beyond 400ms without changing settingsGeneration: must reuse decoded configs without reading JSON again.
+        nowMs = 1600L
+        val second = resolver.snapshot()
+        assertEquals(setOf("com.bb.Anemirror"), second.activePackages)
+        assertEquals(1, sources.configReads)
+
+        // Bump generation: must read new JSON.
+        sources.settingsGeneration = "501"
+        sources.settingsConfig = ConfigContract.encodeCompact(
+            mapOf("com.new.game" to PackageConfig(enabled = true))
+        )
+        nowMs = 2200L
+        val third = resolver.snapshot()
+        assertEquals(setOf("com.new.game"), third.activePackages)
+        assertEquals(2, sources.configReads)
     }
 }

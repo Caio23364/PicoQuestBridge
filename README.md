@@ -1,6 +1,6 @@
-# PicoQuestBridge
+# PicoQuestBridge [EXPERIMENTAL!!]
 
-**PicoQuestBridge** (by **caiow**) is a runtime compatibility layer designed to run unmodified **Meta Quest 1 / 2** APKs natively on the **Pico Neo 3** (Snapdragon XR2, `arm64-v8a`, Android 10/12, PICO OS) **without decompiling, patching, or re-signing the APKs**.
+**PicoQuestBridge** (by **caiow**) is a runtime compatibility layer designed to run unmodified **Meta Quest 1 / 2** APKs natively on the **Pico Neo 3** (Snapdragon XR2, `arm64-v8a`, Android 10/12, PICO OS 5.12.2) **without decompiling, patching, or re-signing the APKs**.
 
 ---
 

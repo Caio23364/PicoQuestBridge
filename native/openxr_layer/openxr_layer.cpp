@@ -203,6 +203,11 @@ std::atomic<int32_t> g_pos_y_micro{0};
 std::atomic<int32_t> g_pos_z_micro{0};
 std::atomic<bool> g_swap_grip_trigger{false};
 std::atomic<int> g_controller_render_mode{0};
+std::atomic<int> g_target_refresh_rate{0};
+std::atomic<bool> g_emulate_foveation{true};
+std::atomic<bool> g_ignore_unsupported_fb_ext{true};
+std::atomic<int32_t> g_current_refresh_rate_milli{72000};
+std::atomic<uint64_t> g_foveation_profile_seq{1};
 
 std::atomic<bool> g_remap_swap_hands{false};
 std::atomic<bool> g_remap_swap_sticks{false};
@@ -222,18 +227,37 @@ jmethodID g_input_bridge_on_trigger = nullptr;
 jmethodID g_input_bridge_on_key = nullptr;
 bool g_input_bridge_lookup_done = false;
 
-std::atomic<bool> g_bridge_trigger_down{false};
-std::atomic<bool> g_bridge_secondary_down{false};
-std::atomic<int> g_bridge_stick_mask{0}; // bit0=up, bit1=down, bit2=left, bit3=right
+std::mutex g_bridge_input_mutex;
+std::unordered_map<uint64_t, bool> g_bridge_trigger_sources;
+std::unordered_map<uint64_t, bool> g_bridge_secondary_sources;
+std::unordered_map<uint64_t, int> g_bridge_stick_sources;
+bool g_bridge_trigger_combined = false;
+bool g_bridge_secondary_combined = false;
+int g_bridge_stick_combined = 0; // bit0=up, bit1=down, bit2=left, bit3=right
 
 using PFN_xrEndFrame = XrResult (*)(XrSession, const void*);
 using PFN_xrCreateSession = XrResult (*)(XrInstance, const void*, XrSession*);
 using PFN_xrDestroySession = XrResult (*)(XrSession);
 using PFN_xrEnumerateInstanceExtensionProperties = XrResult (*)(const char*, uint32_t, uint32_t*, void*);
+using PFN_xrEnumerateDisplayRefreshRatesFB = XrResult (*)(XrSession, uint32_t, uint32_t*, float*);
+using PFN_xrGetDisplayRefreshRateFB = XrResult (*)(XrSession, float*);
+using PFN_xrRequestDisplayRefreshRateFB = XrResult (*)(XrSession, float);
+using PFN_xrCreateFoveationProfileFB = XrResult (*)(XrSession, const void*, uint64_t*);
+using PFN_xrDestroyFoveationProfileFB = XrResult (*)(uint64_t);
+using PFN_xrUpdateSwapchainFB = XrResult (*)(uint64_t, const void*);
+using PFN_xrGetSwapchainStateFB = XrResult (*)(uint64_t, void*);
+
 std::atomic<PFN_xrEndFrame> g_orig_end_frame{nullptr};
 std::atomic<PFN_xrCreateSession> g_orig_create_session{nullptr};
 std::atomic<PFN_xrDestroySession> g_orig_destroy_session{nullptr};
 std::atomic<PFN_xrEnumerateInstanceExtensionProperties> g_orig_enumerate_exts{nullptr};
+std::atomic<PFN_xrEnumerateDisplayRefreshRatesFB> g_orig_enum_refresh_rates{nullptr};
+std::atomic<PFN_xrGetDisplayRefreshRateFB> g_orig_get_refresh_rate{nullptr};
+std::atomic<PFN_xrRequestDisplayRefreshRateFB> g_orig_request_refresh_rate{nullptr};
+std::atomic<PFN_xrCreateFoveationProfileFB> g_orig_create_foveation{nullptr};
+std::atomic<PFN_xrDestroyFoveationProfileFB> g_orig_destroy_foveation{nullptr};
+std::atomic<PFN_xrUpdateSwapchainFB> g_orig_update_swapchain_fb{nullptr};
+std::atomic<PFN_xrGetSwapchainStateFB> g_orig_get_swapchain_state_fb{nullptr};
 std::atomic<uint64_t> g_end_frame_count{0};
 
 std::mutex g_overlay_pose_mutex;
@@ -333,6 +357,31 @@ XrQuaternionf mul_quat(const XrQuaternionf& a, const XrQuaternionf& b) {
     };
 }
 
+XrVector3f rotate_vec3_by_quat(const XrQuaternionf& q, float vx, float vy, float vz) {
+    const float tx = 2.0f * (q.y * vz - q.z * vy);
+    const float ty = 2.0f * (q.z * vx - q.x * vz);
+    const float tz = 2.0f * (q.x * vy - q.y * vx);
+    return {
+        vx + q.w * tx + (q.y * tz - q.z * ty),
+        vy + q.w * ty + (q.z * tx - q.x * tz),
+        vz + q.w * tz + (q.x * ty - q.y * tx)
+    };
+}
+
+uint64_t make_bridge_slot_key(XrAction action, XrPath subaction) {
+    return action ^ (subaction * 0x9e3779b97f4a7c15ULL);
+}
+
+void reset_bridge_inputs() {
+    std::lock_guard<std::mutex> lock(g_bridge_input_mutex);
+    g_bridge_trigger_sources.clear();
+    g_bridge_secondary_sources.clear();
+    g_bridge_stick_sources.clear();
+    g_bridge_trigger_combined = false;
+    g_bridge_secondary_combined = false;
+    g_bridge_stick_combined = 0;
+}
+
 void reset_instance_state_locked() {
     g_active_instance = 0;
     g_paths_instance = 0;
@@ -384,9 +433,7 @@ void reset_instance_state_locked() {
         g_primary_actions.clear();
         g_secondary_actions.clear();
     }
-    g_bridge_trigger_down.store(false, std::memory_order_relaxed);
-    g_bridge_secondary_down.store(false, std::memory_order_relaxed);
-    g_bridge_stick_mask.store(0, std::memory_order_relaxed);
+    reset_bridge_inputs();
 
     std::lock_guard<std::mutex> slock(g_spaces_mutex);
     g_action_spaces.clear();
@@ -708,6 +755,44 @@ bool is_fb_render_model_enabled() {
            mode == static_cast<int>(ControllerRenderMode::BOTH);
 }
 
+bool is_emulated_extension_name(const char* ext) {
+    if (!ext) return false;
+    if (is_fb_render_model_enabled() && std::strcmp(ext, "XR_FB_render_model") == 0) {
+        return true;
+    }
+    if (std::strcmp(ext, "XR_FB_display_refresh_rate") == 0) {
+        return true;
+    }
+    if (g_emulate_foveation.load(std::memory_order_relaxed)) {
+        if (std::strcmp(ext, "XR_FB_foveation") == 0 ||
+            std::strcmp(ext, "XR_FB_foveation_configuration") == 0 ||
+            std::strcmp(ext, "XR_FB_swapchain_update_state") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_ignorable_vendor_extension(const char* ext) {
+    if (!ext) return false;
+    return std::strncmp(ext, "XR_FB_", 6) == 0 ||
+           std::strncmp(ext, "XR_META_", 8) == 0 ||
+           std::strncmp(ext, "XR_OCULUS_", 10) == 0;
+}
+
+void append_emulated_ext_if_missing(std::vector<XrExtensionPropertiesRaw>& list,
+                                    const char* name, uint32_t version) {
+    for (const auto& p : list) {
+        if (std::strcmp(p.extensionName, name) == 0) return;
+    }
+    XrExtensionPropertiesRaw prop{};
+    prop.type = 2; // XR_TYPE_EXTENSION_PROPERTIES
+    prop.next = nullptr;
+    std::strncpy(prop.extensionName, name, sizeof(prop.extensionName) - 1);
+    prop.extensionVersion = version;
+    list.push_back(prop);
+}
+
 XrResult hooked_xrEnumerateInstanceExtensionProperties(
     const char* layerName,
     uint32_t propertyCapacityInput,
@@ -716,7 +801,7 @@ XrResult hooked_xrEnumerateInstanceExtensionProperties(
     auto orig = g_orig_enumerate_exts.load(std::memory_order_acquire);
     if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
 
-    if (!is_fb_render_model_enabled() || (layerName && layerName[0] != '\0')) {
+    if (layerName && layerName[0] != '\0') {
         return orig(layerName, propertyCapacityInput, propertyCountOutput, properties);
     }
 
@@ -738,20 +823,14 @@ XrResult hooked_xrEnumerateInstanceExtensionProperties(
     }
     tmp.resize(filled);
 
-    bool already_present = false;
-    for (const auto& p : tmp) {
-        if (std::strcmp(p.extensionName, "XR_FB_render_model") == 0) {
-            already_present = true;
-            break;
-        }
+    append_emulated_ext_if_missing(tmp, "XR_FB_display_refresh_rate", 1);
+    if (is_fb_render_model_enabled()) {
+        append_emulated_ext_if_missing(tmp, "XR_FB_render_model", 2);
     }
-    if (!already_present) {
-        XrExtensionPropertiesRaw fb{};
-        fb.type = 2;
-        fb.next = nullptr;
-        std::strncpy(fb.extensionName, "XR_FB_render_model", sizeof(fb.extensionName) - 1);
-        fb.extensionVersion = 1;
-        tmp.push_back(fb);
+    if (g_emulate_foveation.load(std::memory_order_relaxed)) {
+        append_emulated_ext_if_missing(tmp, "XR_FB_foveation", 1);
+        append_emulated_ext_if_missing(tmp, "XR_FB_foveation_configuration", 1);
+        append_emulated_ext_if_missing(tmp, "XR_FB_swapchain_update_state", 3);
     }
 
     *propertyCountOutput = static_cast<uint32_t>(tmp.size());
@@ -780,25 +859,52 @@ XrResult hooked_xrCreateInstance(const void* createInfo, XrInstance* instance) {
     const void* effective_ci = createInfo;
     XrInstanceCreateInfoRaw filtered_ci{};
     std::vector<const char*> filtered_exts;
-    if (createInfo && is_fb_render_model_enabled()) {
+    if (createInfo) {
         const auto* raw = reinterpret_cast<const XrInstanceCreateInfoRaw*>(createInfo);
         if (raw->enabledExtensionCount > 0 && raw->enabledExtensionNames) {
-            bool stripped = false;
+            std::unordered_set<std::string> runtime_supported;
+            bool have_runtime_list = false;
+            if (auto orig_enum = g_orig_enumerate_exts.load(std::memory_order_acquire)) {
+                uint32_t rc = 0;
+                if (orig_enum(nullptr, 0, &rc, nullptr) == XR_SUCCESS && rc > 0) {
+                    std::vector<XrExtensionPropertiesRaw> rprops(rc);
+                    for (auto& rp : rprops) { rp.type = 2; rp.next = nullptr; }
+                    if (orig_enum(nullptr, rc, &rc, rprops.data()) == XR_SUCCESS) {
+                        have_runtime_list = true;
+                        for (uint32_t i = 0; i < rc; ++i) {
+                            runtime_supported.insert(rprops[i].extensionName);
+                        }
+                    }
+                }
+            }
+
+            const bool strip_unsupported_fb = g_ignore_unsupported_fb_ext.load(std::memory_order_relaxed);
+            bool modified = false;
             filtered_exts.reserve(raw->enabledExtensionCount);
             for (uint32_t i = 0; i < raw->enabledExtensionCount; ++i) {
                 const char* ext = raw->enabledExtensionNames[i];
-                if (ext && std::strcmp(ext, "XR_FB_render_model") == 0) {
-                    stripped = true;
+                if (!ext) continue;
+                if (have_runtime_list && runtime_supported.count(ext) > 0) {
+                    filtered_exts.push_back(ext);
+                    continue;
+                }
+                if (is_emulated_extension_name(ext)) {
+                    modified = true;
+                    PQB_HOOK(TAG, "Emulating extension (stripped from native runtime): %s", ext);
+                    continue;
+                }
+                if (have_runtime_list && strip_unsupported_fb && is_ignorable_vendor_extension(ext)) {
+                    modified = true;
+                    PQB_HOOK(TAG, "Ignored unsupported vendor extension: %s", ext);
                     continue;
                 }
                 filtered_exts.push_back(ext);
             }
-            if (stripped) {
+            if (modified) {
                 filtered_ci = *raw;
                 filtered_ci.enabledExtensionCount = static_cast<uint32_t>(filtered_exts.size());
                 filtered_ci.enabledExtensionNames = filtered_exts.empty() ? nullptr : filtered_exts.data();
                 effective_ci = &filtered_ci;
-                PQB_HOOK(TAG, "Emulating XR_FB_render_model (stripped from runtime xrCreateInstance)");
             }
         }
     }
@@ -1113,48 +1219,72 @@ XrResult hooked_xrCreateActionSpace(
     auto orig = g_orig_create_action_space.load(std::memory_order_acquire);
     if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
 
-    const XrResult res = orig(session, createInfo, space);
+    const XrActionSpaceCreateInfo* effective_ci = createInfo;
+    XrActionSpaceCreateInfo swapped_ci{};
     int hand_kind = 0;
     if (createInfo) {
         std::string sub_str;
+        PFN_xrStringToPath s2p = nullptr;
+        XrInstance inst = 0;
         {
             std::lock_guard<std::mutex> lock(g_state_mutex);
+            inst = g_active_instance;
+            s2p = g_string_to_path;
             sub_str = path_to_string(g_path_to_string, g_active_instance, createInfo->subactionPath);
+        }
+        if (g_remap_swap_hands.load(std::memory_order_relaxed) && s2p && inst != 0 && !sub_str.empty()) {
+            std::string swapped_sub = sub_str;
+            if (swapped_sub.rfind("/user/hand/left", 0) == 0) {
+                swapped_sub.replace(0, 15, "/user/hand/right");
+            } else if (swapped_sub.rfind("/user/hand/right", 0) == 0) {
+                swapped_sub.replace(0, 16, "/user/hand/left");
+            }
+            if (swapped_sub != sub_str) {
+                XrPath new_sub = 0;
+                if (s2p(inst, swapped_sub.c_str(), &new_sub) == XR_SUCCESS && new_sub != 0) {
+                    swapped_ci = *createInfo;
+                    swapped_ci.subactionPath = new_sub;
+                    effective_ci = &swapped_ci;
+                    sub_str = std::move(swapped_sub);
+                }
+            }
         }
         if (sub_str.find("/left") != std::string::npos) {
             hand_kind = 1;
         } else if (sub_str.find("/right") != std::string::npos) {
             hand_kind = 2;
         }
+        const XrResult res = orig(session, effective_ci, space);
         PQB_INFO(TAG, "xrCreateActionSpace action=0x%llx sub=%s hand=%d space=0x%llx res=%d",
                  static_cast<unsigned long long>(createInfo->action),
                  sub_str.empty() ? "null" : sub_str.c_str(),
                  hand_kind,
                  space ? static_cast<unsigned long long>(*space) : 0ULL,
                  res);
-    }
-    if (res == XR_SUCCESS && space && *space != 0) {
-        {
-            std::lock_guard<std::mutex> lock(g_spaces_mutex);
-            g_action_spaces[*space] = hand_kind;
-        }
-        if (hand_kind == 1 || hand_kind == 2) {
-            bool is_aim = false;
-            if (createInfo) {
-                std::lock_guard<std::mutex> mlock(g_action_meta_mutex);
-                is_aim = g_aim_actions.count(createInfo->action) > 0;
+        if (res == XR_SUCCESS && space && *space != 0) {
+            {
+                std::lock_guard<std::mutex> lock(g_spaces_mutex);
+                g_action_spaces[*space] = hand_kind;
             }
-            std::lock_guard<std::mutex> olock(g_overlay_pose_mutex);
-            if (is_aim) {
-                if (hand_kind == 1 && g_left_aim_space == 0) g_left_aim_space = *space;
-                else if (hand_kind == 2 && g_right_aim_space == 0) g_right_aim_space = *space;
-            } else {
-                if (hand_kind == 1 && g_left_action_space == 0) g_left_action_space = *space;
-                else if (hand_kind == 2 && g_right_action_space == 0) g_right_action_space = *space;
+            if (hand_kind == 1 || hand_kind == 2) {
+                bool is_aim = false;
+                {
+                    std::lock_guard<std::mutex> mlock(g_action_meta_mutex);
+                    is_aim = g_aim_actions.count(createInfo->action) > 0;
+                }
+                std::lock_guard<std::mutex> olock(g_overlay_pose_mutex);
+                if (is_aim) {
+                    if (hand_kind == 1 && g_left_aim_space == 0) g_left_aim_space = *space;
+                    else if (hand_kind == 2 && g_right_aim_space == 0) g_right_aim_space = *space;
+                } else {
+                    if (hand_kind == 1 && g_left_action_space == 0) g_left_action_space = *space;
+                    else if (hand_kind == 2 && g_right_action_space == 0) g_right_action_space = *space;
+                }
             }
         }
+        return res;
     }
-    return res;
+    return orig(session, createInfo, space);
 }
 
 XrResult hooked_xrSyncActions(XrSession session, const XrActionsSyncInfo* syncInfo) {
@@ -1211,16 +1341,37 @@ XrResult hooked_xrGetActionStateBoolean(
             is_sec = g_secondary_actions.count(getInfo->action) > 0;
         }
         const bool pressed = (state->currentState != 0);
+        const uint64_t slot_key = make_bridge_slot_key(getInfo->action, getInfo->subactionPath);
         if (is_trig_or_prim) {
-            bool prev = g_bridge_trigger_down.load(std::memory_order_relaxed);
-            if (pressed != prev && g_bridge_trigger_down.compare_exchange_strong(prev, pressed)) {
-                call_input_bridge_trigger(pressed);
+            bool emit = false;
+            bool combined = false;
+            {
+                std::lock_guard<std::mutex> lock(g_bridge_input_mutex);
+                g_bridge_trigger_sources[slot_key] = pressed;
+                for (const auto& kv : g_bridge_trigger_sources) {
+                    if (kv.second) { combined = true; break; }
+                }
+                if (combined != g_bridge_trigger_combined) {
+                    g_bridge_trigger_combined = combined;
+                    emit = true;
+                }
             }
+            if (emit) call_input_bridge_trigger(combined);
         } else if (is_sec) {
-            bool prev = g_bridge_secondary_down.load(std::memory_order_relaxed);
-            if (pressed != prev && g_bridge_secondary_down.compare_exchange_strong(prev, pressed)) {
-                call_input_bridge_key(97 /* KEYCODE_BUTTON_B */, pressed);
+            bool emit = false;
+            bool combined = false;
+            {
+                std::lock_guard<std::mutex> lock(g_bridge_input_mutex);
+                g_bridge_secondary_sources[slot_key] = pressed;
+                for (const auto& kv : g_bridge_secondary_sources) {
+                    if (kv.second) { combined = true; break; }
+                }
+                if (combined != g_bridge_secondary_combined) {
+                    g_bridge_secondary_combined = combined;
+                    emit = true;
+                }
             }
+            if (emit) call_input_bridge_key(97 /* KEYCODE_BUTTON_B */, combined);
         }
     }
     const uint32_t n = g_log_bool_count.fetch_add(1, std::memory_order_relaxed);
@@ -1252,10 +1403,21 @@ XrResult hooked_xrGetActionStateFloat(
         }
         if (is_trig) {
             const bool pressed = (state->currentState > 0.55f);
-            bool prev = g_bridge_trigger_down.load(std::memory_order_relaxed);
-            if (pressed != prev && g_bridge_trigger_down.compare_exchange_strong(prev, pressed)) {
-                call_input_bridge_trigger(pressed);
+            const uint64_t slot_key = make_bridge_slot_key(getInfo->action, getInfo->subactionPath);
+            bool emit = false;
+            bool combined = false;
+            {
+                std::lock_guard<std::mutex> lock(g_bridge_input_mutex);
+                g_bridge_trigger_sources[slot_key] = pressed;
+                for (const auto& kv : g_bridge_trigger_sources) {
+                    if (kv.second) { combined = true; break; }
+                }
+                if (combined != g_bridge_trigger_combined) {
+                    g_bridge_trigger_combined = combined;
+                    emit = true;
+                }
             }
+            if (emit) call_input_bridge_trigger(combined);
         }
     }
     const uint32_t n = g_log_float_count.fetch_add(1, std::memory_order_relaxed);
@@ -1282,14 +1444,29 @@ XrResult hooked_xrGetActionStateVector2f(
         if (g_remap_invert_y.load(std::memory_order_relaxed)) {
             state->currentState.y = -state->currentState.y;
         }
-        if (g_remap_bridge_touch.load(std::memory_order_relaxed)) {
+        if (g_remap_bridge_touch.load(std::memory_order_relaxed) && getInfo) {
             int mask = 0;
             if (state->currentState.y > 0.45f) mask |= 1;
             if (state->currentState.y < -0.45f) mask |= 2;
             if (state->currentState.x < -0.45f) mask |= 4;
             if (state->currentState.x > 0.45f) mask |= 8;
-            int prev = g_bridge_stick_mask.load(std::memory_order_relaxed);
-            if (mask != prev && g_bridge_stick_mask.compare_exchange_strong(prev, mask)) {
+            const uint64_t slot_key = make_bridge_slot_key(getInfo->action, getInfo->subactionPath);
+            int prev_combined = 0;
+            int new_combined = 0;
+            bool changed = false;
+            {
+                std::lock_guard<std::mutex> lock(g_bridge_input_mutex);
+                g_bridge_stick_sources[slot_key] = mask;
+                for (const auto& kv : g_bridge_stick_sources) {
+                    new_combined |= kv.second;
+                }
+                if (new_combined != g_bridge_stick_combined) {
+                    prev_combined = g_bridge_stick_combined;
+                    g_bridge_stick_combined = new_combined;
+                    changed = true;
+                }
+            }
+            if (changed) {
                 constexpr int kKeyCodes[4][2] = {
                     {51 /* W */, 19 /* DPAD_UP */},
                     {47 /* S */, 20 /* DPAD_DOWN */},
@@ -1297,8 +1474,8 @@ XrResult hooked_xrGetActionStateVector2f(
                     {32 /* D */, 22 /* DPAD_RIGHT */}
                 };
                 for (int bit = 0; bit < 4; ++bit) {
-                    const bool was = (prev & (1 << bit)) != 0;
-                    const bool now = (mask & (1 << bit)) != 0;
+                    const bool was = (prev_combined & (1 << bit)) != 0;
+                    const bool now = (new_combined & (1 << bit)) != 0;
                     if (was != now) {
                         call_input_bridge_key(kKeyCodes[bit][0], now);
                         call_input_bridge_key(kKeyCodes[bit][1], now);
@@ -1387,10 +1564,6 @@ XrResult hooked_xrLocateSpace(
     const float pos_y = read_milli(g_pos_y_micro) / 1000.0f;
     const float pos_z = read_milli(g_pos_z_micro) / 1000.0f;
 
-    if (pitch == 0.0f && yaw == 0.0f && pos_y == 0.0f && pos_z == 0.0f) {
-        return res;
-    }
-
     if ((location->locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) &&
         (pitch != 0.0f || yaw != 0.0f)) {
         const XrQuaternionf offset = euler_to_quat(pitch, yaw);
@@ -1398,28 +1571,114 @@ XrResult hooked_xrLocateSpace(
     }
     if ((location->locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) &&
         (pos_y != 0.0f || pos_z != 0.0f)) {
-        location->pose.position.y += pos_y;
-        location->pose.position.z += pos_z;
-        const int rmode = g_controller_render_mode.load(std::memory_order_relaxed);
-        if ((rmode == static_cast<int>(ControllerRenderMode::OVERLAY_3D) ||
-             rmode == static_cast<int>(ControllerRenderMode::BOTH)) &&
-            (hand_kind == 1 || hand_kind == 2) &&
-            (location->locationFlags & (XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT)) ==
-            (XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT)) {
-            std::lock_guard<std::mutex> lock(g_overlay_pose_mutex);
-            g_overlay_base_space = baseSpace;
-            OverlayPose& dst = (hand_kind == 1) ? g_left_overlay_pose : g_right_overlay_pose;
-            dst.qx = location->pose.orientation.x;
-            dst.qy = location->pose.orientation.y;
-            dst.qz = location->pose.orientation.z;
-            dst.qw = location->pose.orientation.w;
-            dst.px = location->pose.position.x;
-            dst.py = location->pose.position.y;
-            dst.pz = location->pose.position.z;
-            dst.valid = true;
+        if (location->locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) {
+            const XrVector3f delta = rotate_vec3_by_quat(location->pose.orientation, 0.0f, pos_y, pos_z);
+            location->pose.position.x += delta.x;
+            location->pose.position.y += delta.y;
+            location->pose.position.z += delta.z;
+        } else {
+            location->pose.position.y += pos_y;
+            location->pose.position.z += pos_z;
         }
     }
+
+    const int rmode = g_controller_render_mode.load(std::memory_order_relaxed);
+    if ((rmode == static_cast<int>(ControllerRenderMode::OVERLAY_3D) ||
+         rmode == static_cast<int>(ControllerRenderMode::BOTH)) &&
+        (hand_kind == 1 || hand_kind == 2) &&
+        (location->locationFlags & (XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT)) ==
+        (XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT)) {
+        std::lock_guard<std::mutex> lock(g_overlay_pose_mutex);
+        g_overlay_base_space = baseSpace;
+        OverlayPose& dst = (hand_kind == 1) ? g_left_overlay_pose : g_right_overlay_pose;
+        dst.qx = location->pose.orientation.x;
+        dst.qy = location->pose.orientation.y;
+        dst.qz = location->pose.orientation.z;
+        dst.qw = location->pose.orientation.w;
+        dst.px = location->pose.position.x;
+        dst.py = location->pose.position.y;
+        dst.pz = location->pose.position.z;
+        dst.valid = true;
+    }
     return res;
+}
+
+XrResult hooked_xrEnumerateDisplayRefreshRatesFB(
+    XrSession session,
+    uint32_t rateCapacityInput,
+    uint32_t* rateCountOutput,
+    float* displayRefreshRates) {
+    if (auto orig = g_orig_enum_refresh_rates.load(std::memory_order_acquire)) {
+        return orig(session, rateCapacityInput, rateCountOutput, displayRefreshRates);
+    }
+    if (!rateCountOutput) return XR_ERROR_VALIDATION_FAILURE;
+    *rateCountOutput = 2;
+    if (rateCapacityInput == 0 || !displayRefreshRates) return XR_SUCCESS;
+    if (rateCapacityInput < 2) return -4; // XR_ERROR_SIZE_INSUFFICIENT
+    displayRefreshRates[0] = 72.0f;
+    displayRefreshRates[1] = 90.0f;
+    return XR_SUCCESS;
+}
+
+XrResult hooked_xrGetDisplayRefreshRateFB(XrSession session, float* displayRefreshRate) {
+    if (!displayRefreshRate) return XR_ERROR_VALIDATION_FAILURE;
+    if (auto orig = g_orig_get_refresh_rate.load(std::memory_order_acquire)) {
+        if (orig(session, displayRefreshRate) == XR_SUCCESS) {
+            return XR_SUCCESS;
+        }
+    }
+    const int target = g_target_refresh_rate.load(std::memory_order_relaxed);
+    *displayRefreshRate = target > 0 ? static_cast<float>(target) : read_milli(g_current_refresh_rate_milli);
+    return XR_SUCCESS;
+}
+
+XrResult hooked_xrRequestDisplayRefreshRateFB(XrSession session, float displayRefreshRate) {
+    const int forced = g_target_refresh_rate.load(std::memory_order_relaxed);
+    const float effective = forced > 0 ? static_cast<float>(forced) : displayRefreshRate;
+    if (effective > 0.0f) {
+        store_milli(g_current_refresh_rate_milli, effective);
+    }
+    if (auto orig = g_orig_request_refresh_rate.load(std::memory_order_acquire)) {
+        const XrResult res = orig(session, effective);
+        PQB_HOOK(TAG, "xrRequestDisplayRefreshRateFB(req=%.1f, effective=%.1f) -> %d",
+                 displayRefreshRate, effective, res);
+        return res;
+    }
+    PQB_HOOK(TAG, "Emulated xrRequestDisplayRefreshRateFB(%.1f Hz)", effective);
+    return XR_SUCCESS;
+}
+
+XrResult hooked_xrCreateFoveationProfileFB(
+    XrSession session,
+    const void* createInfo,
+    uint64_t* profile) {
+    if (auto orig = g_orig_create_foveation.load(std::memory_order_acquire)) {
+        return orig(session, createInfo, profile);
+    }
+    if (!profile) return XR_ERROR_VALIDATION_FAILURE;
+    *profile = 0xF07EA000ULL + g_foveation_profile_seq.fetch_add(1, std::memory_order_relaxed);
+    return XR_SUCCESS;
+}
+
+XrResult hooked_xrDestroyFoveationProfileFB(uint64_t profile) {
+    if (auto orig = g_orig_destroy_foveation.load(std::memory_order_acquire)) {
+        return orig(profile);
+    }
+    return XR_SUCCESS;
+}
+
+XrResult hooked_xrUpdateSwapchainFB(uint64_t swapchain, const void* state) {
+    if (auto orig = g_orig_update_swapchain_fb.load(std::memory_order_acquire)) {
+        return orig(swapchain, state);
+    }
+    return XR_SUCCESS;
+}
+
+XrResult hooked_xrGetSwapchainStateFB(uint64_t swapchain, void* state) {
+    if (auto orig = g_orig_get_swapchain_state_fb.load(std::memory_order_acquire)) {
+        return orig(swapchain, state);
+    }
+    return XR_SUCCESS;
 }
 
 XrResult hooked_xrGetInstanceProcAddr(
@@ -1446,17 +1705,24 @@ XrResult hooked_xrGetInstanceProcAddr(
             *function = reinterpret_cast<PFN_xrVoidFunction>(wrapped);
         }
     } else if (name && function) {
-        const int mode = g_controller_render_mode.load(std::memory_order_relaxed);
-        if (mode == static_cast<int>(ControllerRenderMode::FB_RENDER_MODEL) ||
-            mode == static_cast<int>(ControllerRenderMode::BOTH)) {
-            if (std::strcmp(name, "xrEnumerateRenderModelPathsFB") == 0 ||
-                std::strcmp(name, "xrGetRenderModelPropertiesFB") == 0 ||
-                std::strcmp(name, "xrLoadRenderModelFB") == 0) {
-                void* emulated = openxr_wrap_proc_addr(name, nullptr);
-                if (emulated) {
-                    *function = reinterpret_cast<PFN_xrVoidFunction>(emulated);
-                    return XR_SUCCESS;
-                }
+        const bool fb_model = is_fb_render_model_enabled() &&
+            (std::strcmp(name, "xrEnumerateRenderModelPathsFB") == 0 ||
+             std::strcmp(name, "xrGetRenderModelPropertiesFB") == 0 ||
+             std::strcmp(name, "xrLoadRenderModelFB") == 0);
+        const bool fb_refresh =
+            std::strcmp(name, "xrEnumerateDisplayRefreshRatesFB") == 0 ||
+            std::strcmp(name, "xrGetDisplayRefreshRateFB") == 0 ||
+            std::strcmp(name, "xrRequestDisplayRefreshRateFB") == 0;
+        const bool fb_fov = g_emulate_foveation.load(std::memory_order_relaxed) &&
+            (std::strcmp(name, "xrCreateFoveationProfileFB") == 0 ||
+             std::strcmp(name, "xrDestroyFoveationProfileFB") == 0 ||
+             std::strcmp(name, "xrUpdateSwapchainFB") == 0 ||
+             std::strcmp(name, "xrGetSwapchainStateFB") == 0);
+        if (fb_model || fb_refresh || fb_fov) {
+            void* emulated = openxr_wrap_proc_addr(name, nullptr);
+            if (emulated) {
+                *function = reinterpret_cast<PFN_xrVoidFunction>(emulated);
+                return XR_SUCCESS;
             }
         }
     }
@@ -1578,6 +1844,21 @@ XrResult hooked_xrCreateSession(XrInstance instance, const void* createInfo, XrS
     if (res == XR_SUCCESS && session && *session) {
         auto gipa = g_orig_get_proc_addr.load(std::memory_order_acquire);
         vk_overlay_on_session_created(instance, *session, createInfo, reinterpret_cast<void*>(gipa));
+
+        const int target_hz = g_target_refresh_rate.load(std::memory_order_relaxed);
+        if (target_hz > 0 && gipa) {
+            PFN_xrVoidFunction req_fn = nullptr;
+            if (gipa(instance, "xrRequestDisplayRefreshRateFB", &req_fn) == XR_SUCCESS && req_fn) {
+                auto typed_req = reinterpret_cast<PFN_xrRequestDisplayRefreshRateFB>(req_fn);
+                if (typed_req != hooked_xrRequestDisplayRefreshRateFB) {
+                    g_orig_request_refresh_rate.store(typed_req, std::memory_order_release);
+                }
+                const XrResult rr = typed_req(*session, static_cast<float>(target_hz));
+                store_milli(g_current_refresh_rate_milli, static_cast<float>(target_hz));
+                PQB_HOOK(TAG, "Applied target refresh rate %d Hz on session 0x%llx (res=%d)",
+                         target_hz, static_cast<unsigned long long>(*session), rr);
+            }
+        }
     }
     return res;
 }
@@ -1601,9 +1882,7 @@ XrResult hooked_xrDestroySession(XrSession session) {
         g_primary_actions.clear();
         g_secondary_actions.clear();
     }
-    g_bridge_trigger_down.store(false, std::memory_order_relaxed);
-    g_bridge_secondary_down.store(false, std::memory_order_relaxed);
-    g_bridge_stick_mask.store(0, std::memory_order_relaxed);
+    reset_bridge_inputs();
     auto orig = g_orig_destroy_session.load(std::memory_order_acquire);
     if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
     return orig(session);
@@ -1648,10 +1927,12 @@ XrResult hooked_xrEndFrame(XrSession session, const void* frameEndInfo) {
         const auto* fei = reinterpret_cast<const RawFrameEndInfo*>(frameEndInfo);
         RawFrameEndInfo modified_fei{};
         const void* layers_buf[16]{};
-        auto orig_loc = g_orig_locate_space.load(std::memory_order_acquire);
+        auto locate_with_offsets = g_orig_locate_space.load(std::memory_order_acquire)
+            ? hooked_xrLocateSpace
+            : nullptr;
         if (vk_overlay_prepare_end_frame(
                 session, fei->displayTime, base_space, left_sp, right_sp, left_aim, right_aim,
-                reinterpret_cast<void*>(orig_loc), left_p, right_p,
+                reinterpret_cast<void*>(locate_with_offsets), left_p, right_p,
                 frameEndInfo, &modified_fei, layers_buf, 16)) {
             const XrResult overlay_res = orig(session, &modified_fei);
             if (overlay_res == XR_SUCCESS) {
@@ -1687,6 +1968,9 @@ void openxr_apply_config(const PackageConfig& cfg) {
     store_milli(g_pos_z_micro, cfg.controller_pos_z_offset_m * 1000.0f);
     g_swap_grip_trigger.store(cfg.swap_grip_trigger, std::memory_order_relaxed);
     g_controller_render_mode.store(static_cast<int>(cfg.controller_render_mode), std::memory_order_relaxed);
+    g_target_refresh_rate.store(cfg.target_refresh_rate, std::memory_order_relaxed);
+    g_emulate_foveation.store(cfg.emulate_foveation, std::memory_order_relaxed);
+    g_ignore_unsupported_fb_ext.store(cfg.ignore_unsupported_fb_ext, std::memory_order_relaxed);
 
     g_remap_swap_hands.store(cfg.input_remap.swap_hands, std::memory_order_relaxed);
     g_remap_swap_sticks.store(cfg.input_remap.swap_thumbsticks, std::memory_order_relaxed);
@@ -1719,6 +2003,34 @@ void* openxr_wrap_proc_addr(const char* symbol_name, void* orig_fn) {
     }
     if (std::strcmp(symbol_name, "xrLoadRenderModelFB") == 0) {
         return reinterpret_cast<void*>(hooked_xrLoadRenderModelFB);
+    }
+    if (std::strcmp(symbol_name, "xrEnumerateDisplayRefreshRatesFB") == 0) {
+        if (orig_fn) return wrap_slot(g_orig_enum_refresh_rates, hooked_xrEnumerateDisplayRefreshRatesFB, orig_fn);
+        return reinterpret_cast<void*>(hooked_xrEnumerateDisplayRefreshRatesFB);
+    }
+    if (std::strcmp(symbol_name, "xrGetDisplayRefreshRateFB") == 0) {
+        if (orig_fn) return wrap_slot(g_orig_get_refresh_rate, hooked_xrGetDisplayRefreshRateFB, orig_fn);
+        return reinterpret_cast<void*>(hooked_xrGetDisplayRefreshRateFB);
+    }
+    if (std::strcmp(symbol_name, "xrRequestDisplayRefreshRateFB") == 0) {
+        if (orig_fn) return wrap_slot(g_orig_request_refresh_rate, hooked_xrRequestDisplayRefreshRateFB, orig_fn);
+        return reinterpret_cast<void*>(hooked_xrRequestDisplayRefreshRateFB);
+    }
+    if (std::strcmp(symbol_name, "xrCreateFoveationProfileFB") == 0) {
+        if (orig_fn) return wrap_slot(g_orig_create_foveation, hooked_xrCreateFoveationProfileFB, orig_fn);
+        return reinterpret_cast<void*>(hooked_xrCreateFoveationProfileFB);
+    }
+    if (std::strcmp(symbol_name, "xrDestroyFoveationProfileFB") == 0) {
+        if (orig_fn) return wrap_slot(g_orig_destroy_foveation, hooked_xrDestroyFoveationProfileFB, orig_fn);
+        return reinterpret_cast<void*>(hooked_xrDestroyFoveationProfileFB);
+    }
+    if (std::strcmp(symbol_name, "xrUpdateSwapchainFB") == 0) {
+        if (orig_fn) return wrap_slot(g_orig_update_swapchain_fb, hooked_xrUpdateSwapchainFB, orig_fn);
+        return reinterpret_cast<void*>(hooked_xrUpdateSwapchainFB);
+    }
+    if (std::strcmp(symbol_name, "xrGetSwapchainStateFB") == 0) {
+        if (orig_fn) return wrap_slot(g_orig_get_swapchain_state_fb, hooked_xrGetSwapchainStateFB, orig_fn);
+        return reinterpret_cast<void*>(hooked_xrGetSwapchainStateFB);
     }
     if (!orig_fn) return orig_fn;
     if (std::strcmp(symbol_name, "xrEnumerateInstanceExtensionProperties") == 0) {
