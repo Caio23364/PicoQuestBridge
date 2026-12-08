@@ -3,16 +3,28 @@ package com.picoquest.bridge
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.picoquest.bridge.data.AppEntry
+import com.picoquest.bridge.data.LogEntry
 import com.picoquest.bridge.data.PackageConfig
 import com.picoquest.bridge.data.RootBridge
 import com.picoquest.bridge.data.SystemStatus
@@ -38,18 +50,30 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun PicoQuestBridgeApp() {
-    val context = androidx.compose.ui.platform.LocalContext.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var apps by remember { mutableStateOf<List<AppEntry>>(emptyList()) }
     var configs by remember { mutableStateOf<Map<String, PackageConfig>>(emptyMap()) }
     var isLoading by remember { mutableStateOf(true) }
-    var editingApp by remember { mutableStateOf<AppEntry?>(null) }
+    var editingPackageName by remember { mutableStateOf<String?>(null) }
     var systemStatus by remember { mutableStateOf(SystemStatus()) }
-    var logs by remember { mutableStateOf(emptyList<com.picoquest.bridge.data.LogEntry>()) }
+    var logs by remember { mutableStateOf<List<LogEntry>>(emptyList()) }
     var fileLogEnabled by remember { mutableStateOf(true) }
     var bridgeEnabled by remember { mutableStateOf(true) }
+
+    val editingApp = remember(apps, editingPackageName) {
+        editingPackageName?.let { pkg -> apps.firstOrNull { it.packageName == pkg } }
+    }
+
+    fun showMessage(message: String) {
+        scope.launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar(message = message, duration = SnackbarDuration.Short)
+        }
+    }
 
     LaunchedEffect(Unit) {
         isLoading = true
@@ -90,34 +114,36 @@ fun PicoQuestBridgeApp() {
     }
 
     Scaffold(
+        snackbarHost = {
+            SnackbarHost(hostState = snackbarHostState) { data ->
+                Snackbar(
+                    snackbarData = data,
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                    shape = RoundedCornerShape(8.dp)
+                )
+            }
+        },
         topBar = {
             Surface(tonalElevation = 2.dp) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .statusBarsPadding()
-                        .height(40.dp)
+                        .height(42.dp)
                         .padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text("PicoQuestBridge", style = MaterialTheme.typography.titleMedium)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = if (systemStatus.zygiskModuleActive) "Zygisk ON" else "Zygisk OFF",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (systemStatus.zygiskModuleActive)
-                                MaterialTheme.colorScheme.secondary
-                            else
-                                MaterialTheme.colorScheme.error
+                        StatusPill(
+                            label = if (systemStatus.zygiskModuleActive) "Zygisk ON" else "Zygisk OFF",
+                            active = systemStatus.zygiskModuleActive
                         )
-                        Text(
-                            text = if (systemStatus.xposedModuleActive) "Vector ON" else "Vector OFF",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (systemStatus.xposedModuleActive)
-                                MaterialTheme.colorScheme.secondary
-                            else
-                                MaterialTheme.colorScheme.error
+                        StatusPill(
+                            label = if (systemStatus.xposedModuleActive) "Vector ON" else "Vector OFF",
+                            active = systemStatus.xposedModuleActive
                         )
                     }
                 }
@@ -134,11 +160,12 @@ fun PicoQuestBridgeApp() {
                 NavigationBarItem(
                     selected = selectedTab == 1,
                     onClick = {
-                        selectedTab = 1
-                        scope.launch {
-                            systemStatus = RootBridge.getSystemStatus(context)
-                            fileLogEnabled = RootBridge.isFileLogEnabled()
-                            logs = RootBridge.readLogs(exportSnapshot = false)
+                        if (selectedTab != 1) {
+                            selectedTab = 1
+                            scope.launch {
+                                systemStatus = RootBridge.getSystemStatus(context)
+                                fileLogEnabled = RootBridge.isFileLogEnabled()
+                            }
                         }
                     },
                     icon = { Icon(PicoIcons.BugReport, contentDescription = null, modifier = Modifier.size(18.dp)) },
@@ -147,8 +174,17 @@ fun PicoQuestBridgeApp() {
             }
         }
     ) { padding ->
-        Box(modifier = Modifier.padding(padding)) {
-            if (selectedTab == 0) {
+        AnimatedContent(
+            targetState = selectedTab,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding),
+            transitionSpec = {
+                fadeIn(animationSpec = tween(180)) togetherWith fadeOut(animationSpec = tween(140))
+            },
+            label = "mainTabContent"
+        ) { tab ->
+            if (tab == 0) {
                 AppListScreen(
                     apps = apps,
                     status = systemStatus,
@@ -160,41 +196,55 @@ fun PicoQuestBridgeApp() {
                         scope.launch {
                             if (!RootBridge.setBridgeEnabled(context, enabled)) {
                                 bridgeEnabled = !enabled
-                            } else if (!enabled) {
-                                RootBridge.forceStopPackages(configs.filterValues { it.enabled }.keys)
+                                showMessage("Failed to update global bridge state (check root)")
+                            } else {
+                                if (!enabled) {
+                                    RootBridge.forceStopPackages(configs.filterValues { it.enabled }.keys)
+                                }
+                                showMessage(if (enabled) "Bridge enabled" else "Bridge disabled")
                             }
                             logs = RootBridge.readLogs(exportSnapshot = false)
                         }
                     },
                     onToggleApp = { app, enabled ->
                         PicoHaptics.toggle(enabled)
-                        val updatedCfg = app.config.copy(enabled = enabled)
-                        val newConfigs = configs.toMutableMap().apply { put(app.packageName, updatedCfg) }
+                        val prevCfg = app.config
+                        val updatedCfg = prevCfg.copy(enabled = enabled)
+                        val newConfigs = configs + (app.packageName to updatedCfg)
                         configs = newConfigs
                         apps = apps.map {
                             if (it.packageName == app.packageName) it.copy(config = updatedCfg) else it
                         }
                         scope.launch {
-                            RootBridge.saveConfigs(context, newConfigs)
-                            if (!enabled) {
-                                RootBridge.forceStopPackage(app.packageName)
+                            val saved = RootBridge.saveConfigs(context, newConfigs)
+                            if (!saved) {
+                                configs = configs + (app.packageName to prevCfg)
+                                apps = apps.map {
+                                    if (it.packageName == app.packageName) it.copy(config = prevCfg) else it
+                                }
+                                showMessage("Failed to save config for ${app.appName}")
+                            } else {
+                                if (!enabled) {
+                                    RootBridge.forceStopPackage(app.packageName)
+                                }
+                                RootBridge.appendLocalLog(
+                                    context,
+                                    "INFO",
+                                    "Bridge ${if (enabled) "ENABLED" else "DISABLED"} for ${app.packageName} (spoof=${updatedCfg.spoofProfile.name})"
+                                )
                             }
-                            RootBridge.appendLocalLog(
-                                context,
-                                "INFO",
-                                "Bridge ${if (enabled) "ENABLED" else "DISABLED"} for ${app.packageName} (spoof=${updatedCfg.spoofProfile.name})"
-                            )
                         }
                     },
-                    onOpenConfig = { editingApp = it },
+                    onOpenConfig = { editingPackageName = it.packageName },
                     onLaunchApp = { app ->
                         PicoHaptics.click()
                         scope.launch {
-                            RootBridge.launchQuestApp(
+                            val result = RootBridge.launchQuestApp(
                                 context,
                                 app.packageName,
                                 useVrLaunch = bridgeEnabled && app.config.enabled
                             )
+                            showMessage(result)
                         }
                     }
                 )
@@ -206,8 +256,11 @@ fun PicoQuestBridgeApp() {
                     onToggleFileLog = { enabled ->
                         fileLogEnabled = enabled
                         scope.launch {
-                            RootBridge.setFileLogEnabled(context, enabled)
-                            if (enabled) {
+                            val ok = RootBridge.setFileLogEnabled(context, enabled)
+                            if (!ok) {
+                                fileLogEnabled = !enabled
+                                showMessage("Failed to update file logging")
+                            } else if (enabled) {
                                 RootBridge.appendLocalLog(context, "INFO", "Local .txt logging ENABLED")
                                 logs = RootBridge.readLogs(exportSnapshot = true)
                             }
@@ -218,13 +271,18 @@ fun PicoQuestBridgeApp() {
                             systemStatus = RootBridge.getSystemStatus(context)
                             fileLogEnabled = RootBridge.isFileLogEnabled()
                             logs = RootBridge.readLogs(exportSnapshot = fileLogEnabled)
+                            showMessage("Diagnostics refreshed")
                         }
                     },
                     onClearLogs = {
                         scope.launch {
                             RootBridge.clearLogs(context)
                             logs = emptyList()
+                            showMessage("Logs cleared")
                         }
+                    },
+                    onLogsCopied = { count ->
+                        showMessage("Copied $count log entries")
                     }
                 )
             }
@@ -234,24 +292,65 @@ fun PicoQuestBridgeApp() {
     editingApp?.let { app ->
         GameConfigSheet(
             app = app,
-            onDismiss = { editingApp = null },
+            onDismiss = { editingPackageName = null },
             onSave = { newCfg ->
                 PicoHaptics.click()
-                val newConfigs = configs.toMutableMap().apply { put(app.packageName, newCfg) }
+                val prevCfg = app.config
+                val newConfigs = configs + (app.packageName to newCfg)
                 configs = newConfigs
                 apps = apps.map {
                     if (it.packageName == app.packageName) it.copy(config = newCfg) else it
                 }
-                editingApp = null
+                editingPackageName = null
                 scope.launch {
-                    RootBridge.saveConfigs(context, newConfigs)
-                    RootBridge.appendLocalLog(
-                        context,
-                        "INFO",
-                        "Config saved for ${app.packageName}: spoof=${newCfg.spoofProfile.name}, hz=${newCfg.targetRefreshRate}"
-                    )
+                    val saved = RootBridge.saveConfigs(context, newConfigs)
+                    if (!saved) {
+                        configs = configs + (app.packageName to prevCfg)
+                        apps = apps.map {
+                            if (it.packageName == app.packageName) it.copy(config = prevCfg) else it
+                        }
+                        showMessage("Failed to save config for ${app.appName}")
+                    } else {
+                        RootBridge.appendLocalLog(
+                            context,
+                            "INFO",
+                            "Config saved for ${app.packageName}: spoof=${newCfg.spoofProfile.name}, hz=${newCfg.targetRefreshRate}"
+                        )
+                        showMessage("Saved ${app.appName}")
+                    }
                 }
             }
+        )
+    }
+}
+
+@Composable
+private fun StatusPill(label: String, active: Boolean) {
+    val contentColor by animateColorAsState(
+        targetValue = if (active) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error,
+        animationSpec = tween(220),
+        label = "statusPillColor"
+    )
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = Modifier
+            .background(
+                color = contentColor.copy(alpha = 0.12f),
+                shape = RoundedCornerShape(999.dp)
+            )
+            .padding(horizontal = 8.dp, vertical = 3.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(contentColor)
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = contentColor
         )
     }
 }

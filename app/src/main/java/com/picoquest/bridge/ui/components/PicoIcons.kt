@@ -109,7 +109,7 @@ object PicoIcons {
                 curveTo(4.84f, 11.36f, 4.8f, 11.69f, 4.8f, 12f)
                 reflectiveCurveToRelative(0.02f, 0.64f, 0.07f, 0.94f)
                 lineToRelative(-2.03f, 1.58f)
-                curveToRelative(-0.18f, -0.14f, -0.23f, 0.41f, -0.12f, 0.61f)
+                curveToRelative(-0.18f, 0.14f, -0.23f, 0.41f, -0.12f, 0.61f)
                 lineToRelative(1.92f, 3.32f)
                 curveToRelative(0.12f, 0.22f, 0.37f, 0.29f, 0.59f, 0.22f)
                 lineToRelative(2.39f, -0.96f)
@@ -204,6 +204,79 @@ object PicoIcons {
                 moveTo(19f, 4f); horizontalLineToRelative(-3.5f); lineToRelative(-1f, -1f)
                 horizontalLineToRelative(-5f); lineToRelative(-1f, 1f); horizontalLineTo(5f)
                 verticalLineToRelative(2f); horizontalLineToRelative(14f); verticalLineTo(4f); close()
+            }
+        }.build()
+    }
+
+    val Search: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "Search",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f
+        ).apply {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(15.5f, 14f); horizontalLineToRelative(-0.79f); lineToRelative(-0.28f, -0.27f)
+                curveTo(15.41f, 12.59f, 16f, 11.11f, 16f, 9.5f)
+                curveTo(16f, 5.91f, 13.09f, 3f, 9.5f, 3f)
+                reflectiveCurveTo(3f, 5.91f, 3f, 9.5f)
+                reflectiveCurveTo(5.91f, 16f, 9.5f, 16f)
+                curveToRelative(1.61f, 0f, 3.09f, -0.59f, 4.23f, -1.57f)
+                lineToRelative(0.27f, 0.28f); verticalLineToRelative(0.79f)
+                lineToRelative(5f, 4.99f); lineTo(20.49f, 19f); lineToRelative(-4.99f, -5f); close()
+                moveTo(9.5f, 14f)
+                curveTo(7.01f, 14f, 5f, 11.99f, 5f, 9.5f)
+                reflectiveCurveTo(7.01f, 5f, 9.5f, 5f)
+                reflectiveCurveTo(14f, 7.01f, 14f, 9.5f)
+                reflectiveCurveTo(11.99f, 14f, 9.5f, 14f); close()
+            }
+        }.build()
+    }
+
+    val Close: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "Close",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f
+        ).apply {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(19f, 6.41f); lineTo(17.59f, 5f); lineTo(12f, 10.59f)
+                lineTo(6.41f, 5f); lineTo(5f, 6.41f); lineTo(10.59f, 12f)
+                lineTo(5f, 17.59f); lineTo(6.41f, 19f); lineTo(12f, 13.41f)
+                lineTo(17.59f, 19f); lineTo(19f, 17.59f); lineTo(13.41f, 12f); close()
+            }
+        }.build()
+    }
+
+    val ExpandMore: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "ExpandMore",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f
+        ).apply {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(16.59f, 8.59f); lineTo(12f, 13.17f); lineTo(7.41f, 8.59f)
+                lineTo(6f, 10f); lineToRelative(6f, 6f); lineToRelative(6f, -6f); close()
+            }
+        }.build()
+    }
+
+    val KeyboardArrowUp: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "KeyboardArrowUp",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f
+        ).apply {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(7.41f, 15.41f); lineTo(12f, 10.83f); lineToRelative(4.59f, 4.58f)
+                lineTo(18f, 14f); lineToRelative(-6f, -6f); lineToRelative(-6f, 6f); close()
             }
         }.build()
     }

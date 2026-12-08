@@ -749,7 +749,7 @@ object RootBridge {
                 tag = tag,
                 message = msg,
                 raw = line,
-                id = "$idx:${line.hashCode()}"
+                id = line
             )
         }.reversed()
     }
