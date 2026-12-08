@@ -2,7 +2,7 @@
 SKIPUNZIP=0
 
 ui_print "****************************************"
-ui_print "       PicoQuestBridge v0.0.22          "
+ui_print "       PicoQuestBridge v0.0.23          "
 ui_print "  Meta Quest -> Pico Neo 3 Runtime      "
 ui_print "  Author: caiow                         "
 ui_print "****************************************"
@@ -12,6 +12,47 @@ if [ "$ARCH" != "arm64" ]; then
 fi
 
 BASE=/data/local/tmp/pico_quest_bridge
+
+get_prop_lc() {
+  getprop "$1" 2>/dev/null | tr '[:upper:]' '[:lower:]' | tr -d '\r\n'
+}
+
+PICO_MFR="$(get_prop_lc ro.product.manufacturer)"
+PICO_BRAND="$(get_prop_lc ro.product.brand)"
+PICO_MODEL="$(get_prop_lc ro.product.model)"
+PICO_DEVICE="$(get_prop_lc ro.product.device)"
+PICO_NAME="$(get_prop_lc ro.product.name)"
+PICO_PROD="$(get_prop_lc ro.build.product)"
+
+ui_print "- Device: manufacturer=$PICO_MFR brand=$PICO_BRAND model=$PICO_MODEL device=$PICO_DEVICE"
+
+IS_PICO_SYSTEM=0
+case "$PICO_MFR $PICO_BRAND" in
+  *pico*|*bytedance*) IS_PICO_SYSTEM=1 ;;
+esac
+
+PICO_MODEL_NAME=""
+case "$PICO_MODEL $PICO_DEVICE $PICO_NAME $PICO_PROD" in
+  *"pico 4 ultra"*|*a9210*) PICO_MODEL_NAME="Pico 4 Ultra" ;;
+  *"pico 4 pro"*|*"pico 4"*|*pico4*|*a8110*|*a8150*) PICO_MODEL_NAME="Pico 4 / 4 Pro" ;;
+  *"pico neo 3"*|*"pico neo3"*|*"neo 3"*|*neo3*|*a7h10*|*a7110*) PICO_MODEL_NAME="Pico Neo 3" ;;
+esac
+
+ALLOW_UNTRUSTED=0
+if [ -f "$BASE/allow_untrusted" ] || [ "${PQB_ALLOW_UNTRUSTED:-0}" = "1" ]; then
+  ALLOW_UNTRUSTED=1
+fi
+
+if [ "$IS_PICO_SYSTEM" = "1" ] && [ -n "$PICO_MODEL_NAME" ]; then
+  ui_print "- Verified Pico system: $PICO_MODEL_NAME"
+elif [ "$ALLOW_UNTRUSTED" = "1" ]; then
+  ui_print "! WARNING: Unverified/untrusted device allowed via allow_untrusted"
+else
+  ui_print "! Unsupported or non-Pico system detected."
+  ui_print "! Supported devices: Pico 4 Ultra, Pico 4 / 4 Pro, Pico Neo 3"
+  ui_print "! To bypass this check: touch $BASE/allow_untrusted"
+  abort "! Installation aborted: not a verified Pico system."
+fi
 mkdir -p "$BASE/logs"
 chmod 0771 /data/local/tmp 2>/dev/null || true
 chmod 1777 "$BASE" 2>/dev/null || true

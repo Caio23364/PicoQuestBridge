@@ -1,6 +1,44 @@
 # PicoQuestBridge [EXPERIMENTAL!!]
 
-**PicoQuestBridge** (by **caiow**) is a runtime compatibility layer designed to run unmodified **Meta Quest 1 / 2** APKs natively on the **Pico Neo 3** (Snapdragon XR2, `arm64-v8a`, Android 10/12, PICO OS 5.12.2) **without decompiling, patching, or re-signing the APKs**.
+![Platform](https://img.shields.io/badge/Platform-PICO_OS_5.12.2-00A8E8?style=flat-square)
+![Architecture](https://img.shields.io/badge/Arch-arm64--v8a-blue?style=flat-square)
+![Tested](https://img.shields.io/badge/Tested_On-Pico_Neo_3-brightgreen?style=flat-square)
+![Status](https://img.shields.io/badge/Status-Experimental-orange?style=flat-square)
+
+> **Runtime compatibility layer** to run unmodified **Meta Quest 1 / 2** APKs natively on **PICO OS** (`arm64-v8a`, Snapdragon XR2, PICO OS 5.12.2) **without decompiling, patching, or re-signing the APKs** — by **caiow**.
+
+---
+
+## Live Demo & Screenshots
+
+<p align="center">
+  <img src="docs/images/roblox_vr_demo.gif" width="460" alt="Unmodified Meta Quest Roblox running natively in VR on Pico Neo 3"/><br/>
+  <sub><b>Unmodified Meta Quest Roblox</b> running natively in VR on Pico Neo 3 (with 6DoF controller overlay &amp; Adreno RenderPass fix)</sub>
+</p>
+
+<table>
+  <tr>
+    <td align="center"><b>PicoQuestBridge Manager UI</b><br/><img src="docs/images/manager_ui.jpg" width="380" alt="PicoQuestBridge Manager UI"/></td>
+    <td align="center"><b>Meta Quest Roblox in VR</b><br/><img src="docs/images/roblox_vr.jpg" width="380" alt="Meta Quest Roblox running in VR on Pico Neo 3"/></td>
+  </tr>
+  <tr>
+    <td align="center"><b>Magisk / KernelSU Module</b><br/><img src="docs/images/magisk_module.jpg" width="380" alt="PicoQuestBridge Magisk Module"/></td>
+    <td align="center"><b>LSPosed / Vector Scope</b><br/><img src="docs/images/xposed_scope.jpg" width="380" alt="LSPosed / Vector Scope"/></td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2"><b>PICO OS App Launcher (Quest APKs + PicoQuestBridge)</b><br/><img src="docs/images/launcher_apps.jpg" width="380" alt="PICO OS App Launcher"/></td>
+  </tr>
+</table>
+
+---
+
+## Tested Quest APKs (Pico Neo 3 — PICO OS 5.12.2)
+
+| App / Game | Package Name | Notes |
+| :--- | :--- | :--- |
+| **Roblox** | `com.roblox.client` | Runs in native VR; enable **Fix Vulkan Adreno RenderPass Artifacts** (`fixVulkanLoadOp`) |
+| **Granny VR** | — | Tested on Pico Neo 3 |
+| **Anemirror** | `com.bb.Anemirror` | Unity-based Quest APK |
 
 ---
 
@@ -35,6 +73,7 @@
 ## Prerequisites
 
 - **Headset:** Pico Neo 3 (`arm64-v8a`, Snapdragon XR2, PICO OS / Android 10 or 12) with an **unlocked bootloader**.
+  > **Note:** It may work on other Pico headsets (e.g., Pico 4, Pico 4 Pro, Pico 4 Ultra), but at the moment it has **only been tested on the Pico Neo 3 running PICO OS 5.12.2**.
 - **Root + Zygisk:**
   - **Magisk** (with **Zygisk** enabled), **or**
   - **KernelSU** + **ZygiskNext**.
@@ -47,7 +86,7 @@
 ### Step 1: Flash the Module
 1. Download or build `PicoQuestBridge-v<version>.zip` (and optionally `PicoQuestBridge-v<version>.apk`).
 2. Open **Magisk** (or **KernelSU Manager**), go to **Modules -> Install from storage**, and select `PicoQuestBridge-v<version>.zip`.
-3. **Reboot** the headset.
+3. **Reboot** the headset and confirm **PicoQuestBridge** is active in your Modules list ([screenshot](docs/images/magisk_module.jpg)).
 4. After rebooting, confirm the **PicoQuestBridge** app appears in your app drawer. If it does not appear automatically, install `PicoQuestBridge-v<version>.apk` manually via ADB:
    ```bash
    adb install -r PicoQuestBridge-v<version>.apk
@@ -56,7 +95,7 @@
 ### Step 2: Configure LSPosed / Vector Scope (Required for VR Mode)
 1. Open **LSPosed** or **Vector** Manager.
 2. Go to **Modules** and enable **PicoQuestBridge**.
-3. Open the module **Scope** and make sure **all** of the following system packages are checked:
+3. Open the module **Scope** ([screenshot](docs/images/xposed_scope.jpg)) and make sure **all** of the following system packages are checked:
    - **`android`** (*System Framework / `system_server`*) — Decides whether an activity launches in VR Display 0 or a 2D virtual display.
    - **`com.picovr.systemext`** — PICO system extension service that enforces 2D vs VR launch policy (`handleStartActivityInner`, `handleNewA2DTask`).
    - **`com.picoxr.xrshell`** — PICO XR Shell package metadata queries.
@@ -66,7 +105,7 @@
 4. Also check **every Meta Quest game package** you want to run through the bridge.
 
 ### Step 3: Enable & Launch a Game
-1. Open **PicoQuestBridge** on your headset.
+1. Open **PicoQuestBridge** on your headset ([screenshot](docs/images/manager_ui.jpg)).
 2. Verify the top status badges show **Root**, **Zygisk**, and **Vector** as active.
 3. Ensure the global **"Bridge ACTIVE"** switch is turned **ON**.
 4. Find your installed Meta Quest APK in the app list and toggle its switch **ON**.
