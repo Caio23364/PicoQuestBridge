@@ -58,6 +58,7 @@ data class PackageConfig(
     val emulateFoveation: Boolean = true,
     val ignoreUnsupportedFbExt: Boolean = true,
     val simulateMetaServices: Boolean = true,
+    val fixVulkanLoadOp: Boolean = false,
     val controllerRenderMode: ControllerRenderMode = ControllerRenderMode.NATIVE_ONLY,
     val inputRemap: InputRemapConfig = InputRemapConfig()
 )

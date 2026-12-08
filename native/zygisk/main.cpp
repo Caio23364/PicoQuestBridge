@@ -432,6 +432,7 @@ public:
             JavaVM* vm = nullptr;
             if (env_->GetJavaVM(&vm) == JNI_OK && vm) {
                 pqb::openxr_set_java_vm(vm);
+                pqb::set_dlopen_java_vm(vm);
             }
         }
         pqb::openxr_apply_config(config_);

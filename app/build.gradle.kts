@@ -13,8 +13,8 @@ android {
         applicationId = "com.picoquest.bridge"
         minSdk = 29
         targetSdk = 34
-        versionCode = 19
-        versionName = "0.0.19"
+        versionCode = 22
+        versionName = "0.0.22"
     }
 
     buildTypes {

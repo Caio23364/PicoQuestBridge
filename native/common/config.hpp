@@ -52,6 +52,7 @@ struct PackageConfig {
     bool emulate_foveation = true;
     bool ignore_unsupported_fb_ext = true;
     bool simulate_meta_services = true;
+    bool fix_vulkan_load_op = false;
     ControllerRenderMode controller_render_mode = ControllerRenderMode::NATIVE_ONLY;
     InputRemapConfig input_remap{};
 };

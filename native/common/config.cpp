@@ -179,6 +179,7 @@ bool parse_package_config(const std::string& json, const std::string& package_na
     out_config.emulate_foveation = extract_bool(block, "emulateFoveation", true);
     out_config.ignore_unsupported_fb_ext = extract_bool(block, "ignoreUnsupportedFbExt", true);
     out_config.simulate_meta_services = extract_bool(block, "simulateMetaServices", true);
+    out_config.fix_vulkan_load_op = extract_bool(block, "fixVulkanLoadOp", false);
 
     std::string render_mode = extract_string(block, "controllerRenderMode", "NATIVE_ONLY");
     if (render_mode == "FB_RENDER_MODEL") {

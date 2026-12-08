@@ -270,6 +270,13 @@ fun GameConfigSheet(
                 onCheckedChange = { config = config.copy(simulateMetaServices = it) }
             )
 
+            RemapToggleRow(
+                title = "Fix Vulkan Adreno RenderPass Artifacts",
+                subtitle = "Replaces VK_ATTACHMENT_LOAD_OP_DONT_CARE with LOAD on color attachments to fix tiled UI corruption (e.g. Roblox)",
+                checked = config.fixVulkanLoadOp,
+                onCheckedChange = { config = config.copy(fixVulkanLoadOp = it) }
+            )
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End,

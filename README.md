@@ -15,9 +15,12 @@
 - **Offline Meta OS Services Simulation:**
   - `MetaServicesSimulator`, `MetaServiceBinders`, and `MetaOsCatalog` simulate Horizon OS v210 packages (`com.oculus.horizon`, `horizon.platform.service`, `horizon.platform.providers`, `com.oculus.ocms`, `com.oculus.guardian`, etc.), AIDL `Binder` transactions (`OVRServiceInterface`, `IHzPlatformService`), `ContentResolver` queries, and system permissions.
   - `pico_quest_helpers.dex` provides `com.oculus.os.*` stubs (`DeviceAuth`, `PreferencesManager`, `SettingsManager`, `VrApiManager`, etc.), PICO OpenXR IPC helpers, and `InputBridge`, plus Java `OculusPlatformSDK` entitlement bypass.
-- **Native ELF64 PLT/GOT `dlopen` Hooking & `RTLD_LOCAL` Isolation:**
-  - Hooks `dlopen` and `android_dlopen_ext` via Zygisk PLT hooks and a custom ELF64 PLT/GOT patcher (`dl_iterate_phdr`) with `__loader_dlopen` / `__loader_android_dlopen_ext` caller-namespace forwarding.
-  - Redirects `libopenxr_loader.so`, `libovrplatformloader*.so`, `libOVRPlugin.so`, `libpxrplatformloader.so`, and `libvrapi.so` to isolated `libpqb_*.so` shims in `/system/lib64/` loaded with `RTLD_LOCAL`.
+- **Native ELF64 PLT/GOT `dlopen` Hooking, Dynamic `DT_NEEDED` Redirection & `RTLD_LOCAL` Isolation:**
+  - Hooks `dlopen`, `android_dlopen_ext`, `dlsym`, and `__system_property_get` via Zygisk PLT hooks and a custom ELF64 PLT/GOT patcher (`dl_iterate_phdr`) with `__loader_dlopen` / `__loader_android_dlopen_ext` / `__loader_dlsym` caller-namespace forwarding.
+  - Dynamically inspects `DT_NEEDED` on app-owned `.so` libraries (supporting Unity, Unreal, Godot, and custom engines such as Roblox's `libroblox.so`) and redirects statically linked `xr*`, `ovr*`, `ovrp*`, and `vrapi_*` PLT/GOT slots without touching unrelated libraries.
+  - Redirects `libopenxr_loader.so`, `libovrplatformloader*.so`, `libOVRPlugin.so`, `libpxrplatformloader.so`, and `libvrapi.so` to isolated `libpqb_*.so` shims in `/system/lib64/` loaded with `RTLD_LOCAL`, automatically invoking `JNI_OnLoad(JavaVM*, nullptr)` for platform shims and guarding `libpqb_ovrplatform.so`'s vendor detection so Quest spoofing never misroutes to Meta's backend.
+- **Opt-In Vulkan Adreno RenderPass Fix (`fixVulkanLoadOp`):**
+  - Optional per-game toggle (**Fix Vulkan Adreno RenderPass Artifacts**, disabled by default) that intercepts `vkGetInstanceProcAddr` / `vkGetDeviceProcAddr` / `vkCreateRenderPass` / `vkCreateRenderPass2` via `dlsym` and converts color attachment `VK_ATTACHMENT_LOAD_OP_DONT_CARE` to `VK_ATTACHMENT_LOAD_OP_LOAD` (preserving `CLEAR` and depth/stencil attachments). Eliminates Adreno 650 GMEM tiled/flickering 2D UI corruption on Android 10 / PICO OS (verified on unmodified Meta Quest **Roblox**).
 - **OpenXR Runtime Hooks & Input Remapping:**
   - Intercepts `dlsym` and `xrGetInstanceProcAddr` to wrap OpenXR calls on top of OVRPort's interaction profile translation (`/interaction_profiles/oculus/touch_controller` -> `/interaction_profiles/bytedance/pico_neo3_controller`).
   - Supports Grip/Trigger swap, full per-button remapping (`InputRemapConfig`), thumbstick swap/Y-inversion, trigger-to-touch bridging, and controller pitch/yaw/position offsets.
@@ -71,7 +74,14 @@
    - **Spoof Profile:** `Quest 2 (hollywood)`, `Quest 1 (monterey)`, or `Disabled`.
    - **Meta OS Services Simulation:** Keep enabled for games requiring Horizon OS / Entitlement / `com.oculus.os.*` APIs.
    - **OpenXR & Controller Options:** Grip/Trigger swap, button remapping, thumbstick options, pitch/yaw/Y/Z pose offsets, target refresh rate, foveation emulation, and **Controller Render Mode** (`Native Only`, `XR_FB_render_model`, `3D System Overlay`, or `Both`).
+   - **Fix Vulkan Adreno RenderPass Artifacts (`fixVulkanLoadOp`):** Leave **OFF** by default for normal games. Turn **ON** for Vulkan Quest apps (such as **Roblox**) that show flickering, striped, or tiled 2D UI corruption on Pico Neo 3's Adreno 650 driver.
 6. Tap **Launch in VR** to start the game directly on the native VR display.
+
+### Example: Running Unmodified Meta Quest Roblox (`com.roblox.client`)
+1. Install the unmodified Meta Quest VR Roblox APK.
+2. Add `com.roblox.client` to your **LSPosed / Vector** scope alongside the 6 required system packages above.
+3. Open **PicoQuestBridge**, toggle **Roblox** **ON**, tap its settings card, and turn **Fix Vulkan Adreno RenderPass Artifacts** **ON** (keep `Spoof Profile = Quest 2`, `Emulate Foveated Rendering = ON`, and `Simulate Meta / Horizon OS Services = ON`).
+4. Save and tap **Launch in VR** — both the 3D world and floating 2D UI panels render cleanly at 72 FPS without APK patching.
 
 ---
 
@@ -160,6 +170,8 @@ gradle testDebugUnitTest
 - **Controllers are invisible or misaligned:**
   - Switch **Controller Render Mode** to **Overlay 3D** or **Both** in the game's config sheet.
   - Tune **Pitch**, **Yaw**, **Y**, and **Z** offsets to match the game's expected grip angle.
+- **Tiled, striped, or flickering 2D UI panels in Vulkan games (e.g., Roblox):**
+  - Open the game's configuration sheet in **PicoQuestBridge** and enable **Fix Vulkan Adreno RenderPass Artifacts** (`fixVulkanLoadOp`), then force-stop and relaunch the game. This replaces `VK_ATTACHMENT_LOAD_OP_DONT_CARE` with `VK_ATTACHMENT_LOAD_OP_LOAD` on color attachments so the Adreno 650 tiled renderer loads previous GMEM contents instead of displaying stale tile memory.
 - **Game crashes or hangs checking Meta services / entitlement:**
   - Enable **Simulate Meta Services** in the game's config sheet and verify `com.oculus.os.*` helper injection logs (`[Xposed][DexInject]` and `[Xposed][MetaSvc]`) in the Debug tab.
 - **Bootloop after flashing or updating:**
@@ -168,9 +180,17 @@ gradle testDebugUnitTest
 
 ---
 
-## Disclaimer
+## License, GPLv3 Compliance & Disclaimer
 
-PicoQuestBridge is a runtime compatibility layer intended solely for running **legally obtained** Meta Quest applications you own on your own Pico Neo 3 hardware. This repository does not include any copyrighted Meta Quest firmware, APKs, or proprietary Oculus system images. Third-party OVRPort runtime binaries are licensed under **GPLv3** and are fetched/staged at build time rather than vendored in source control.
+- **GPLv3 Compliance & Third-Party Runtime Shims:**
+  - **PicoQuestBridge** packages build-time staged **OVRPort** runtime shims (`libpqb_ovrport_openxr.so`, `libpqb_openxr_pico.so`, `libpqb_ovrplatform.so`, `libpqb_ovrplatform_meta.so`, `libpqb_ovrplatform_meta_q1.so`, `libpqb_ovrplugin.so`, `libpqb_pxrplatform.so`), which are derived from **[OVRPort](https://github.com/ovrport/app)** and licensed under the **[GNU General Public License v3.0 (GPLv3)](https://www.gnu.org/licenses/gpl-3.0.html)**.
+  - In strict compliance with **GPLv3**:
+    1. Third-party OVRPort binaries are **not vendored** in this Git repository; they are fetched/staged at build time (default version `3.4.3-aa54c3f`) from the official **[OVRPort Release Index](https://ovrp.crx.moe/api/v1/releases/index)** and linked to their upstream corresponding source code at **[https://github.com/ovrport/app](https://github.com/ovrport/app)**.
+    2. All modifications applied to those binaries during packaging are **100% transparent and reproducible** via [`tools/patch_soname.py`](tools/patch_soname.py) (which only rewrites ELF `DT_SONAME` and `DT_NEEDED` entries to `libpqb_*.so` for linker-namespace isolation), orchestrated by [`build.ps1`](build.ps1) and [`build.sh`](build.sh).
+    3. Any prebuilt release archive (`PicoQuestBridge-v<version>.zip` / `.apk`) distributed alongside GPLv3 components is provided under the terms of the **GNU General Public License v3.0**, with complete corresponding source code and build scripts publicly available in this repository ([`Caio23364/PicoQuestBridge`](https://github.com/Caio23364/PicoQuestBridge)).
+  - Additional open-source dependencies retain their respective upstream licenses: **Magisk / Zygisk** (GPLv3), **LSPosed** (GPLv3), **KernelSU** (GPLv2/GPLv3), **LIEF** (Apache 2.0), **Khronos OpenXR & Vulkan Headers** (Apache 2.0), and **AndroidX / Jetpack Compose / Kotlinx** (Apache 2.0).
+- **Disclaimer:**
+  - PicoQuestBridge is a runtime compatibility layer intended solely for running **legally obtained** Meta Quest applications you own on your own Pico Neo 3 hardware. This repository does not include any copyrighted Meta Quest firmware, APKs, or proprietary Oculus system images.
 
 ---
 
@@ -178,16 +198,16 @@ PicoQuestBridge is a runtime compatibility layer intended solely for running **l
 
 PicoQuestBridge builds on the shoulders of many open-source projects, references, and SDKs:
 
-- **[OVRPort (`ovrport/app`)](https://github.com/ovrport/app)** ([Release Index](https://ovrp.crx.moe/api/v1/releases/index)) — Primary compatibility reference and runtime shims (`libopenxr_loader`, `libovrplatformloader`, `libOVRPlugin`, `libpxrplatformloader`, OpenXR/controller profile translation).
+- **[OVRPort (`ovrport/app`)](https://github.com/ovrport/app)** ([Release Index](https://ovrp.crx.moe/api/v1/releases/index), **GPLv3**) — Primary compatibility reference and runtime shims (`libopenxr_loader`, `libovrplatformloader`, `libOVRPlugin`, `libpxrplatformloader`, OpenXR/controller profile translation).
 - **[pico-resfix (`hhhbwc/pico-resfix`)](https://github.com/hhhbwc/pico-resfix)** — Reference for PICO OS Xposed/LSPosed hooking patterns, display/resolution handling, and PICO system internals.
 - **[Pico2DockAndroid (`chaixshot/Pico2DockAndroid`)](https://github.com/chaixshot/Pico2DockAndroid)** — Reference for PICO OS 2D dock/window metadata (`pvr.2dtovr.mode`, `pico.vr.position`, `isPUI`, `pvr.vrshell.mode`) and native PICO controller haptics (`OSUIHelper` / `libvibration.so`).
-- **[Magisk & Zygisk (`topjohnwu/Magisk`)](https://github.com/topjohnwu/Magisk)** — Root framework, Magic Mount overlay, and Zygisk v4 API (`zygisk.hpp`, John "topjohnwu" Wu).
+- **[Magisk & Zygisk (`topjohnwu/Magisk`)](https://github.com/topjohnwu/Magisk)** (**GPLv3**) — Root framework, Magic Mount overlay, and Zygisk v4 API (`zygisk.hpp`, John "topjohnwu" Wu).
 - **[KernelSU (`tiann/KernelSU`)](https://github.com/tiann/KernelSU)** & **[ZygiskNext (`Dr-TSNG/ZygiskNext`)](https://github.com/Dr-TSNG/ZygiskNext)** — Kernel-based root and standalone Zygisk runtime support.
-- **[LSPosed (`LSPosed/LSPosed`)](https://github.com/LSPosed/LSPosed)** / **Vector** & **[Xposed Framework (`rovo89/XposedBridge`)](https://github.com/rovo89/XposedBridge)** — ART/Java hooking framework.
-- **[ByteDance ShadowHook (`bytedance/android-inline-hook`)](https://github.com/bytedance/android-inline-hook)** — Reference and prior inline hooking architecture for Android ART/Zygisk processes.
-- **[Khronos OpenXR](https://www.khronos.org/openxr/) & [Vulkan](https://www.vulkan.org/)** ([`KhronosGroup/OpenXR-SDK`](https://github.com/KhronosGroup/OpenXR-SDK), [`KhronosGroup/Vulkan-Docs`](https://github.com/KhronosGroup/Vulkan-Docs)) — OpenXR specification, interaction profiles, and Vulkan graphics API used for the in-VR overlay.
+- **[LSPosed (`LSPosed/LSPosed`)](https://github.com/LSPosed/LSPosed)** (**GPLv3**) / **Vector** & **[Xposed Framework (`rovo89/XposedBridge`)](https://github.com/rovo89/XposedBridge)** (**Apache 2.0**) — ART/Java hooking framework.
+- **[ByteDance ShadowHook (`bytedance/android-inline-hook`)](https://github.com/bytedance/android-inline-hook)** (**MIT**) — Reference and prior inline hooking architecture for Android ART/Zygisk processes.
+- **[Khronos OpenXR](https://www.khronos.org/openxr/) & [Vulkan](https://www.vulkan.org/)** ([`KhronosGroup/OpenXR-SDK`](https://github.com/KhronosGroup/OpenXR-SDK), [`KhronosGroup/Vulkan-Docs`](https://github.com/KhronosGroup/Vulkan-Docs), **Apache 2.0**) — OpenXR specification, interaction profiles, and Vulkan graphics API (`vkCreateRenderPass` / `vkCreateRenderPass2` hook and in-VR overlay).
 - **PICO Native XR SDK (`PxrApi`)** — ByteDance / PICO — Native PXR SDK headers used for the legacy `VrApi` shim.
 - **Oculus Mobile SDK (`VrApi`)** — Meta / Facebook Technologies, LLC — `VrApi_Config.h` reference definitions and Quest OS service interface study.
-- **[LIEF (`lief-project/LIEF`)](https://github.com/lief-project/LIEF)** — ELF `DT_SONAME` / `DT_NEEDED` patching in `tools/patch_soname.py`.
-- **Android Jetpack Compose, Material 3 & Kotlinx** — Google / JetBrains — Manager app UI and serialization stack.
+- **[LIEF (`lief-project/LIEF`)](https://github.com/lief-project/LIEF)** (**Apache 2.0**) — ELF `DT_SONAME` / `DT_NEEDED` patching in `tools/patch_soname.py`.
+- **Android Jetpack Compose, Material 3 & Kotlinx** (**Apache 2.0**) — Google / JetBrains — Manager app UI and serialization stack.
 - **Author:** **[caiow](https://github.com/Caio23364/PicoQuestBridge)**
