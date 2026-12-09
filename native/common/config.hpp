@@ -7,7 +7,8 @@ namespace pqb {
 enum class SpoofProfile {
     DISABLED = 0,
     QUEST_2 = 1,
-    QUEST_1 = 2
+    QUEST_1 = 2,
+    QUEST_3 = 3
 };
 
 enum class ControllerRenderMode {
@@ -46,12 +47,15 @@ struct PackageConfig {
     bool swap_grip_trigger = false;
     float controller_pitch_offset_deg = 0.0f;
     float controller_yaw_offset_deg = 0.0f;
+    float controller_roll_offset_deg = 0.0f;
+    float controller_pos_x_offset_m = 0.0f;
     float controller_pos_y_offset_m = 0.0f;
     float controller_pos_z_offset_m = 0.0f;
     int target_refresh_rate = 0;
     bool emulate_foveation = true;
     bool ignore_unsupported_fb_ext = true;
     bool simulate_meta_services = true;
+    bool spoof_oculus_audio = true;
     bool fix_vulkan_load_op = false;
     ControllerRenderMode controller_render_mode = ControllerRenderMode::NATIVE_ONLY;
     InputRemapConfig input_remap{};

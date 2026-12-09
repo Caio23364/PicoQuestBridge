@@ -162,7 +162,9 @@ bool parse_package_config(const std::string& json, const std::string& package_na
     if (!out_config.enabled) return false;
 
     std::string profile = extract_string(block, "spoofProfile", "QUEST_2");
-    if (profile == "QUEST_1") {
+    if (profile == "QUEST_3") {
+        out_config.spoof_profile = SpoofProfile::QUEST_3;
+    } else if (profile == "QUEST_1") {
         out_config.spoof_profile = SpoofProfile::QUEST_1;
     } else if (profile == "DISABLED") {
         out_config.spoof_profile = SpoofProfile::DISABLED;
@@ -173,12 +175,15 @@ bool parse_package_config(const std::string& json, const std::string& package_na
     out_config.swap_grip_trigger = extract_bool(block, "swapGripTrigger", false);
     out_config.controller_pitch_offset_deg = extract_float(block, "controllerPitchOffsetDeg", 0.0f);
     out_config.controller_yaw_offset_deg = extract_float(block, "controllerYawOffsetDeg", 0.0f);
+    out_config.controller_roll_offset_deg = extract_float(block, "controllerRollOffsetDeg", 0.0f);
+    out_config.controller_pos_x_offset_m = extract_float(block, "controllerPosXOffsetM", 0.0f);
     out_config.controller_pos_y_offset_m = extract_float(block, "controllerPosYOffsetM", 0.0f);
     out_config.controller_pos_z_offset_m = extract_float(block, "controllerPosZOffsetM", 0.0f);
     out_config.target_refresh_rate = extract_int(block, "targetRefreshRate", 0);
     out_config.emulate_foveation = extract_bool(block, "emulateFoveation", true);
     out_config.ignore_unsupported_fb_ext = extract_bool(block, "ignoreUnsupportedFbExt", true);
     out_config.simulate_meta_services = extract_bool(block, "simulateMetaServices", true);
+    out_config.spoof_oculus_audio = extract_bool(block, "spoofOculusAudio", true);
     out_config.fix_vulkan_load_op = extract_bool(block, "fixVulkanLoadOp", false);
 
     std::string render_mode = extract_string(block, "controllerRenderMode", "NATIVE_ONLY");

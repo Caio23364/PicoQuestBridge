@@ -5,6 +5,7 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 enum class SpoofProfile(val label: String) {
+    QUEST_3("Quest 3 (eureka)"),
     QUEST_2("Quest 2 (hollywood)"),
     QUEST_1("Quest 1 (monterey)"),
     DISABLED("Disabled")
@@ -52,12 +53,15 @@ data class PackageConfig(
     val swapGripTrigger: Boolean = false,
     val controllerPitchOffsetDeg: Float = 0f,
     val controllerYawOffsetDeg: Float = 0f,
+    val controllerRollOffsetDeg: Float = 0f,
+    val controllerPosXOffsetM: Float = 0f,
     val controllerPosYOffsetM: Float = 0f,
     val controllerPosZOffsetM: Float = 0f,
     val targetRefreshRate: Int = 0,
     val emulateFoveation: Boolean = true,
     val ignoreUnsupportedFbExt: Boolean = true,
     val simulateMetaServices: Boolean = true,
+    val spoofOculusAudio: Boolean = true,
     val fixVulkanLoadOp: Boolean = false,
     val controllerRenderMode: ControllerRenderMode = ControllerRenderMode.NATIVE_ONLY,
     val inputRemap: InputRemapConfig = InputRemapConfig()

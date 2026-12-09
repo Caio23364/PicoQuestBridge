@@ -7,10 +7,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <dlfcn.h>
+#include <fstream>
 #include <jni.h>
 #include <mutex>
+#include <sstream>
 #include <string>
+#include <sys/stat.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -199,8 +203,36 @@ constexpr const char* kPicoLegacyNeo3Profile = "/interaction_profiles/pico/neo3_
 
 std::atomic<int32_t> g_pitch_milli{0};
 std::atomic<int32_t> g_yaw_milli{0};
+std::atomic<int32_t> g_roll_milli{0};
+std::atomic<int32_t> g_pos_x_micro{0};
 std::atomic<int32_t> g_pos_y_micro{0};
 std::atomic<int32_t> g_pos_z_micro{0};
+
+struct HotReloadFileStamp {
+    dev_t dev = 0;
+    ino_t ino = 0;
+    off_t size = -1;
+    time_t mtime_sec = 0;
+    long mtime_nsec = 0;
+
+    bool matches(const struct stat& st) const {
+        return dev == st.st_dev &&
+               ino == st.st_ino &&
+               size == st.st_size &&
+               mtime_sec == st.st_mtim.tv_sec &&
+               mtime_nsec == st.st_mtim.tv_nsec;
+    }
+
+    static HotReloadFileStamp from(const struct stat& st) {
+        return {st.st_dev, st.st_ino, st.st_size, st.st_mtim.tv_sec, st.st_mtim.tv_nsec};
+    }
+};
+
+std::atomic<int64_t> g_last_reload_check_ms{0};
+std::mutex g_hot_reload_mutex;
+std::string g_package_name;
+HotReloadFileStamp g_hot_reload_stamp{};
+bool g_hot_reload_stamp_valid = false;
 std::atomic<bool> g_swap_grip_trigger{false};
 std::atomic<int> g_controller_render_mode{0};
 std::atomic<int> g_target_refresh_rate{0};
@@ -331,21 +363,16 @@ std::mutex g_spaces_mutex;
 // value: 0 = unknown, 1 = left hand, 2 = right hand
 std::unordered_map<XrSpace, int> g_action_spaces;
 
+int32_t to_milli(float value) {
+    return static_cast<int32_t>(std::lround(value * 1000.0f));
+}
+
 float read_milli(const std::atomic<int32_t>& slot) {
     return static_cast<float>(slot.load(std::memory_order_relaxed)) / 1000.0f;
 }
 
 void store_milli(std::atomic<int32_t>& slot, float value) {
-    slot.store(static_cast<int32_t>(std::lround(value * 1000.0f)), std::memory_order_relaxed);
-}
-
-XrQuaternionf euler_to_quat(float pitch_deg, float yaw_deg) {
-    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
-    const float p = pitch_deg * kDegToRad * 0.5f;
-    const float y = yaw_deg * kDegToRad * 0.5f;
-    const float cp = std::cos(p), sp = std::sin(p);
-    const float cy = std::cos(y), sy = std::sin(y);
-    return {sp * cy, cp * sy, -sp * sy, cp * cy};
+    slot.store(to_milli(value), std::memory_order_relaxed);
 }
 
 XrQuaternionf mul_quat(const XrQuaternionf& a, const XrQuaternionf& b) {
@@ -355,6 +382,17 @@ XrQuaternionf mul_quat(const XrQuaternionf& a, const XrQuaternionf& b) {
         a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
         a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
     };
+}
+
+XrQuaternionf euler_to_quat(float pitch_deg, float yaw_deg, float roll_deg) {
+    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+    const float p = pitch_deg * kDegToRad * 0.5f;
+    const float y = yaw_deg * kDegToRad * 0.5f;
+    const float r = roll_deg * kDegToRad * 0.5f;
+    const XrQuaternionf qy{0.0f, std::sin(y), 0.0f, std::cos(y)};
+    const XrQuaternionf qp{std::sin(p), 0.0f, 0.0f, std::cos(p)};
+    const XrQuaternionf qr{0.0f, 0.0f, std::sin(r), std::cos(r)};
+    return mul_quat(mul_quat(qy, qp), qr);
 }
 
 XrVector3f rotate_vec3_by_quat(const XrQuaternionf& q, float vx, float vy, float vz) {
@@ -1561,22 +1599,28 @@ XrResult hooked_xrLocateSpace(
 
     const float pitch = read_milli(g_pitch_milli);
     const float yaw = read_milli(g_yaw_milli);
+    const float roll = read_milli(g_roll_milli);
+    const float pos_x = read_milli(g_pos_x_micro) / 1000.0f;
     const float pos_y = read_milli(g_pos_y_micro) / 1000.0f;
     const float pos_z = read_milli(g_pos_z_micro) / 1000.0f;
 
+    const float eff_roll = (hand_kind == 1) ? -roll : roll;
+    const float eff_pos_x = (hand_kind == 1) ? -pos_x : pos_x;
+
     if ((location->locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) &&
-        (pitch != 0.0f || yaw != 0.0f)) {
-        const XrQuaternionf offset = euler_to_quat(pitch, yaw);
+        (pitch != 0.0f || yaw != 0.0f || eff_roll != 0.0f)) {
+        const XrQuaternionf offset = euler_to_quat(pitch, yaw, eff_roll);
         location->pose.orientation = mul_quat(location->pose.orientation, offset);
     }
     if ((location->locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) &&
-        (pos_y != 0.0f || pos_z != 0.0f)) {
+        (eff_pos_x != 0.0f || pos_y != 0.0f || pos_z != 0.0f)) {
         if (location->locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) {
-            const XrVector3f delta = rotate_vec3_by_quat(location->pose.orientation, 0.0f, pos_y, pos_z);
+            const XrVector3f delta = rotate_vec3_by_quat(location->pose.orientation, eff_pos_x, pos_y, pos_z);
             location->pose.position.x += delta.x;
             location->pose.position.y += delta.y;
             location->pose.position.z += delta.z;
         } else {
+            location->pose.position.x += eff_pos_x;
             location->pose.position.y += pos_y;
             location->pose.position.z += pos_z;
         }
@@ -1888,9 +1932,97 @@ XrResult hooked_xrDestroySession(XrSession session) {
     return orig(session);
 }
 
+void maybe_hot_reload_pose_offsets() {
+    struct timespec ts{};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return;
+    const int64_t now_ms =
+        static_cast<int64_t>(ts.tv_sec) * 1000LL + static_cast<int64_t>(ts.tv_nsec) / 1000000LL;
+    int64_t last_ms = g_last_reload_check_ms.load(std::memory_order_relaxed);
+    if (last_ms != 0 && (now_ms - last_ms) < 1000) {
+        return;
+    }
+    if (!g_last_reload_check_ms.compare_exchange_strong(last_ms, now_ms, std::memory_order_relaxed)) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(g_hot_reload_mutex);
+    if (g_package_name.empty()) return;
+
+    constexpr const char* kHotReloadConfigPath = "/data/local/tmp/pico_quest_bridge/enabled_packages.json";
+    struct stat st{};
+    if (stat(kHotReloadConfigPath, &st) != 0 || st.st_size <= 0) {
+        return;
+    }
+    if (g_hot_reload_stamp_valid && g_hot_reload_stamp.matches(st)) {
+        return;
+    }
+
+    std::ifstream ifs(kHotReloadConfigPath);
+    if (!ifs.is_open()) {
+        return;
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    const std::string json = oss.str();
+    if (json.empty()) {
+        return;
+    }
+
+    g_hot_reload_stamp = HotReloadFileStamp::from(st);
+    g_hot_reload_stamp_valid = true;
+
+    PackageConfig fresh_cfg{};
+    if (!parse_package_config(json, g_package_name, fresh_cfg)) {
+        return;
+    }
+
+    const int32_t new_pitch = to_milli(fresh_cfg.controller_pitch_offset_deg);
+    const int32_t new_yaw = to_milli(fresh_cfg.controller_yaw_offset_deg);
+    const int32_t new_roll = to_milli(fresh_cfg.controller_roll_offset_deg);
+    const int32_t new_pos_x = to_milli(fresh_cfg.controller_pos_x_offset_m * 1000.0f);
+    const int32_t new_pos_y = to_milli(fresh_cfg.controller_pos_y_offset_m * 1000.0f);
+    const int32_t new_pos_z = to_milli(fresh_cfg.controller_pos_z_offset_m * 1000.0f);
+    const bool new_invert_y = fresh_cfg.input_remap.invert_thumbstick_y;
+    const int new_render_mode = static_cast<int>(fresh_cfg.controller_render_mode);
+
+    const bool changed =
+        g_pitch_milli.load(std::memory_order_relaxed) != new_pitch ||
+        g_yaw_milli.load(std::memory_order_relaxed) != new_yaw ||
+        g_roll_milli.load(std::memory_order_relaxed) != new_roll ||
+        g_pos_x_micro.load(std::memory_order_relaxed) != new_pos_x ||
+        g_pos_y_micro.load(std::memory_order_relaxed) != new_pos_y ||
+        g_pos_z_micro.load(std::memory_order_relaxed) != new_pos_z ||
+        g_remap_invert_y.load(std::memory_order_relaxed) != new_invert_y ||
+        g_controller_render_mode.load(std::memory_order_relaxed) != new_render_mode;
+
+    g_pitch_milli.store(new_pitch, std::memory_order_relaxed);
+    g_yaw_milli.store(new_yaw, std::memory_order_relaxed);
+    g_roll_milli.store(new_roll, std::memory_order_relaxed);
+    g_pos_x_micro.store(new_pos_x, std::memory_order_relaxed);
+    g_pos_y_micro.store(new_pos_y, std::memory_order_relaxed);
+    g_pos_z_micro.store(new_pos_z, std::memory_order_relaxed);
+    g_remap_invert_y.store(new_invert_y, std::memory_order_relaxed);
+    g_controller_render_mode.store(new_render_mode, std::memory_order_relaxed);
+
+    if (changed) {
+        PQB_INFO(TAG,
+                 "Hot-reloaded pose offsets: pitch=%.2f yaw=%.2f roll=%.2f pos=(%.4f,%.4f,%.4f) invY=%d renderMode=%d",
+                 fresh_cfg.controller_pitch_offset_deg,
+                 fresh_cfg.controller_yaw_offset_deg,
+                 fresh_cfg.controller_roll_offset_deg,
+                 fresh_cfg.controller_pos_x_offset_m,
+                 fresh_cfg.controller_pos_y_offset_m,
+                 fresh_cfg.controller_pos_z_offset_m,
+                 new_invert_y ? 1 : 0,
+                 new_render_mode);
+    }
+}
+
 XrResult hooked_xrEndFrame(XrSession session, const void* frameEndInfo) {
     auto orig = g_orig_end_frame.load(std::memory_order_acquire);
     if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
+
+    maybe_hot_reload_pose_offsets();
 
     const int mode = g_controller_render_mode.load(std::memory_order_relaxed);
     if ((mode == static_cast<int>(ControllerRenderMode::OVERLAY_3D) ||
@@ -1961,9 +2093,16 @@ void openxr_set_java_vm(JavaVM* vm) {
     g_java_vm.store(vm, std::memory_order_release);
 }
 
+void openxr_set_package_name(const std::string& package_name) {
+    std::lock_guard<std::mutex> lock(g_hot_reload_mutex);
+    g_package_name = package_name;
+}
+
 void openxr_apply_config(const PackageConfig& cfg) {
     store_milli(g_pitch_milli, cfg.controller_pitch_offset_deg);
     store_milli(g_yaw_milli, cfg.controller_yaw_offset_deg);
+    store_milli(g_roll_milli, cfg.controller_roll_offset_deg);
+    store_milli(g_pos_x_micro, cfg.controller_pos_x_offset_m * 1000.0f);
     store_milli(g_pos_y_micro, cfg.controller_pos_y_offset_m * 1000.0f);
     store_milli(g_pos_z_micro, cfg.controller_pos_z_offset_m * 1000.0f);
     g_swap_grip_trigger.store(cfg.swap_grip_trigger, std::memory_order_relaxed);

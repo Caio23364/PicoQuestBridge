@@ -253,6 +253,12 @@ const char* const kEngineOpenxrPatchTargets[] = {
     "libgodot_android.so", "libgodotopenxrvendors.so",
 };
 
+const char* const kOculusAudioPatchTargets[] = {
+    "libovraudio64.so",
+    "libAudioPluginOculusSpatializer.so",
+    "libovraudio.so",
+};
+
 bool match_library_name(const char* filename, const char* target_soname) {
     if (!filename || !target_soname) return false;
     if (std::strcmp(filename, target_soname) == 0) return true;
@@ -301,6 +307,11 @@ bool is_elf_patch_target(const char* path) {
 bool is_engine_openxr_patch_target(const char* path) {
     return matches_list(path, kEngineOpenxrPatchTargets,
                         sizeof(kEngineOpenxrPatchTargets) / sizeof(kEngineOpenxrPatchTargets[0]));
+}
+
+bool is_oculus_audio_patch_target(const char* path) {
+    return matches_list(path, kOculusAudioPatchTargets,
+                        sizeof(kOculusAudioPatchTargets) / sizeof(kOculusAudioPatchTargets[0]));
 }
 
 struct RedirectTarget {
@@ -379,6 +390,7 @@ struct ElfPatchPolicy {
     bool patch_vrapi_syms = false;
     bool patch_ovrplatform_brand = false;
     bool patch_lemonloader = false;
+    bool patch_sysprop_only = false;
 };
 
 void* call_orig_dlopen(const char* filename, int flags) {
@@ -522,6 +534,15 @@ int patch_rela_table(uintptr_t base, const Elf64_Rela* table, size_t count,
         const char* sym_name = strtab + symtab[sym_idx].st_name;
         if (!sym_name) continue;
         void** slot = reinterpret_cast<void**>(base + table[i].r_offset);
+        if (policy.patch_sysprop_only) {
+            if (g_config.spoof_profile != SpoofProfile::DISABLED &&
+                std::strcmp(sym_name, "__system_property_get") == 0) {
+                if (page_batch.write_slot(slot, reinterpret_cast<void*>(hook_system_property_get), &g_old_system_property_get)) {
+                    patched++;
+                }
+            }
+            continue;
+        }
         if (std::strcmp(sym_name, "dlopen") == 0) {
             if (page_batch.write_slot(slot, reinterpret_cast<void*>(hook_dlopen), &g_old_dlopen)) patched++;
         } else if (std::strcmp(sym_name, "android_dlopen_ext") == 0) {
@@ -705,8 +726,11 @@ void patch_loaded_target_elfs_once(bool allow_defer, bool& want_preload, bool& w
     dl_iterate_phdr([](dl_phdr_info* info, size_t, void* data) -> int {
         if (!info || !info->dlpi_name || info->dlpi_addr == 0) return 0;
         const bool known_target = is_elf_patch_target(info->dlpi_name);
-        const bool app_candidate = !known_target && is_dynamic_app_elf_candidate(info->dlpi_name);
-        if (!known_target && !app_candidate) return 0;
+        const bool oculus_audio_target = g_config.spoof_oculus_audio &&
+                                         g_config.spoof_profile != SpoofProfile::DISABLED &&
+                                         is_oculus_audio_patch_target(info->dlpi_name);
+        const bool app_candidate = !known_target && !oculus_audio_target && is_dynamic_app_elf_candidate(info->dlpi_name);
+        if (!known_target && !app_candidate && !oculus_audio_target) return 0;
 
         char key_buf[64];
         std::snprintf(key_buf, sizeof(key_buf), "@%llx", static_cast<unsigned long long>(info->dlpi_addr));
@@ -727,7 +751,7 @@ void patch_loaded_target_elfs_once(bool allow_defer, bool& want_preload, bool& w
 
         auto* c = static_cast<PatchCtx*>(data);
         const bool pqb_shim = is_pqb_shim_library(info->dlpi_name);
-        if (c->allow_defer && !pqb_shim) {
+        if (c->allow_defer && !pqb_shim && !oculus_audio_target) {
             bool deferred = false;
             if ((elf.needed.openxr && !g_ovrport_openxr_handle.load(std::memory_order_acquire)) ||
                 (elf.needed.ovrplatform && !g_ovrplatform_handle.load(std::memory_order_acquire))) {
@@ -752,19 +776,25 @@ void patch_loaded_target_elfs_once(bool allow_defer, bool& want_preload, bool& w
             c->maps_loaded = true;
         }
 
-        const bool known_engine = is_engine_openxr_patch_target(info->dlpi_name);
         ElfPatchPolicy policy;
-        policy.patch_openxr_dlsym = known_engine || (app_candidate && elf.needed.any());
-        policy.patch_openxr_syms = known_engine || (!pqb_shim && elf.needed.openxr);
-        policy.patch_ovrplatform_syms = !pqb_shim && elf.needed.ovrplatform;
-        policy.patch_ovrplugin_syms = !pqb_shim && elf.needed.ovrplugin;
-        policy.patch_vrapi_syms = !pqb_shim && elf.needed.vrapi;
-        policy.patch_ovrplatform_brand = match_library_name(info->dlpi_name, "libpqb_ovrplatform.so");
-        policy.patch_lemonloader = match_library_name(info->dlpi_name, "libBootstrap.so");
+        if (oculus_audio_target) {
+            policy.patch_sysprop_only = true;
+        } else {
+            const bool known_engine = is_engine_openxr_patch_target(info->dlpi_name);
+            policy.patch_openxr_dlsym = known_engine || (app_candidate && elf.needed.any());
+            policy.patch_openxr_syms = known_engine || (!pqb_shim && elf.needed.openxr);
+            policy.patch_ovrplatform_syms = !pqb_shim && elf.needed.ovrplatform;
+            policy.patch_ovrplugin_syms = !pqb_shim && elf.needed.ovrplugin;
+            policy.patch_vrapi_syms = !pqb_shim && elf.needed.vrapi;
+            policy.patch_ovrplatform_brand = match_library_name(info->dlpi_name, "libpqb_ovrplatform.so");
+            policy.patch_lemonloader = match_library_name(info->dlpi_name, "libBootstrap.so");
+        }
 
         int n = apply_elf_patch(elf, policy, c->regions);
         if (n > 0) {
-            if (elf.needed.any()) {
+            if (oculus_audio_target) {
+                PQB_HOOK(TAG, "Oculus Audio SDK sysprop spoof active on %s (slots=%d)", info->dlpi_name, n);
+            } else if (elf.needed.any()) {
                 PQB_HOOK(TAG, "ELF64 PLT/GOT patched %s (slots=%d needed=oxr:%d,ovr:%d,ovrp:%d,vrapi:%d)",
                          info->dlpi_name, n,
                          elf.needed.openxr ? 1 : 0,
@@ -1031,23 +1061,56 @@ void hook_lemonloader_get_data_dir() {
 
 int hook_system_property_get(const char* name, char* value) {
     if (name && value && g_config.spoof_profile != SpoofProfile::DISABLED) {
-        const bool q2 = (g_config.spoof_profile == SpoofProfile::QUEST_2);
+        const char* model = nullptr;
+        const char* device = nullptr;
+        const char* board = nullptr;
+        const char* brand = "oculus";
+        const char* manufacturer = "Oculus";
+        const char* fingerprint = nullptr;
+        switch (g_config.spoof_profile) {
+            case SpoofProfile::QUEST_3:
+                model = "Quest 3";
+                device = "eureka";
+                board = "kalama";
+                brand = "oculus";
+                manufacturer = "Oculus";
+                fingerprint = "oculus/eureka/eureka:14/UP1A.231005.007.A1/52371960020200150:user/release-keys";
+                break;
+            case SpoofProfile::QUEST_2:
+                model = "Quest 2";
+                device = "hollywood";
+                board = "kona";
+                brand = "oculus";
+                manufacturer = "Oculus";
+                fingerprint = "oculus/hollywood/hollywood:14/UP1A.231005.007.A1/52371960020200150:user/release-keys";
+                break;
+            case SpoofProfile::QUEST_1:
+                model = "Quest";
+                device = "monterey";
+                board = "napali";
+                brand = "oculus";
+                manufacturer = "Oculus";
+                fingerprint = "oculus/monterey/monterey:10/QQ3A.200805.001/52371960020200150:user/release-keys";
+                break;
+            case SpoofProfile::DISABLED:
+                break;
+        }
         const char* spoofed = nullptr;
         if (std::strcmp(name, "ro.product.brand") == 0 ||
             std::strcmp(name, "ro.product.system.brand") == 0 ||
             std::strcmp(name, "ro.product.system_ext.brand") == 0 ||
             std::strcmp(name, "ro.product.product.brand") == 0) {
-            spoofed = "oculus";
+            spoofed = brand;
         } else if (std::strcmp(name, "ro.product.manufacturer") == 0 ||
                    std::strcmp(name, "ro.product.system.manufacturer") == 0 ||
                    std::strcmp(name, "ro.product.system_ext.manufacturer") == 0 ||
                    std::strcmp(name, "ro.product.product.manufacturer") == 0) {
-            spoofed = "Oculus";
+            spoofed = manufacturer;
         } else if (std::strcmp(name, "ro.product.model") == 0 ||
                    std::strcmp(name, "ro.product.system.model") == 0 ||
                    std::strcmp(name, "ro.product.system_ext.model") == 0 ||
                    std::strcmp(name, "ro.product.product.model") == 0) {
-            spoofed = q2 ? "Quest 2" : "Quest";
+            spoofed = model;
         } else if (std::strcmp(name, "ro.product.device") == 0 ||
                    std::strcmp(name, "ro.product.name") == 0 ||
                    std::strcmp(name, "ro.build.product") == 0 ||
@@ -1057,9 +1120,9 @@ int hook_system_property_get(const char* name, char* value) {
                    std::strcmp(name, "ro.product.system_ext.name") == 0 ||
                    std::strcmp(name, "ro.product.product.device") == 0 ||
                    std::strcmp(name, "ro.product.product.name") == 0) {
-            spoofed = q2 ? "hollywood" : "monterey";
+            spoofed = device;
         } else if (std::strcmp(name, "ro.product.board") == 0) {
-            spoofed = q2 ? "kona" : "napali";
+            spoofed = board;
         } else if (std::strcmp(name, "ro.ovr.os.api.version") == 0) {
             spoofed = "160";
         } else if (std::strcmp(name, "ro.vros.build.version") == 0) {
@@ -1069,9 +1132,7 @@ int hook_system_property_get(const char* name, char* value) {
         } else if (std::strcmp(name, "ro.build.fingerprint") == 0 ||
                    std::strcmp(name, "ro.system.build.fingerprint") == 0 ||
                    std::strcmp(name, "ro.system_ext.build.fingerprint") == 0) {
-            spoofed = q2
-                ? "oculus/hollywood/hollywood:14/UP1A.231005.007.A1/52371960020200150:user/release-keys"
-                : "oculus/monterey/monterey:10/QQ3A.200805.001/52371960020200150:user/release-keys";
+            spoofed = fingerprint;
         }
         if (spoofed) {
             size_t len = std::strlen(spoofed);

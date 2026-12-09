@@ -44,7 +44,9 @@ fun DiagnosticsScreen(
     onToggleFileLog: (Boolean) -> Unit,
     onRefresh: () -> Unit,
     onClearLogs: () -> Unit,
-    onLogsCopied: (Int) -> Unit = {}
+    onLogsCopied: (Int) -> Unit = {},
+    isExportingBundle: Boolean = false,
+    onExportBundle: () -> Unit = {}
 ) {
     var selectedLevel by remember { mutableStateOf<LogLevel?>(null) }
     val clipboard = LocalClipboardManager.current
@@ -167,7 +169,9 @@ fun DiagnosticsScreen(
                     }
 
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -202,6 +206,23 @@ fun DiagnosticsScreen(
                             Icon(PicoIcons.Delete, contentDescription = null, modifier = Modifier.size(14.dp))
                             Spacer(Modifier.width(4.dp))
                             Text("Clear", style = MaterialTheme.typography.labelSmall)
+                        }
+                        OutlinedButton(
+                            onClick = onExportBundle,
+                            enabled = !isExportingBundle,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.height(32.dp)
+                        ) {
+                            if (isExportingBundle) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 1.5.dp
+                                )
+                            } else {
+                                Icon(PicoIcons.Download, contentDescription = null, modifier = Modifier.size(14.dp))
+                            }
+                            Spacer(Modifier.width(4.dp))
+                            Text("Export .zip", style = MaterialTheme.typography.labelSmall)
                         }
                     }
                 }

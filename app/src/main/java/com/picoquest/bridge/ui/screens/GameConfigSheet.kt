@@ -29,7 +29,25 @@ import com.picoquest.bridge.data.InputRemapConfig
 import com.picoquest.bridge.data.PackageConfig
 import com.picoquest.bridge.data.SpoofProfile
 import com.picoquest.bridge.ui.components.PicoIcons
+import kotlin.math.abs
 import kotlin.math.roundToInt
+
+private data class PosePreset(
+    val label: String,
+    val pitchDeg: Float,
+    val yawDeg: Float,
+    val rollDeg: Float,
+    val posXM: Float,
+    val posYM: Float,
+    val posZM: Float
+)
+
+private val POSE_PRESETS = listOf(
+    PosePreset("Neutral", 0f, 0f, 0f, 0f, 0f, 0f),
+    PosePreset("Pico -> Touch", -12f, 0f, 0f, 0f, 0f, 0f),
+    PosePreset("FPS / Aim", -20f, 0f, 0f, 0f, 0f, 0.02f),
+    PosePreset("Saber / Racket", 15f, 0f, 0f, 0f, 0f, 0f)
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -306,6 +324,8 @@ internal fun GameConfigSheetContent(
                     config = config.copy(
                         controllerPitchOffsetDeg = 0f,
                         controllerYawOffsetDeg = 0f,
+                        controllerRollOffsetDeg = 0f,
+                        controllerPosXOffsetM = 0f,
                         controllerPosYOffsetM = 0f,
                         controllerPosZOffsetM = 0f
                     )
@@ -314,6 +334,37 @@ internal fun GameConfigSheetContent(
                 modifier = Modifier.testTag("reset_pose_offsets_button")
             ) {
                 Text("Reset Offsets", style = MaterialTheme.typography.labelSmall)
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            POSE_PRESETS.forEach { preset ->
+                val selected = abs(config.controllerPitchOffsetDeg - preset.pitchDeg) <= 0.5f &&
+                    abs(config.controllerYawOffsetDeg - preset.yawDeg) <= 0.5f &&
+                    abs(config.controllerRollOffsetDeg - preset.rollDeg) <= 0.5f &&
+                    abs(config.controllerPosXOffsetM - preset.posXM) <= 0.002f &&
+                    abs(config.controllerPosYOffsetM - preset.posYM) <= 0.002f &&
+                    abs(config.controllerPosZOffsetM - preset.posZM) <= 0.002f
+                FilterChip(
+                    selected = selected,
+                    onClick = {
+                        config = config.copy(
+                            controllerPitchOffsetDeg = preset.pitchDeg,
+                            controllerYawOffsetDeg = preset.yawDeg,
+                            controllerRollOffsetDeg = preset.rollDeg,
+                            controllerPosXOffsetM = preset.posXM,
+                            controllerPosYOffsetM = preset.posYM,
+                            controllerPosZOffsetM = preset.posZM
+                        )
+                    },
+                    label = { Text(preset.label, style = MaterialTheme.typography.labelSmall) },
+                    modifier = Modifier.height(28.dp)
+                )
             }
         }
 
@@ -331,6 +382,20 @@ internal fun GameConfigSheetContent(
             valueRange = -45f..45f
         )
 
+        Text("Roll Rotation: ${config.controllerRollOffsetDeg.roundToInt()}° (mirrored L)", style = MaterialTheme.typography.bodySmall)
+        Slider(
+            value = config.controllerRollOffsetDeg,
+            onValueChange = { config = config.copy(controllerRollOffsetDeg = it) },
+            valueRange = -45f..45f
+        )
+
+        Text("X Position: ${(config.controllerPosXOffsetM * 100f).roundToInt()} cm (mirrored L)", style = MaterialTheme.typography.bodySmall)
+        Slider(
+            value = config.controllerPosXOffsetM,
+            onValueChange = { config = config.copy(controllerPosXOffsetM = it) },
+            valueRange = -0.10f..0.10f
+        )
+
         Text("Y Position: ${(config.controllerPosYOffsetM * 100f).roundToInt()} cm", style = MaterialTheme.typography.bodySmall)
         Slider(
             value = config.controllerPosYOffsetM,
@@ -345,6 +410,12 @@ internal fun GameConfigSheetContent(
             valueRange = -0.10f..0.10f
         )
 
+        Text(
+            text = "Pose offsets hot-reload live (~1s) while the game is running.",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
         HorizontalDivider()
 
         Text("OpenXR (Zygisk Runtime Hooks)", style = MaterialTheme.typography.titleSmall)
@@ -354,7 +425,7 @@ internal fun GameConfigSheetContent(
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            listOf(0 to "Default", 72 to "72 Hz", 90 to "90 Hz").forEach { (hz, label) ->
+            listOf(0 to "Default", 72 to "72 Hz", 90 to "90 Hz", 120 to "120 Hz").forEach { (hz, label) ->
                 FilterChip(
                     selected = config.targetRefreshRate == hz,
                     onClick = { config = config.copy(targetRefreshRate = hz) },
@@ -395,6 +466,13 @@ internal fun GameConfigSheetContent(
             subtitle = "Emulates Horizon, OVRService, HzPlatformService, OCMS, providers, features, and Quest 2 OS permissions",
             checked = config.simulateMetaServices,
             onCheckedChange = { config = config.copy(simulateMetaServices = it) }
+        )
+
+        RemapToggleRow(
+            title = "Oculus Spatial Audio Spoof (libovraudio64.so)",
+            subtitle = "Spoofs device properties inside Oculus Audio SDK plugins so spatial audio initializes on Pico",
+            checked = config.spoofOculusAudio,
+            onCheckedChange = { config = config.copy(spoofOculusAudio = it) }
         )
 
         RemapToggleRow(

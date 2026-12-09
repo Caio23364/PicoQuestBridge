@@ -56,7 +56,9 @@ object RootBridge {
         "libunity.so",
         "libil2cpp.so",
         "libUE4.so",
-        "libUnreal.so"
+        "libUnreal.so",
+        "libovraudio64.so",
+        "libAudioPluginOculusSpatializer.so"
     )
     private val TIMESTAMP_PREFIX = Regex("^(\\d{2}:\\d{2}:\\d{2}\\.\\d{3}|\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}:\\d{2}\\.\\d{3})\\s+.*")
 
@@ -761,6 +763,112 @@ object RootBridge {
         if (valid.isEmpty()) return@withContext true
         val cmd = valid.joinToString("; ") { "am force-stop ${sh(it)}" }
         runSuSilent(cmd)
+    }
+
+    private fun readTextWithSuFallback(path: String): String? {
+        safeReadDirect(path)?.let { return it }
+        val (rc, out) = runSu("cat ${sh(path)} 2>/dev/null")
+        return if (rc == 0) out else null
+    }
+
+    suspend fun exportDiagnosticBundle(
+        context: Context,
+        status: SystemStatus,
+        apps: List<AppEntry>
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            val entries = LinkedHashMap<String, ByteArray>()
+
+            entries["device_info.txt"] =
+                DiagnosticBundleExporter.formatDeviceInfo(status, apps).toByteArray(Charsets.UTF_8)
+
+            readTextWithSuFallback(CONFIG_FILE)?.let {
+                entries["configs_enabled.json"] = it.toByteArray(Charsets.UTF_8)
+            }
+            readTextWithSuFallback(ALL_CONFIG_FILE)?.let {
+                entries["configs_all.json"] = it.toByteArray(Charsets.UTF_8)
+            }
+
+            val nativeLiveLog = readTextWithSuFallback(LIVE_LOG_FILE)
+            if (nativeLiveLog != null) {
+                entries["native_live.log"] = nativeLiveLog.toByteArray(Charsets.UTF_8)
+            }
+
+            val (_, rawLogcat) = runSu("logcat -d -v threadtime 2>/dev/null", timeoutSeconds = 20L)
+            val filteredLogcat = DiagnosticBundleExporter.filterLogcat(rawLogcat)
+            entries["logcat_filtered.txt"] = filteredLogcat.toByteArray(Charsets.UTF_8)
+
+            val combinedForXposed = buildString {
+                if (!nativeLiveLog.isNullOrBlank()) {
+                    appendLine(nativeLiveLog)
+                }
+                if (filteredLogcat.isNotBlank()) {
+                    append(filteredLogcat)
+                }
+            }
+            val xposedFiltered = DiagnosticBundleExporter.extractXposedLines(combinedForXposed)
+            entries["xposed_filtered.txt"] = xposedFiltered.toByteArray(Charsets.UTF_8)
+
+            val logsDirFile = File(LOGS_DIR)
+            val directLogFiles = runCatching {
+                if (logsDirFile.isDirectory && logsDirFile.canRead()) {
+                    logsDirFile.listFiles { f -> f.isFile && f.name.endsWith(".log") }
+                        ?.sortedByDescending { it.lastModified() }
+                        ?.take(20)
+                } else {
+                    null
+                }
+            }.getOrNull()
+
+            if (directLogFiles != null) {
+                for (logFile in directLogFiles) {
+                    readTextWithSuFallback(logFile.absolutePath)?.let { content ->
+                        entries["per_package/${logFile.name}"] = content.toByteArray(Charsets.UTF_8)
+                    }
+                }
+            } else {
+                val (lsRc, lsOut) = runSu("ls -1t $LOGS_DIR/*.log 2>/dev/null | head -n 20")
+                if (lsRc == 0 && lsOut.isNotBlank()) {
+                    for (line in lsOut.lineSequence()) {
+                        val path = line.trim()
+                        if (path.isEmpty()) continue
+                        val fileName = File(path).name
+                        if (!fileName.endsWith(".log") || fileName.contains('/')) continue
+                        readTextWithSuFallback(path)?.let { content ->
+                            entries["per_package/$fileName"] = content.toByteArray(Charsets.UTF_8)
+                        }
+                    }
+                }
+            }
+
+            val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val fileName = "PicoQuestBridge_diag_$timestamp.zip"
+            val tempZip = File(context.cacheDir, fileName)
+
+            try {
+                DiagnosticBundleExporter.buildZip(tempZip, entries)
+
+                val publicPath = "/sdcard/Download/$fileName"
+                val publicTmpPath = "$publicPath.tmp"
+                val copyCmd = "mkdir -p /sdcard/Download && " +
+                    "cp ${sh(tempZip.absolutePath)} ${sh(publicTmpPath)} && " +
+                    "chmod 0644 ${sh(publicTmpPath)} && " +
+                    "mv -f ${sh(publicTmpPath)} ${sh(publicPath)}"
+                if (runSuSilent(copyCmd)) {
+                    File(publicPath)
+                } else {
+                    val fallbackDir = context.getExternalFilesDir(null) ?: context.filesDir
+                    if (!fallbackDir.exists()) {
+                        fallbackDir.mkdirs()
+                    }
+                    val fallbackFile = File(fallbackDir, fileName)
+                    tempZip.copyTo(fallbackFile, overwrite = true)
+                    fallbackFile
+                }
+            } finally {
+                tempZip.delete()
+            }
+        }
     }
 
     suspend fun clearLogs(context: Context): Boolean = withContext(Dispatchers.IO) {

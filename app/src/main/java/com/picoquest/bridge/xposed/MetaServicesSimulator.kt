@@ -33,7 +33,7 @@ import java.util.concurrent.ConcurrentHashMap
 /**
  * Runtime Meta / Quest 2 Horizon OS service simulator injected into enabled Quest games.
  * Simulates:
- *  - Build & SystemProperties (hollywood / monterey, ro.ovr.os.api.version, ro.vros.build.version)
+ *  - Build & SystemProperties (eureka / hollywood / monterey, ro.ovr.os.api.version, ro.vros.build.version)
  *  - PackageManager (packages, signingInfo, features, services, providers, permissions)
  *  - Context permissions (com.oculus.permission.*, horizonos.permission.*, org.khronos.openxr.permission.*)
  *  - Context bindService / unbindService / startService (local AIDL Binders for OVRService, HzPlatformService, etc.)
@@ -109,11 +109,31 @@ object MetaServicesSimulator {
 
     private fun applyExtendedBuildSpoof(pkg: String, profile: SpoofProfile) {
         try {
-            val q2 = profile == SpoofProfile.QUEST_2
-            val model = if (q2) "Quest 2" else "Quest"
-            val device = if (q2) "hollywood" else "monterey"
-            val board = if (q2) "kona" else "napali"
-            val fp = if (q2) MetaOsCatalog.QUEST2_FINGERPRINT else MetaOsCatalog.QUEST1_FINGERPRINT
+            val model: String
+            val device: String
+            val board: String
+            val fp: String
+            when (profile) {
+                SpoofProfile.DISABLED -> return
+                SpoofProfile.QUEST_3 -> {
+                    model = "Quest 3"
+                    device = "eureka"
+                    board = "kalama"
+                    fp = MetaOsCatalog.QUEST3_FINGERPRINT
+                }
+                SpoofProfile.QUEST_2 -> {
+                    model = "Quest 2"
+                    device = "hollywood"
+                    board = "kona"
+                    fp = MetaOsCatalog.QUEST2_FINGERPRINT
+                }
+                SpoofProfile.QUEST_1 -> {
+                    model = "Quest"
+                    device = "monterey"
+                    board = "napali"
+                    fp = MetaOsCatalog.QUEST1_FINGERPRINT
+                }
+            }
 
             XposedHelpers.setStaticObjectField(Build::class.java, "BRAND", "oculus")
             XposedHelpers.setStaticObjectField(Build::class.java, "MANUFACTURER", "Oculus")

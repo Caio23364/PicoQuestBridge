@@ -63,6 +63,7 @@ fun PicoQuestBridgeApp() {
     var logs by remember { mutableStateOf<List<LogEntry>>(emptyList()) }
     var fileLogEnabled by remember { mutableStateOf(true) }
     var bridgeEnabled by remember { mutableStateOf(true) }
+    var isExportingBundle by remember { mutableStateOf(false) }
 
     val editingApp = remember(apps, editingPackageName) {
         editingPackageName?.let { pkg -> apps.firstOrNull { it.packageName == pkg } }
@@ -283,6 +284,25 @@ fun PicoQuestBridgeApp() {
                     },
                     onLogsCopied = { count ->
                         showMessage("Copied $count log entries")
+                    },
+                    isExportingBundle = isExportingBundle,
+                    onExportBundle = {
+                        if (!isExportingBundle) {
+                            isExportingBundle = true
+                            scope.launch {
+                                try {
+                                    RootBridge.exportDiagnosticBundle(context, systemStatus, apps)
+                                        .onSuccess { file ->
+                                            showMessage("Exported ${file.absolutePath}")
+                                        }
+                                        .onFailure { err ->
+                                            showMessage("Export failed: ${err.message}")
+                                        }
+                                } finally {
+                                    isExportingBundle = false
+                                }
+                            }
+                        }
                     }
                 )
             }

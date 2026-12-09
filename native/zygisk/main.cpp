@@ -435,6 +435,7 @@ public:
                 pqb::set_dlopen_java_vm(vm);
             }
         }
+        pqb::openxr_set_package_name(pkg_name_);
         pqb::openxr_apply_config(config_);
         pqb::install_plt_hooks(api_, config_, lib_dir_);
     }

@@ -19,6 +19,8 @@ object MetaOsCatalog {
     const val VIRTUAL_ATTESTATION_TOKEN = "pqb_simulated_integrity_attestation"
     const val QUEST2_OS_API_VERSION = 160
     const val QUEST2_VROS_BUILD_VERSION = 210
+    const val QUEST3_FINGERPRINT =
+        "oculus/eureka/eureka:14/UP1A.231005.007.A1/52371960020200150:user/release-keys"
     const val QUEST2_FINGERPRINT =
         "oculus/hollywood/hollywood:14/UP1A.231005.007.A1/52371960020200150:user/release-keys"
     const val QUEST1_FINGERPRINT =
@@ -462,12 +464,31 @@ object MetaOsCatalog {
     }
 
     fun systemPropertiesFor(profile: SpoofProfile): Map<String, String> {
-        if (profile == SpoofProfile.DISABLED) return emptyMap()
-        val q2 = profile == SpoofProfile.QUEST_2
-        val model = if (q2) "Quest 2" else "Quest"
-        val device = if (q2) "hollywood" else "monterey"
-        val board = if (q2) "kona" else "napali"
-        val fp = if (q2) QUEST2_FINGERPRINT else QUEST1_FINGERPRINT
+        val model: String
+        val device: String
+        val board: String
+        val fp: String
+        when (profile) {
+            SpoofProfile.DISABLED -> return emptyMap()
+            SpoofProfile.QUEST_3 -> {
+                model = "Quest 3"
+                device = "eureka"
+                board = "kalama"
+                fp = QUEST3_FINGERPRINT
+            }
+            SpoofProfile.QUEST_2 -> {
+                model = "Quest 2"
+                device = "hollywood"
+                board = "kona"
+                fp = QUEST2_FINGERPRINT
+            }
+            SpoofProfile.QUEST_1 -> {
+                model = "Quest"
+                device = "monterey"
+                board = "napali"
+                fp = QUEST1_FINGERPRINT
+            }
+        }
         return mapOf(
             "ro.product.brand" to "oculus",
             "ro.product.manufacturer" to "Oculus",

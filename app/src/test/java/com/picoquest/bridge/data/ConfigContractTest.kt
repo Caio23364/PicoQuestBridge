@@ -96,6 +96,34 @@ class ConfigContractTest {
     }
 
     @Test
+    fun `encodeCompact and decodeValidated round-trip quest 3 and 6dof audio fields`() {
+        val original = mapOf(
+            "com.example.q3" to PackageConfig(
+                enabled = true,
+                spoofProfile = SpoofProfile.QUEST_3,
+                controllerPitchOffsetDeg = -15f,
+                controllerYawOffsetDeg = 5f,
+                controllerRollOffsetDeg = -8f,
+                controllerPosXOffsetM = 0.02f,
+                controllerPosYOffsetM = -0.01f,
+                controllerPosZOffsetM = 0.03f,
+                targetRefreshRate = 120,
+                spoofOculusAudio = false
+            )
+        )
+        val compact = ConfigContract.encodeCompact(original)
+        val decoded = ConfigContract.decodeValidated(compact)
+        assertEquals(original, decoded)
+
+        val legacy = ConfigContract.decodeValidated("""{"com.example.legacy":{"enabled":true,"spoofProfile":"QUEST_2"}}""")
+        assertNotNull(legacy)
+        val cfg = legacy!!["com.example.legacy"]!!
+        assertEquals(0f, cfg.controllerRollOffsetDeg)
+        assertEquals(0f, cfg.controllerPosXOffsetM)
+        assertTrue(cfg.spoofOculusAudio)
+    }
+
+    @Test
     fun `parseVirtualDisplayPackage extracts valid package names only`() {
         assertEquals("com.bb.Anemirror", ConfigContract.parseVirtualDisplayPackage("NS_APP[com.bb.Anemirror]"))
         assertNull(ConfigContract.parseVirtualDisplayPackage("NS_INPUT_METHOD"))

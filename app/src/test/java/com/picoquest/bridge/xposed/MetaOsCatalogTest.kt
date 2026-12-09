@@ -95,6 +95,16 @@ class MetaOsCatalogTest {
 
     @Test
     fun systemPropertiesMatchProfileAndDisabledIsEmpty() {
+        val q3 = MetaOsCatalog.systemPropertiesFor(SpoofProfile.QUEST_3)
+        assertEquals("oculus", q3["ro.product.brand"])
+        assertEquals("Oculus", q3["ro.product.manufacturer"])
+        assertEquals("Quest 3", q3["ro.product.model"])
+        assertEquals("eureka", q3["ro.product.device"])
+        assertEquals("kalama", q3["ro.product.board"])
+        assertEquals(MetaOsCatalog.QUEST3_FINGERPRINT, q3["ro.build.fingerprint"])
+        assertEquals("160", q3["ro.ovr.os.api.version"])
+        assertEquals("210", q3["ro.vros.build.version"])
+
         val q2 = MetaOsCatalog.systemPropertiesFor(SpoofProfile.QUEST_2)
         assertEquals("Oculus", q2["ro.product.manufacturer"])
         assertEquals("Quest 2", q2["ro.product.model"])
