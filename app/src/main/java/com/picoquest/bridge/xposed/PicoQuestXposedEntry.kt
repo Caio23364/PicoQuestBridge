@@ -70,6 +70,20 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
     private val launchStack = LaunchPackageStack()
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
+        // Never let an unexpected error escape into the host process. system_server is in
+        // our Xposed scope, so an uncaught exception here would take the whole UI down
+        // with it and produce a boot loop.
+        try {
+            installHooksQuietly(lpparam)
+        } catch (t: Throwable) {
+            try {
+                Log.e(TAG, "[Xposed] hook setup failed for ${lpparam.packageName}: ${t.javaClass.simpleName}: ${t.message}")
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun installHooksQuietly(lpparam: XC_LoadPackage.LoadPackageParam) {
         Log.i(TAG, "[Xposed] entry pkg=${lpparam.packageName} proc=${lpparam.processName}")
         val pkg = lpparam.packageName
         if (XposedConfigReader.processTag == "unknown" || pkg in PICO_SHELL_PACKAGES) {

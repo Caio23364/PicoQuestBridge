@@ -6,6 +6,28 @@ LEGACY=/data/adb/pico_quest_bridge
 
 mkdir -p "$BASE/logs" 2>/dev/null || true
 
+# --- Boot-loop guard --------------------------------------------------------
+# Each boot increments a counter; service.sh clears it once the system finished
+# booting. If we never get there MAX_BOOT_ATTEMPTS times in a row, drop every
+# risky surface for the next boot: the global kill switch stops the Xposed hooks
+# and the Zygisk config, and $MODDIR/disable stops Magisk from mounting the
+# module at all. That guarantees a clean recovery boot without a PC.
+BOOT_FILE="$BASE/boot_attempts"
+MAX_BOOT_ATTEMPTS=3
+BOOT_COUNT=$(cat "$BOOT_FILE" 2>/dev/null | tr -dc '0-9')
+[ -z "$BOOT_COUNT" ] && BOOT_COUNT=0
+BOOT_COUNT=$((BOOT_COUNT + 1))
+printf '%s\n' "$BOOT_COUNT" > "$BOOT_FILE" 2>/dev/null || true
+chmod 0644 "$BOOT_FILE" 2>/dev/null || true
+if [ "$BOOT_COUNT" -gt "$MAX_BOOT_ATTEMPTS" ]; then
+  printf '1\n' > "$BASE/disable" 2>/dev/null || true
+  chmod 0644 "$BASE/disable" 2>/dev/null || true
+  printf 'PicoQuestBridge disabled by boot-loop guard after %s unclean boots\n' \
+    "$MAX_BOOT_ATTEMPTS" >> "$BASE/logs/boot_guard.log" 2>/dev/null || true
+  printf '0\n' > "$BOOT_FILE" 2>/dev/null || true
+  : > "$MODDIR/disable" 2>/dev/null || true
+fi
+
 chmod 0771 /data/local/tmp 2>/dev/null || true
 chmod 1777 "$BASE" 2>/dev/null || true
 chmod 0777 "$BASE/logs" 2>/dev/null || true

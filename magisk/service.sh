@@ -3,8 +3,10 @@ MODDIR=${0%/*}
 
 (
   i=0
-  while [ "$i" -lt 60 ]; do
-    if [ "$(getprop sys.boot_completed)" = "1" ] && pm path android >/dev/null 2>&1; then
+  while [ "$i" -lt 90 ]; do
+    BOOT_DONE=$(getprop sys.boot_completed 2>/dev/null)
+    [ -z "$BOOT_DONE" ] && BOOT_DONE=$(getprop dev.bootcomplete 2>/dev/null)
+    if [ "$BOOT_DONE" = "1" ] && pm path android >/dev/null 2>&1; then
       break
     fi
     sleep 2
@@ -13,6 +15,14 @@ MODDIR=${0%/*}
 
   BASE=/data/local/tmp/pico_quest_bridge
   mkdir -p "$BASE/logs" 2>/dev/null || true
+
+  # Clear the boot-loop guard counter only when the system actually finished
+  # booting; if we are looping, the counter must keep accumulating.
+  if [ "$BOOT_DONE" = "1" ]; then
+    printf '0\n' > "$BASE/boot_attempts" 2>/dev/null || true
+    chmod 0644 "$BASE/boot_attempts" 2>/dev/null || true
+  fi
+
   chmod 0771 /data/local/tmp 2>/dev/null || true
   chmod 1777 "$BASE" 2>/dev/null || true
   chmod 0777 "$BASE/logs" 2>/dev/null || true
