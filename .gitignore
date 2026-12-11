@@ -2,6 +2,7 @@
 build/
 app/build/
 native/build/
+native/build-host/
 dist/
 .gradle/
 .kotlin/

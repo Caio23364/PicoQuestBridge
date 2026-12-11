@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
+#include <type_traits>
 
 namespace pqb {
 
@@ -26,6 +28,34 @@ enum class ControllerInputSource {
     SECONDARY_BY = 4,
     THUMBSTICK_CLICK = 5,
     MENU = 6
+};
+
+enum class PassthroughMode : int32_t {
+    AUTO = 0,
+    FORCE_ON = 1,
+    DISABLED = 2
+};
+
+enum class ColorSpaceMode : int32_t {
+    AUTO_GAME = 0,
+    REC709 = 1,
+    QUEST_2 = 2,
+    P3 = 3,
+    SRGB_LINEAR = 4,
+    VIVID_BOOST = 5
+};
+
+enum class UpscalerMode : int32_t {
+    OFF = 0,
+    SGSR_V1 = 1,
+    FSR_1_EASU_RCAS = 2,
+    FSR_1_EASU_ONLY = 3
+};
+
+enum class SpaceWarpMode : int32_t {
+    DISABLED = 0,
+    NATIVE_PASSTHROUGH = 1,
+    COMPAT_EMULATE = 2
 };
 
 struct InputRemapConfig {
@@ -59,7 +89,23 @@ struct PackageConfig {
     bool fix_vulkan_load_op = false;
     ControllerRenderMode controller_render_mode = ControllerRenderMode::NATIVE_ONLY;
     InputRemapConfig input_remap{};
+    PassthroughMode passthrough_mode = PassthroughMode::AUTO;
+    bool enable_spatial_scene = true;
+    ColorSpaceMode color_space_mode = ColorSpaceMode::AUTO_GAME;
+    bool emulate_composition_layers = true;
+    UpscalerMode upscaler_mode = UpscalerMode::OFF;
+    float resolution_scale = 1.0f;
+    float upscaler_sharpness = 0.50f;
+    SpaceWarpMode space_warp_mode = SpaceWarpMode::DISABLED;
+    bool emulate_hand_tracking_ext = true;
+    bool controller_hand_fallback = false;
+    bool emulate_haptic_pcm = true;
+    bool emulate_social_tracking = true;
+    bool enable_ovr_platform_shim = true;
 };
+
+static_assert(std::is_trivially_copyable_v<PackageConfig>,
+              "PackageConfig must remain trivially copyable for CompanionReply IPC");
 
 constexpr const char* kManagerPackage = "com.picoquest.bridge";
 

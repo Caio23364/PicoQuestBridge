@@ -1,6 +1,8 @@
 #include "config.hpp"
 
+#include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -143,6 +145,39 @@ ControllerInputSource parse_input_source(const std::string& val) {
     return ControllerInputSource::DEFAULT;
 }
 
+PassthroughMode parse_passthrough_mode(const std::string& val) {
+    if (val == "FORCE_ON") return PassthroughMode::FORCE_ON;
+    if (val == "DISABLED") return PassthroughMode::DISABLED;
+    return PassthroughMode::AUTO;
+}
+
+ColorSpaceMode parse_color_space_mode(const std::string& val) {
+    if (val == "REC709") return ColorSpaceMode::REC709;
+    if (val == "QUEST_2") return ColorSpaceMode::QUEST_2;
+    if (val == "P3") return ColorSpaceMode::P3;
+    if (val == "SRGB_LINEAR") return ColorSpaceMode::SRGB_LINEAR;
+    if (val == "VIVID_BOOST") return ColorSpaceMode::VIVID_BOOST;
+    return ColorSpaceMode::AUTO_GAME;
+}
+
+UpscalerMode parse_upscaler_mode(const std::string& val) {
+    if (val == "SGSR_V1") return UpscalerMode::SGSR_V1;
+    if (val == "FSR_1_EASU_RCAS") return UpscalerMode::FSR_1_EASU_RCAS;
+    if (val == "FSR_1_EASU_ONLY") return UpscalerMode::FSR_1_EASU_ONLY;
+    return UpscalerMode::OFF;
+}
+
+SpaceWarpMode parse_space_warp_mode(const std::string& val) {
+    if (val == "NATIVE_PASSTHROUGH") return SpaceWarpMode::NATIVE_PASSTHROUGH;
+    if (val == "COMPAT_EMULATE") return SpaceWarpMode::COMPAT_EMULATE;
+    return SpaceWarpMode::DISABLED;
+}
+
+float clamp_finite(float val, float min_val, float max_val, float def_val) {
+    if (!std::isfinite(val)) return def_val;
+    return std::clamp(val, min_val, max_val);
+}
+
 } // namespace
 
 bool parse_package_config(const std::string& json, const std::string& package_name,
@@ -210,6 +245,20 @@ bool parse_package_config(const std::string& json, const std::string& package_na
         out_config.input_remap.menu_source = parse_input_source(extract_string(remap, "menuSource", "DEFAULT"));
         out_config.input_remap.bridge_trigger_to_touch = extract_bool(remap, "bridgeTriggerToTouch", false);
     }
+
+    out_config.passthrough_mode = parse_passthrough_mode(extract_string(block, "passthroughMode", "AUTO"));
+    out_config.enable_spatial_scene = extract_bool(block, "enableSpatialScene", true);
+    out_config.color_space_mode = parse_color_space_mode(extract_string(block, "colorSpaceMode", "AUTO_GAME"));
+    out_config.emulate_composition_layers = extract_bool(block, "emulateCompositionLayers", true);
+    out_config.upscaler_mode = parse_upscaler_mode(extract_string(block, "upscalerMode", "OFF"));
+    out_config.resolution_scale = clamp_finite(extract_float(block, "resolutionScale", 1.0f), 0.50f, 1.25f, 1.0f);
+    out_config.upscaler_sharpness = clamp_finite(extract_float(block, "upscalerSharpness", 0.50f), 0.0f, 1.0f, 0.50f);
+    out_config.space_warp_mode = parse_space_warp_mode(extract_string(block, "spaceWarpMode", "DISABLED"));
+    out_config.emulate_hand_tracking_ext = extract_bool(block, "emulateHandTrackingExt", true);
+    out_config.controller_hand_fallback = extract_bool(block, "controllerHandFallback", false);
+    out_config.emulate_haptic_pcm = extract_bool(block, "emulateHapticPcm", true);
+    out_config.emulate_social_tracking = extract_bool(block, "emulateSocialTracking", true);
+    out_config.enable_ovr_platform_shim = extract_bool(block, "enableOvrPlatformShim", true);
 
     return true;
 }

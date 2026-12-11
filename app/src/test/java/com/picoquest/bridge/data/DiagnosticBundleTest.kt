@@ -88,7 +88,11 @@ class DiagnosticBundleTest {
             config = PackageConfig(
                 enabled = true,
                 spoofProfile = SpoofProfile.QUEST_3,
-                targetRefreshRate = 90
+                targetRefreshRate = 90,
+                upscalerMode = UpscalerMode.SGSR_V1,
+                resolutionScale = 0.85f,
+                passthroughMode = PassthroughMode.FORCE_ON,
+                spaceWarpMode = SpaceWarpMode.NATIVE_PASSTHROUGH
             )
         )
         val disabledApp = AppEntry(
@@ -111,6 +115,9 @@ class DiagnosticBundleTest {
         assertTrue(info.contains("com.beatgames.beatsaber"))
         assertTrue(info.contains("QUEST_3"))
         assertTrue(info.contains("90"))
+        assertTrue(info.contains("upscaler=SGSR_V1(85%)"))
+        assertTrue(info.contains("passthrough=FORCE_ON"))
+        assertTrue(info.contains("spaceWarp=NATIVE_PASSTHROUGH"))
         assertTrue(info.contains("libopenxr_loader.so"))
         assertTrue(info.contains("libovraudio64.so"))
         assertFalse(info.contains("com.example.disabled"))

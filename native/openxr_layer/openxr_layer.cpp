@@ -1,6 +1,14 @@
 #include "openxr_hooks.hpp"
 #include "controller_mesh.hpp"
 #include "vk_overlay.hpp"
+#include "xr_composition.hpp"
+#include "xr_event_queue.hpp"
+#include "xr_hand_tracking.hpp"
+#include "xr_haptics_touch.hpp"
+#include "xr_passthrough.hpp"
+#include "xr_social_tracking.hpp"
+#include "xr_spatial_scene.hpp"
+#include "xr_upscaler.hpp"
 #include "logger.hpp"
 
 #include <atomic>
@@ -51,22 +59,6 @@ constexpr XrSessionState XR_SESSION_STATE_FOCUSED = 5;
 constexpr XrSpaceLocationFlags XR_SPACE_LOCATION_ORIENTATION_VALID_BIT = 0x00000001ULL;
 constexpr XrSpaceLocationFlags XR_SPACE_LOCATION_POSITION_VALID_BIT = 0x00000002ULL;
 
-struct XrVector2f { float x, y; };
-struct XrVector3f { float x, y, z; };
-struct XrQuaternionf { float x, y, z, w; };
-
-struct XrPosef {
-    XrQuaternionf orientation;
-    XrVector3f position;
-};
-
-struct XrSpaceLocation {
-    XrStructureType type;
-    void* next;
-    XrSpaceLocationFlags locationFlags;
-    XrPosef pose;
-};
-
 struct XrActionSuggestedBinding {
     uint64_t action;
     XrPath binding;
@@ -99,12 +91,6 @@ struct XrSessionActionSetsAttachInfo {
     const void* next;
     uint32_t countActionSets;
     const XrActionSet* actionSets;
-};
-
-struct XrEventDataBuffer {
-    XrStructureType type;
-    const void* next;
-    uint8_t varying[4000];
 };
 
 struct XrEventDataSessionStateChanged {
@@ -172,6 +158,10 @@ using PFN_xrVoidFunction = void (*)(void);
 using PFN_xrGetInstanceProcAddr = XrResult (*)(XrInstance, const char*, PFN_xrVoidFunction*);
 using PFN_xrCreateInstance = XrResult (*)(const void*, XrInstance*);
 using PFN_xrDestroyInstance = XrResult (*)(XrInstance);
+using PFN_xrGetSystem = XrResult (*)(XrInstance, const void*, XrSystemId*);
+using PFN_xrGetReferenceSpaceBoundsRect = XrResult (*)(XrInstance, XrSystemId, XrReferenceSpaceType, XrExtent2Df*);
+using PFN_xrGetSystemProperties = XrResult (*)(XrInstance, XrSystemId, XrSystemProperties*);
+using PFN_xrCreateReferenceSpace = XrResult (*)(XrSession, const void*, XrSpace*);
 using PFN_xrPathToString = XrResult (*)(XrInstance, XrPath, uint32_t, uint32_t*, char*);
 using PFN_xrStringToPath = XrResult (*)(XrInstance, const char*, XrPath*);
 using PFN_xrSuggestInteractionProfileBindings =
@@ -238,6 +228,16 @@ std::atomic<int> g_controller_render_mode{0};
 std::atomic<int> g_target_refresh_rate{0};
 std::atomic<bool> g_emulate_foveation{true};
 std::atomic<bool> g_ignore_unsupported_fb_ext{true};
+std::atomic<bool> g_enable_spatial_scene{true};
+std::atomic<bool> g_enable_composition_layers{true};
+std::atomic<bool> g_enable_hand_tracking{true};
+std::atomic<bool> g_controller_hand_fallback{false};
+std::atomic<bool> g_enable_haptic_pcm{true};
+std::atomic<bool> g_enable_social_tracking{true};
+std::atomic<int> g_passthrough_mode{static_cast<int>(PassthroughMode::AUTO)};
+std::atomic<int> g_color_space_mode{static_cast<int>(ColorSpaceMode::AUTO_GAME)};
+std::atomic<int> g_upscaler_mode{static_cast<int>(UpscalerMode::OFF)};
+std::atomic<int> g_space_warp_mode{static_cast<int>(SpaceWarpMode::DISABLED)};
 std::atomic<int32_t> g_current_refresh_rate_milli{72000};
 std::atomic<uint64_t> g_foveation_profile_seq{1};
 
@@ -317,6 +317,10 @@ std::atomic<bool> g_hooks_installed{false};
 std::atomic<PFN_xrGetInstanceProcAddr> g_orig_get_proc_addr{nullptr};
 std::atomic<PFN_xrCreateInstance> g_orig_create_instance{nullptr};
 std::atomic<PFN_xrDestroyInstance> g_orig_destroy_instance{nullptr};
+std::atomic<PFN_xrGetSystem> g_orig_get_system{nullptr};
+std::atomic<PFN_xrGetSystemProperties> g_orig_get_system_properties{nullptr};
+std::atomic<PFN_xrGetReferenceSpaceBoundsRect> g_orig_get_bounds_rect{nullptr};
+std::atomic<PFN_xrCreateReferenceSpace> g_orig_create_reference_space{nullptr};
 std::atomic<PFN_xrSuggestInteractionProfileBindings> g_orig_suggest{nullptr};
 std::atomic<PFN_xrGetCurrentInteractionProfile> g_orig_get_current_profile{nullptr};
 std::atomic<PFN_xrCreateActionSpace> g_orig_create_action_space{nullptr};
@@ -354,6 +358,8 @@ XrPath g_pico_legacy_neo3_path = 0;
 
 XrPath g_suggested_quest_profile = 0;
 XrSession g_attached_session = 0;
+XrSystemId g_active_system = 0;
+XrSpace g_stage_space = 0;
 bool g_session_focused = false;
 bool g_runtime_emitted_profile_event = false;
 bool g_synth_profile_event_pending = false;
@@ -432,6 +438,8 @@ void reset_instance_state_locked() {
     g_pico_legacy_neo3_path = 0;
     g_suggested_quest_profile = 0;
     g_attached_session = 0;
+    g_active_system = 0;
+    g_stage_space = 0;
     g_session_focused = false;
     g_runtime_emitted_profile_event = false;
     g_synth_profile_event_pending = false;
@@ -523,14 +531,6 @@ std::string path_to_string(PFN_xrPathToString p2s, XrInstance instance, XrPath p
         return {};
     }
     return std::string(buf);
-}
-
-bool is_quest_touch_profile(const std::string& profile) {
-    return profile == kOculusTouchProfile ||
-           profile == "/interaction_profiles/meta/touch_controller_quest_2" ||
-           profile == "/interaction_profiles/meta/touch_controller_quest_1_rift_s" ||
-           profile == "/interaction_profiles/meta/touch_plus_controller" ||
-           profile == "/interaction_profiles/meta/touch_pro_controller";
 }
 
 bool is_supported_pico_neo3_binding(const std::string& path) {
@@ -795,20 +795,89 @@ bool is_fb_render_model_enabled() {
 
 bool is_emulated_extension_name(const char* ext) {
     if (!ext) return false;
-    if (is_fb_render_model_enabled() && std::strcmp(ext, "XR_FB_render_model") == 0) {
-        return true;
-    }
-    if (std::strcmp(ext, "XR_FB_display_refresh_rate") == 0) {
-        return true;
-    }
-    if (g_emulate_foveation.load(std::memory_order_relaxed)) {
-        if (std::strcmp(ext, "XR_FB_foveation") == 0 ||
-            std::strcmp(ext, "XR_FB_foveation_configuration") == 0 ||
-            std::strcmp(ext, "XR_FB_swapchain_update_state") == 0) {
-            return true;
+    if (is_fb_render_model_enabled() && std::strcmp(ext, "XR_FB_render_model") == 0) return true;
+    if (g_target_refresh_rate.load(std::memory_order_relaxed) > 0 &&
+        std::strcmp(ext, "XR_FB_display_refresh_rate") == 0) return true;
+    if (g_emulate_foveation.load(std::memory_order_relaxed) &&
+        (std::strcmp(ext, "XR_FB_foveation") == 0 ||
+         std::strcmp(ext, "XR_FB_foveation_configuration") == 0 ||
+         std::strcmp(ext, "XR_FB_swapchain_update_state") == 0)) return true;
+    if (static_cast<PassthroughMode>(g_passthrough_mode.load(std::memory_order_relaxed)) != PassthroughMode::DISABLED &&
+        (std::strcmp(ext, "XR_FB_passthrough") == 0 ||
+         std::strcmp(ext, "XR_FB_triangle_mesh") == 0 ||
+         std::strcmp(ext, "XR_FB_passthrough_keyboard_hands") == 0 ||
+         std::strcmp(ext, "XR_META_passthrough_preferences") == 0 ||
+         std::strcmp(ext, "XR_META_passthrough_layer_resumed_event") == 0)) return true;
+    if (g_enable_spatial_scene.load(std::memory_order_relaxed) &&
+        (std::strncmp(ext, "XR_FB_spatial_entity", 20) == 0 ||
+         std::strcmp(ext, "XR_FB_scene") == 0 ||
+         std::strcmp(ext, "XR_FB_scene_capture") == 0 ||
+         std::strcmp(ext, "XR_META_spatial_entity_mesh") == 0 ||
+         std::strcmp(ext, "XR_META_spatial_entity_discovery") == 0 ||
+         std::strcmp(ext, "XR_META_spatial_entity_persistence") == 0)) return true;
+    if (static_cast<ColorSpaceMode>(g_color_space_mode.load(std::memory_order_relaxed)) != ColorSpaceMode::REC709 &&
+        std::strcmp(ext, "XR_FB_color_space") == 0) return true;
+    if (g_enable_composition_layers.load(std::memory_order_relaxed) &&
+        (std::strcmp(ext, "XR_FB_composition_layer_alpha_blend") == 0 ||
+         std::strcmp(ext, "XR_FB_composition_layer_depth_test") == 0 ||
+         std::strcmp(ext, "XR_FB_composition_layer_image_layout") == 0 ||
+         std::strcmp(ext, "XR_FB_composition_layer_settings") == 0)) return true;
+    if (static_cast<SpaceWarpMode>(g_space_warp_mode.load(std::memory_order_relaxed)) == SpaceWarpMode::COMPAT_EMULATE &&
+        std::strcmp(ext, "XR_FB_space_warp") == 0) return true;
+    if (static_cast<UpscalerMode>(g_upscaler_mode.load(std::memory_order_relaxed)) != UpscalerMode::OFF &&
+        std::strcmp(ext, "XR_META_recommended_layer_resolution") == 0) return true;
+    if ((g_enable_hand_tracking.load(std::memory_order_relaxed) ||
+         g_controller_hand_fallback.load(std::memory_order_relaxed)) &&
+        (std::strcmp(ext, "XR_EXT_hand_tracking") == 0 ||
+         std::strcmp(ext, "XR_FB_hand_tracking_aim") == 0 ||
+         std::strcmp(ext, "XR_FB_hand_tracking_capsules") == 0 ||
+         std::strcmp(ext, "XR_FB_hand_tracking_mesh") == 0)) return true;
+    if (g_enable_haptic_pcm.load(std::memory_order_relaxed) &&
+        (std::strcmp(ext, "XR_FB_haptic_pcm") == 0 ||
+         std::strcmp(ext, "XR_FB_haptic_amplitude_envelope") == 0)) return true;
+    if (g_enable_social_tracking.load(std::memory_order_relaxed) &&
+        (std::strcmp(ext, "XR_FB_body_tracking") == 0 ||
+         std::strcmp(ext, "XR_META_body_tracking_full_body") == 0 ||
+         std::strcmp(ext, "XR_FB_face_tracking") == 0 ||
+         std::strcmp(ext, "XR_FB_face_tracking2") == 0 ||
+         std::strcmp(ext, "XR_FB_eye_tracking_social") == 0)) return true;
+    return false;
+}
+
+void append_emulated_ext_if_missing(std::vector<XrExtensionPropertiesRaw>& list,
+                                    const char* name, uint32_t version);
+
+uint32_t emulated_extension_version(const char* ext) {
+    if (!ext) return 1;
+    if (std::strcmp(ext, "XR_FB_space_warp") == 0) return 2;
+    if (std::strcmp(ext, "XR_FB_swapchain_update_state") == 0) return 3;
+    if (std::strcmp(ext, "XR_FB_render_model") == 0) return 2;
+    if (std::strcmp(ext, "XR_FB_face_tracking2") == 0) return 1;
+    return 1;
+}
+
+void append_configured_emulated_extensions(std::vector<XrExtensionPropertiesRaw>& list) {
+    static constexpr const char* kCandidateExtensions[] = {
+        "XR_FB_passthrough", "XR_FB_triangle_mesh", "XR_FB_passthrough_keyboard_hands",
+        "XR_META_passthrough_preferences", "XR_META_passthrough_layer_resumed_event",
+        "XR_FB_spatial_entity", "XR_FB_spatial_entity_query", "XR_FB_spatial_entity_storage",
+        "XR_FB_spatial_entity_storage_batch", "XR_FB_spatial_entity_container",
+        "XR_FB_spatial_entity_user", "XR_FB_spatial_entity_sharing", "XR_FB_scene",
+        "XR_FB_scene_capture", "XR_META_spatial_entity_mesh", "XR_META_spatial_entity_discovery",
+        "XR_META_spatial_entity_persistence", "XR_FB_color_space",
+        "XR_FB_composition_layer_alpha_blend", "XR_FB_composition_layer_depth_test",
+        "XR_FB_composition_layer_image_layout", "XR_FB_composition_layer_settings",
+        "XR_FB_space_warp", "XR_META_recommended_layer_resolution", "XR_EXT_hand_tracking", "XR_FB_hand_tracking_aim",
+        "XR_FB_hand_tracking_capsules", "XR_FB_hand_tracking_mesh", "XR_FB_haptic_pcm",
+        "XR_FB_haptic_amplitude_envelope", "XR_FB_body_tracking",
+        "XR_META_body_tracking_full_body", "XR_FB_face_tracking", "XR_FB_face_tracking2",
+        "XR_FB_eye_tracking_social"
+    };
+    for (const char* ext : kCandidateExtensions) {
+        if (is_emulated_extension_name(ext)) {
+            append_emulated_ext_if_missing(list, ext, emulated_extension_version(ext));
         }
     }
-    return false;
 }
 
 bool is_ignorable_vendor_extension(const char* ext) {
@@ -861,7 +930,9 @@ XrResult hooked_xrEnumerateInstanceExtensionProperties(
     }
     tmp.resize(filled);
 
-    append_emulated_ext_if_missing(tmp, "XR_FB_display_refresh_rate", 1);
+    if (g_target_refresh_rate.load(std::memory_order_relaxed) > 0) {
+        append_emulated_ext_if_missing(tmp, "XR_FB_display_refresh_rate", 1);
+    }
     if (is_fb_render_model_enabled()) {
         append_emulated_ext_if_missing(tmp, "XR_FB_render_model", 2);
     }
@@ -870,6 +941,7 @@ XrResult hooked_xrEnumerateInstanceExtensionProperties(
         append_emulated_ext_if_missing(tmp, "XR_FB_foveation_configuration", 1);
         append_emulated_ext_if_missing(tmp, "XR_FB_swapchain_update_state", 3);
     }
+    append_configured_emulated_extensions(tmp);
 
     *propertyCountOutput = static_cast<uint32_t>(tmp.size());
     if (propertyCapacityInput == 0 || !properties) {
@@ -897,25 +969,24 @@ XrResult hooked_xrCreateInstance(const void* createInfo, XrInstance* instance) {
     const void* effective_ci = createInfo;
     XrInstanceCreateInfoRaw filtered_ci{};
     std::vector<const char*> filtered_exts;
+    std::unordered_set<std::string> runtime_supported;
+    bool have_runtime_list = false;
+    if (auto orig_enum = g_orig_enumerate_exts.load(std::memory_order_acquire)) {
+        uint32_t runtime_count = 0;
+        if (orig_enum(nullptr, 0, &runtime_count, nullptr) == XR_SUCCESS && runtime_count > 0) {
+            std::vector<XrExtensionPropertiesRaw> runtime_properties(runtime_count);
+            for (auto& property : runtime_properties) { property.type = 2; property.next = nullptr; }
+            if (orig_enum(nullptr, runtime_count, &runtime_count, runtime_properties.data()) == XR_SUCCESS) {
+                have_runtime_list = true;
+                for (uint32_t i = 0; i < runtime_count; ++i) {
+                    runtime_supported.insert(runtime_properties[i].extensionName);
+                }
+            }
+        }
+    }
     if (createInfo) {
         const auto* raw = reinterpret_cast<const XrInstanceCreateInfoRaw*>(createInfo);
         if (raw->enabledExtensionCount > 0 && raw->enabledExtensionNames) {
-            std::unordered_set<std::string> runtime_supported;
-            bool have_runtime_list = false;
-            if (auto orig_enum = g_orig_enumerate_exts.load(std::memory_order_acquire)) {
-                uint32_t rc = 0;
-                if (orig_enum(nullptr, 0, &rc, nullptr) == XR_SUCCESS && rc > 0) {
-                    std::vector<XrExtensionPropertiesRaw> rprops(rc);
-                    for (auto& rp : rprops) { rp.type = 2; rp.next = nullptr; }
-                    if (orig_enum(nullptr, rc, &rc, rprops.data()) == XR_SUCCESS) {
-                        have_runtime_list = true;
-                        for (uint32_t i = 0; i < rc; ++i) {
-                            runtime_supported.insert(rprops[i].extensionName);
-                        }
-                    }
-                }
-            }
-
             const bool strip_unsupported_fb = g_ignore_unsupported_fb_ext.load(std::memory_order_relaxed);
             bool modified = false;
             filtered_exts.reserve(raw->enabledExtensionCount);
@@ -949,14 +1020,83 @@ XrResult hooked_xrCreateInstance(const void* createInfo, XrInstance* instance) {
 
     const XrResult res = orig(effective_ci, instance);
     if (res == XR_SUCCESS && instance && *instance != 0) {
-        std::lock_guard<std::mutex> lock(g_state_mutex);
-        g_active_instance = *instance;
-        resolve_path_helpers_locked(*instance);
-        PQB_HOOK(TAG, "xrCreateInstance ok inst=0x%llx (picoNeo3=0x%llx oculusTouch=0x%llx)",
-                 static_cast<unsigned long long>(*instance),
-                 static_cast<unsigned long long>(g_pico_neo3_path),
-                 static_cast<unsigned long long>(g_oculus_touch_path));
+        const auto enabled = [&](const char* name) {
+            const auto* raw = reinterpret_cast<const XrInstanceCreateInfoRaw*>(effective_ci);
+            if (!raw || !raw->enabledExtensionNames) return false;
+            for (uint32_t i = 0; i < raw->enabledExtensionCount; ++i) {
+                if (raw->enabledExtensionNames[i] && std::strcmp(raw->enabledExtensionNames[i], name) == 0) return true;
+            }
+            return false;
+        };
+        const auto native = [&](const char* name) {
+            return runtime_supported.count(name) != 0 && enabled(name);
+        };
+        auto gipa = g_orig_get_proc_addr.load(std::memory_order_acquire);
+        xr_event_queue_clear();
+        {
+            std::lock_guard<std::mutex> lock(g_state_mutex);
+            g_active_instance = *instance;
+            resolve_path_helpers_locked(*instance);
+            PQB_HOOK(TAG, "xrCreateInstance ok inst=0x%llx (picoNeo3=0x%llx oculusTouch=0x%llx)",
+                     static_cast<unsigned long long>(*instance),
+                     static_cast<unsigned long long>(g_pico_neo3_path),
+                     static_cast<unsigned long long>(g_oculus_touch_path));
+        }
+        xr_passthrough_on_instance_created(*instance, gipa,
+            native("XR_FB_passthrough"), native("XR_FB_passthrough_keyboard_hands"),
+            native("XR_FB_triangle_mesh"), native("XR_META_passthrough_preferences"));
+        xr_spatial_scene_on_instance_created(*instance, gipa);
+        xr_composition_on_instance_created(*instance, gipa,
+            native("XR_FB_color_space"), native("XR_FB_composition_layer_alpha_blend"),
+            native("XR_FB_composition_layer_depth_test"), native("XR_FB_composition_layer_image_layout"),
+            native("XR_FB_composition_layer_settings"), native("XR_FB_space_warp"));
+        xr_upscaler_on_instance_created(*instance, gipa);
+        xr_hand_tracking_on_instance_created(*instance, gipa,
+            native("XR_EXT_hand_tracking"), native("XR_FB_hand_tracking_aim"),
+            native("XR_FB_hand_tracking_capsules"), native("XR_FB_hand_tracking_mesh"));
+        xr_haptics_touch_on_instance_created(*instance, gipa,
+            native("XR_FB_haptic_pcm"), native("XR_FB_haptic_amplitude_envelope"));
+        xr_social_tracking_on_instance_created(*instance, gipa,
+            native("XR_FB_body_tracking"), native("XR_FB_face_tracking2"),
+            native("XR_FB_face_tracking"), native("XR_FB_eye_tracking_social"));
     }
+    return res;
+}
+
+XrResult hooked_xrGetSystemProperties(XrInstance instance, XrSystemId systemId, XrSystemProperties* properties) {
+    auto orig = g_orig_get_system_properties.load(std::memory_order_acquire);
+    if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
+    const XrResult res = orig(instance, systemId, properties);
+    if (res != XR_SUCCESS || !properties) return res;
+    uint32_t eye_width = 0;
+    uint32_t eye_height = 0;
+    auto gipa = g_orig_get_proc_addr.load(std::memory_order_acquire);
+    PFN_xrVoidFunction enum_fn = nullptr;
+    if (gipa && gipa(instance, "xrEnumerateViewConfigurationViews", &enum_fn) == XR_SUCCESS && enum_fn) {
+        using PFN_xrEnumerateViewConfigurationViews = XrResult (*)(
+            XrInstance, XrSystemId, XrViewConfigurationType, uint32_t, uint32_t*, XrViewConfigurationView*);
+        auto enumerate_views = reinterpret_cast<PFN_xrEnumerateViewConfigurationViews>(enum_fn);
+        uint32_t view_count = 0;
+        if (enumerate_views(instance, systemId, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+                            0, &view_count, nullptr) == XR_SUCCESS && view_count > 0 && view_count <= 8) {
+            std::vector<XrViewConfigurationView> views(view_count);
+            for (auto& view : views) {
+                view.type = XR_TYPE_VIEW_CONFIGURATION_VIEW;
+                view.next = nullptr;
+            }
+            if (enumerate_views(instance, systemId, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+                                view_count, &view_count, views.data()) == XR_SUCCESS) {
+                for (const auto& view : views) {
+                    eye_width = std::max(eye_width, view.recommendedImageRectWidth);
+                    eye_height = std::max(eye_height, view.recommendedImageRectHeight);
+                }
+            }
+        }
+    }
+    xr_passthrough_fill_system_properties(properties->next);
+    xr_composition_fill_system_properties(properties->next, eye_width, eye_height);
+    xr_hand_tracking_fill_system_properties(properties->next);
+    xr_social_tracking_fill_system_properties(properties->next);
     return res;
 }
 
@@ -965,6 +1105,14 @@ XrResult hooked_xrDestroyInstance(XrInstance instance) {
     if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
 
     const XrResult res = orig(instance);
+    xr_passthrough_on_instance_destroyed();
+    xr_spatial_scene_on_instance_destroyed();
+    xr_composition_on_instance_destroyed();
+    xr_upscaler_on_instance_destroyed();
+    xr_hand_tracking_on_instance_destroyed();
+    xr_haptics_touch_on_instance_destroyed();
+    xr_social_tracking_on_instance_destroyed();
+    xr_event_queue_clear();
     {
         std::lock_guard<std::mutex> lock(g_state_mutex);
         if (g_active_instance == instance || g_paths_instance == instance || instance != 0) {
@@ -1006,7 +1154,7 @@ XrResult hooked_xrSuggestInteractionProfileBindings(
              profile_str.empty() ? "<unknown>" : profile_str.c_str(),
              suggestedBindings->countSuggestedBindings);
 
-    if (!is_quest_touch_profile(profile_str) ||
+    if (!xr_haptics_is_quest_touch_profile(profile_str) ||
         suggestedBindings->countSuggestedBindings == 0 ||
         !suggestedBindings->suggestedBindings) {
         return orig_suggest(instance, suggestedBindings);
@@ -1049,13 +1197,26 @@ XrResult hooked_xrSuggestInteractionProfileBindings(
                 }
             }
 
-            std::string remapped = apply_input_remap(bpath);
-            if (remapped != bpath) {
-                XrPath new_path = 0;
-                if (s2p(instance, remapped.c_str(), &new_path) == XR_SUCCESS && new_path != 0) {
-                    b.binding = new_path;
-                    bpath = std::move(remapped);
+            std::string translated;
+            if (!xr_haptics_translate_touch_binding(bpath, translated)) {
+                bpath.clear();
+            } else if (translated != bpath) {
+                XrPath translated_path = 0;
+                if (s2p(instance, translated.c_str(), &translated_path) == XR_SUCCESS && translated_path != 0) {
+                    b.binding = translated_path;
+                    bpath = std::move(translated);
                     ++swapped_count;
+                }
+            }
+            if (!bpath.empty()) {
+                std::string remapped = apply_input_remap(bpath);
+                if (remapped != bpath) {
+                    XrPath new_path = 0;
+                    if (s2p(instance, remapped.c_str(), &new_path) == XR_SUCCESS && new_path != 0) {
+                        b.binding = new_path;
+                        bpath = std::move(remapped);
+                        ++swapped_count;
+                    }
                 }
             }
         }
@@ -1230,6 +1391,9 @@ XrResult hooked_xrPollEvent(XrInstance instance, XrEventDataBuffer* eventData) {
     }
 
     if (res == XR_EVENT_UNAVAILABLE && eventData) {
+        if (xr_event_queue_pop(eventData)) {
+            return XR_SUCCESS;
+        }
         std::lock_guard<std::mutex> lock(g_state_mutex);
         if (g_session_focused &&
             g_attached_session != 0 &&
@@ -1538,6 +1702,8 @@ XrResult hooked_xrGetActionStateVector2f(
 XrResult hooked_xrDestroySpace(XrSpace space) {
     auto orig = g_orig_destroy_space.load(std::memory_order_acquire);
     if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
+    if (xr_spatial_scene_destroy_space(space)) return XR_SUCCESS;
+    if (space == g_stage_space) g_stage_space = 0;
 
     if (space != 0) {
         {
@@ -1568,6 +1734,11 @@ XrResult hooked_xrLocateSpace(
     XrSpaceLocation* location) {
     auto orig = g_orig_locate_space.load(std::memory_order_acquire);
     if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
+    if (xr_spatial_scene_is_synthetic_space(space) && location) {
+        if (xr_spatial_scene_locate_space(space, baseSpace, time, orig, g_stage_space, location)) {
+            return XR_SUCCESS;
+        }
+    }
 
     const XrResult res = orig(space, baseSpace, time, location);
     if (res != XR_SUCCESS || !location) return res;
@@ -1742,34 +1913,15 @@ XrResult hooked_xrGetInstanceProcAddr(
     }
     if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
 
+    if (!name || !function) return XR_ERROR_VALIDATION_FAILURE;
     const XrResult res = orig(instance, name, function);
-    if (res == XR_SUCCESS && function && *function && name) {
-        void* wrapped = openxr_wrap_proc_addr(name, reinterpret_cast<void*>(*function));
-        if (wrapped) {
-            *function = reinterpret_cast<PFN_xrVoidFunction>(wrapped);
-        }
-    } else if (name && function) {
-        const bool fb_model = is_fb_render_model_enabled() &&
-            (std::strcmp(name, "xrEnumerateRenderModelPathsFB") == 0 ||
-             std::strcmp(name, "xrGetRenderModelPropertiesFB") == 0 ||
-             std::strcmp(name, "xrLoadRenderModelFB") == 0);
-        const bool fb_refresh =
-            std::strcmp(name, "xrEnumerateDisplayRefreshRatesFB") == 0 ||
-            std::strcmp(name, "xrGetDisplayRefreshRateFB") == 0 ||
-            std::strcmp(name, "xrRequestDisplayRefreshRateFB") == 0;
-        const bool fb_fov = g_emulate_foveation.load(std::memory_order_relaxed) &&
-            (std::strcmp(name, "xrCreateFoveationProfileFB") == 0 ||
-             std::strcmp(name, "xrDestroyFoveationProfileFB") == 0 ||
-             std::strcmp(name, "xrUpdateSwapchainFB") == 0 ||
-             std::strcmp(name, "xrGetSwapchainStateFB") == 0);
-        if (fb_model || fb_refresh || fb_fov) {
-            void* emulated = openxr_wrap_proc_addr(name, nullptr);
-            if (emulated) {
-                *function = reinterpret_cast<PFN_xrVoidFunction>(emulated);
-                return XR_SUCCESS;
-            }
-        }
+    const void* runtime_fn = res == XR_SUCCESS ? reinterpret_cast<void*>(*function) : nullptr;
+    void* wrapped = openxr_wrap_proc_addr(name, const_cast<void*>(runtime_fn));
+    if (wrapped) {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(wrapped);
+        return XR_SUCCESS;
     }
+    if (res != XR_SUCCESS) *function = nullptr;
     return res;
 }
 
@@ -1881,6 +2033,43 @@ XrResult hooked_xrLoadRenderModelFB(
     return XR_SUCCESS;
 }
 
+XrResult hooked_xrGetSystem(XrInstance instance, const void* getInfo, XrSystemId* systemId) {
+    auto orig = g_orig_get_system.load(std::memory_order_acquire);
+    if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
+    const XrResult res = orig(instance, getInfo, systemId);
+    if (res == XR_SUCCESS && systemId) {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        g_active_system = *systemId;
+    }
+    return res;
+}
+
+XrResult hooked_xrGetReferenceSpaceBoundsRect(
+    XrInstance instance, XrSystemId systemId, XrReferenceSpaceType referenceSpaceType, XrExtent2Df* bounds) {
+    auto orig = g_orig_get_bounds_rect.load(std::memory_order_acquire);
+    if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
+    return orig(instance, systemId, referenceSpaceType, bounds);
+}
+
+XrResult hooked_xrCreateReferenceSpace(XrSession session, const void* createInfo, XrSpace* space) {
+    auto orig = g_orig_create_reference_space.load(std::memory_order_acquire);
+    if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
+    const XrResult res = orig(session, createInfo, space);
+    if (res == XR_SUCCESS && space && *space && createInfo) {
+        struct RawReferenceSpaceCreateInfo {
+            XrStructureType type;
+            const void* next;
+            XrReferenceSpaceType referenceSpaceType;
+            XrPosef poseInReferenceSpace;
+        };
+        const auto* info = reinterpret_cast<const RawReferenceSpaceCreateInfo*>(createInfo);
+        if (info->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_STAGE) {
+            g_stage_space = *space;
+        }
+    }
+    return res;
+}
+
 XrResult hooked_xrCreateSession(XrInstance instance, const void* createInfo, XrSession* session) {
     auto orig = g_orig_create_session.load(std::memory_order_acquire);
     if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
@@ -1888,6 +2077,32 @@ XrResult hooked_xrCreateSession(XrInstance instance, const void* createInfo, XrS
     if (res == XR_SUCCESS && session && *session) {
         auto gipa = g_orig_get_proc_addr.load(std::memory_order_acquire);
         vk_overlay_on_session_created(instance, *session, createInfo, reinterpret_cast<void*>(gipa));
+        struct RawSessionCreateInfo {
+            XrStructureType type;
+            const void* next;
+            uint64_t createFlags;
+            XrSystemId systemId;
+        };
+        const auto* session_info = reinterpret_cast<const RawSessionCreateInfo*>(createInfo);
+        const XrSystemId system_id = session_info ? session_info->systemId : 0;
+        float bounds_w = 0.0f;
+        float bounds_d = 0.0f;
+        PFN_xrGetReferenceSpaceBoundsRect get_bounds = nullptr;
+        PFN_xrVoidFunction bounds_fn = nullptr;
+        if (gipa && gipa(instance, "xrGetReferenceSpaceBoundsRect", &bounds_fn) == XR_SUCCESS && bounds_fn) {
+            get_bounds = reinterpret_cast<PFN_xrGetReferenceSpaceBoundsRect>(bounds_fn);
+        }
+        if (system_id != 0 && get_bounds) {
+            XrExtent2Df bounds{};
+            const XrResult bounds_res = get_bounds(
+                instance, system_id, XR_REFERENCE_SPACE_TYPE_STAGE, &bounds);
+            if (bounds_res == XR_SUCCESS) {
+                bounds_w = bounds.width;
+                bounds_d = bounds.height;
+            }
+        }
+        xr_spatial_scene_on_session_created(*session, bounds_w, bounds_d);
+        xr_upscaler_on_session_created(*session, createInfo);
 
         const int target_hz = g_target_refresh_rate.load(std::memory_order_relaxed);
         if (target_hz > 0 && gipa) {
@@ -1908,6 +2123,16 @@ XrResult hooked_xrCreateSession(XrInstance instance, const void* createInfo, XrS
 }
 
 XrResult hooked_xrDestroySession(XrSession session) {
+    xr_passthrough_on_session_destroyed(session);
+    xr_spatial_scene_on_session_destroyed(session);
+    xr_upscaler_on_session_destroyed(session);
+    xr_hand_tracking_on_session_destroyed(session);
+    xr_social_tracking_on_session_destroyed(session);
+    if (session == g_attached_session) {
+        g_attached_session = 0;
+        g_synth_profile_event_pending = false;
+    }
+    g_stage_space = 0;
     vk_overlay_on_session_destroyed(session);
     {
         std::lock_guard<std::mutex> olock(g_overlay_pose_mutex);
@@ -2023,6 +2248,51 @@ XrResult hooked_xrEndFrame(XrSession session, const void* frameEndInfo) {
     if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
 
     maybe_hot_reload_pose_offsets();
+    if (!frameEndInfo) return orig(session, frameEndInfo);
+
+    const auto* frame_info = reinterpret_cast<const XrFrameEndInfo*>(frameEndInfo);
+    SanitizedFrameStorage composition_storage;
+    const CompositionSanitizeResult composition_result = xr_composition_sanitize_end_frame_layers(
+        frame_info->layers, frame_info->layerCount, composition_storage);
+    std::vector<const XrCompositionLayerBaseHeader*> passthrough_layers;
+    passthrough_layers.resize(composition_storage.layers.size());
+    uint32_t passthrough_count = 0;
+    bool emulated_underlay = false;
+    xr_passthrough_filter_end_frame_layers(
+        composition_storage.layers.data(),
+        static_cast<uint32_t>(composition_storage.layers.size()),
+        passthrough_layers.data(),
+        static_cast<uint32_t>(passthrough_layers.size()),
+        &passthrough_count,
+        &emulated_underlay);
+    // Never submit an empty layer list: if passthrough filtering removed every layer, fall back
+    // to the (shared-layer-sanitized) original list so a single passthrough layer cannot blank
+    // the frame and trip the runtime into a validation failure.
+    const bool passthrough_emptied_layers =
+        passthrough_count == 0 && frame_info->layerCount > 0;
+    const XrCompositionLayerBaseHeader* const* safe_layers =
+        passthrough_emptied_layers ? composition_storage.layers.data() : passthrough_layers.data();
+    const uint32_t safe_layer_count =
+        passthrough_emptied_layers ? static_cast<uint32_t>(composition_storage.layers.size()) : passthrough_count;
+    if (passthrough_emptied_layers) {
+        static std::atomic<uint64_t> s_empty_layer_warnings{0};
+        if (s_empty_layer_warnings.fetch_add(1, std::memory_order_relaxed) == 0) {
+            PQB_INFO(TAG, "xrEndFrame passthrough filter produced 0 layers; keeping original layers");
+        }
+    }
+    XrFrameEndInfo sanitized_frame = *frame_info;
+    sanitized_frame.layers = safe_layers;
+    sanitized_frame.layerCount = safe_layer_count;
+    const void* effective_frame_info = &sanitized_frame;
+    UpscaledFrameStorage upscaled_storage;
+    const bool upscaled = xr_upscaler_process_end_frame(
+        session, safe_layers, safe_layer_count,
+        composition_result.flip_y, composition_result.sharpening_boost, upscaled_storage);
+    if (upscaled) {
+        sanitized_frame.layers = upscaled_storage.layers.data();
+        sanitized_frame.layerCount = static_cast<uint32_t>(upscaled_storage.layers.size());
+    }
+    (void)emulated_underlay;
 
     const int mode = g_controller_render_mode.load(std::memory_order_relaxed);
     if ((mode == static_cast<int>(ControllerRenderMode::OVERLAY_3D) ||
@@ -2065,16 +2335,28 @@ XrResult hooked_xrEndFrame(XrSession session, const void* frameEndInfo) {
         if (vk_overlay_prepare_end_frame(
                 session, fei->displayTime, base_space, left_sp, right_sp, left_aim, right_aim,
                 reinterpret_cast<void*>(locate_with_offsets), left_p, right_p,
-                frameEndInfo, &modified_fei, layers_buf, 16)) {
+                effective_frame_info, &modified_fei, layers_buf, 16)) {
             const XrResult overlay_res = orig(session, &modified_fei);
             if (overlay_res == XR_SUCCESS) {
                 return XR_SUCCESS;
             }
-            // Circuit breaker: never allow overlay layer failure to break immersive VR.
+            if (upscaled) {
+                xr_upscaler_trip_circuit_breaker(session, overlay_res);
+                sanitized_frame.layers = safe_layers;
+                sanitized_frame.layerCount = safe_layer_count;
+            }
             vk_overlay_disable_for_session(session, overlay_res);
+            return orig(session, effective_frame_info);
         }
     }
-    return orig(session, frameEndInfo);
+    const XrResult end_frame_res = orig(session, effective_frame_info);
+    if (upscaled && end_frame_res != XR_SUCCESS) {
+        xr_upscaler_trip_circuit_breaker(session, end_frame_res);
+        sanitized_frame.layers = safe_layers;
+        sanitized_frame.layerCount = safe_layer_count;
+        return orig(session, effective_frame_info);
+    }
+    return end_frame_res;
 }
 
 template <typename Fn>
@@ -2094,8 +2376,11 @@ void openxr_set_java_vm(JavaVM* vm) {
 }
 
 void openxr_set_package_name(const std::string& package_name) {
-    std::lock_guard<std::mutex> lock(g_hot_reload_mutex);
-    g_package_name = package_name;
+    {
+        std::lock_guard<std::mutex> lock(g_hot_reload_mutex);
+        g_package_name = package_name;
+    }
+    xr_spatial_scene_set_package_name(package_name);
 }
 
 void openxr_apply_config(const PackageConfig& cfg) {
@@ -2110,6 +2395,23 @@ void openxr_apply_config(const PackageConfig& cfg) {
     g_target_refresh_rate.store(cfg.target_refresh_rate, std::memory_order_relaxed);
     g_emulate_foveation.store(cfg.emulate_foveation, std::memory_order_relaxed);
     g_ignore_unsupported_fb_ext.store(cfg.ignore_unsupported_fb_ext, std::memory_order_relaxed);
+    g_enable_spatial_scene.store(cfg.enable_spatial_scene, std::memory_order_relaxed);
+    g_enable_composition_layers.store(cfg.emulate_composition_layers, std::memory_order_relaxed);
+    g_enable_hand_tracking.store(cfg.emulate_hand_tracking_ext, std::memory_order_relaxed);
+    g_controller_hand_fallback.store(cfg.controller_hand_fallback, std::memory_order_relaxed);
+    g_enable_haptic_pcm.store(cfg.emulate_haptic_pcm, std::memory_order_relaxed);
+    g_enable_social_tracking.store(cfg.emulate_social_tracking, std::memory_order_relaxed);
+    g_passthrough_mode.store(static_cast<int>(cfg.passthrough_mode), std::memory_order_relaxed);
+    g_color_space_mode.store(static_cast<int>(cfg.color_space_mode), std::memory_order_relaxed);
+    g_upscaler_mode.store(static_cast<int>(cfg.upscaler_mode), std::memory_order_relaxed);
+    g_space_warp_mode.store(static_cast<int>(cfg.space_warp_mode), std::memory_order_relaxed);
+    xr_passthrough_apply_config(cfg);
+    xr_spatial_scene_apply_config(cfg);
+    xr_composition_apply_config(cfg);
+    xr_upscaler_apply_config(cfg);
+    xr_hand_tracking_apply_config(cfg);
+    xr_haptics_touch_apply_config(cfg);
+    xr_social_tracking_apply_config(cfg);
 
     g_remap_swap_hands.store(cfg.input_remap.swap_hands, std::memory_order_relaxed);
     g_remap_swap_sticks.store(cfg.input_remap.swap_thumbsticks, std::memory_order_relaxed);
@@ -2143,6 +2445,18 @@ void* openxr_wrap_proc_addr(const char* symbol_name, void* orig_fn) {
     if (std::strcmp(symbol_name, "xrLoadRenderModelFB") == 0) {
         return reinterpret_cast<void*>(hooked_xrLoadRenderModelFB);
     }
+    if (std::strcmp(symbol_name, "xrGetSystem") == 0) {
+        return wrap_slot(g_orig_get_system, hooked_xrGetSystem, orig_fn);
+    }
+    if (std::strcmp(symbol_name, "xrGetSystemProperties") == 0) {
+        return wrap_slot(g_orig_get_system_properties, hooked_xrGetSystemProperties, orig_fn);
+    }
+    if (std::strcmp(symbol_name, "xrGetReferenceSpaceBoundsRect") == 0) {
+        return wrap_slot(g_orig_get_bounds_rect, hooked_xrGetReferenceSpaceBoundsRect, orig_fn);
+    }
+    if (std::strcmp(symbol_name, "xrCreateReferenceSpace") == 0) {
+        return wrap_slot(g_orig_create_reference_space, hooked_xrCreateReferenceSpace, orig_fn);
+    }
     if (std::strcmp(symbol_name, "xrEnumerateDisplayRefreshRatesFB") == 0) {
         if (orig_fn) return wrap_slot(g_orig_enum_refresh_rates, hooked_xrEnumerateDisplayRefreshRatesFB, orig_fn);
         return reinterpret_cast<void*>(hooked_xrEnumerateDisplayRefreshRatesFB);
@@ -2171,7 +2485,21 @@ void* openxr_wrap_proc_addr(const char* symbol_name, void* orig_fn) {
         if (orig_fn) return wrap_slot(g_orig_get_swapchain_state_fb, hooked_xrGetSwapchainStateFB, orig_fn);
         return reinterpret_cast<void*>(hooked_xrGetSwapchainStateFB);
     }
-    if (!orig_fn) return orig_fn;
+    void* module_fn = xr_passthrough_get_proc_addr(symbol_name, orig_fn);
+    if (module_fn) return module_fn;
+    module_fn = xr_spatial_scene_get_proc_addr(symbol_name, orig_fn);
+    if (module_fn != orig_fn) return module_fn;
+    module_fn = xr_composition_get_proc_addr(symbol_name, orig_fn);
+    if (module_fn) return module_fn;
+    module_fn = xr_upscaler_get_proc_addr(symbol_name, orig_fn);
+    if (module_fn) return module_fn;
+    module_fn = xr_hand_tracking_get_proc_addr(symbol_name, orig_fn);
+    if (module_fn) return module_fn;
+    module_fn = xr_haptics_touch_get_proc_addr(symbol_name, orig_fn);
+    if (module_fn) return module_fn;
+    module_fn = xr_social_tracking_get_proc_addr(symbol_name, orig_fn);
+    if (module_fn && module_fn != orig_fn) return module_fn;
+    if (!orig_fn) return nullptr;
     if (std::strcmp(symbol_name, "xrEnumerateInstanceExtensionProperties") == 0) {
         return wrap_slot(g_orig_enumerate_exts, hooked_xrEnumerateInstanceExtensionProperties, orig_fn);
     }

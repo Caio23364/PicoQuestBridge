@@ -83,6 +83,12 @@ class MetaOsCatalogTest {
         assertTrue(MetaOsCatalog.hasSimulatedFeature("horizonos.software.horizon_os"))
         assertTrue(MetaOsCatalog.hasSimulatedFeature("oculus.software.vr.app.hybrid", 2))
         assertFalse(MetaOsCatalog.hasSimulatedFeature("oculus.software.vr.app.hybrid", 3))
+        assertTrue(MetaOsCatalog.hasSimulatedFeature("oculus.software.eye_tracking"))
+        assertTrue(MetaOsCatalog.hasSimulatedFeature("oculus.software.face_tracking"))
+        assertTrue(MetaOsCatalog.hasSimulatedFeature("oculus.software.body_tracking"))
+        assertTrue(MetaOsCatalog.hasSimulatedFeature("oculus.software.anchors"))
+        assertTrue(MetaOsCatalog.hasSimulatedFeature("oculus.software.scene"))
+        assertTrue(MetaOsCatalog.hasSimulatedFeature("oculus.software.passthrough"))
         assertFalse(MetaOsCatalog.hasSimulatedFeature("android.hardware.telephony"))
 
         assertTrue(MetaOsCatalog.isSimulatedPermission("com.oculus.permission.HAND_TRACKING"))

@@ -569,9 +569,11 @@ object RootBridge {
             val gen = System.currentTimeMillis().toString()
 
             val overportCmds = StringBuilder()
-            for (pkg in sanitized.keys) {
+            for ((pkg, cfg) in sanitized) {
+                val forcePassthrough = if (cfg.passthroughMode == PassthroughMode.FORCE_ON) 1 else 0
+                val disableSpaceWarp = if (cfg.spaceWarpMode == SpaceWarpMode.NATIVE_PASSTHROUGH) 0 else 1
                 val ovrJson =
-                    """{"version":1,"disable_controller_offset":0,"force_passthrough":0,"disable_space_warp":1,"verbose_logging":1}"""
+                    """{"version":1,"disable_controller_offset":0,"force_passthrough":$forcePassthrough,"disable_space_warp":$disableSpaceWarp,"verbose_logging":1}"""
                 val targetDir = "/sdcard/Android/data/$pkg/files"
                 overportCmds.append(
                     "mkdir -p ${sh(targetDir)} && printf '%s' ${sh(ovrJson)} > ${sh("$targetDir/overport.config")} " +

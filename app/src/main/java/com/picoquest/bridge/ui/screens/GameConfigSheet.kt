@@ -23,11 +23,15 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.picoquest.bridge.data.AppEntry
+import com.picoquest.bridge.data.ColorSpaceMode
 import com.picoquest.bridge.data.ControllerInputSource
 import com.picoquest.bridge.data.ControllerRenderMode
 import com.picoquest.bridge.data.InputRemapConfig
 import com.picoquest.bridge.data.PackageConfig
+import com.picoquest.bridge.data.PassthroughMode
+import com.picoquest.bridge.data.SpaceWarpMode
 import com.picoquest.bridge.data.SpoofProfile
+import com.picoquest.bridge.data.UpscalerMode
 import com.picoquest.bridge.ui.components.PicoIcons
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -90,6 +94,10 @@ internal fun GameConfigSheetContent(
                 r.menuSource != ControllerInputSource.DEFAULT
         )
     }
+    var showGraphics by remember(app.packageName) { mutableStateOf(false) }
+    var showMixedReality by remember(app.packageName) { mutableStateOf(false) }
+    var showTracking by remember(app.packageName) { mutableStateOf(false) }
+    var showPlatform by remember(app.packageName) { mutableStateOf(false) }
 
     val activeButtonRemaps = remember(config.inputRemap) {
         listOf(
@@ -482,6 +490,139 @@ internal fun GameConfigSheetContent(
             onCheckedChange = { config = config.copy(fixVulkanLoadOp = it) }
         )
 
+        ConfigSectionHeader(
+            title = "Graphics & Upscaling",
+            expanded = showGraphics,
+            onClick = { showGraphics = !showGraphics },
+            testTag = "config_section_graphics"
+        )
+        AnimatedVisibility(visible = showGraphics) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                EnumChoiceRow(
+                    label = "Color Space",
+                    values = ColorSpaceMode.entries,
+                    selected = config.colorSpaceMode,
+                    labelOf = { it.label },
+                    testTag = "config_color_space",
+                    onSelect = { config = config.copy(colorSpaceMode = it) }
+                )
+                RemapToggleRow(
+                    title = "Emulate Composition Layers",
+                    checked = config.emulateCompositionLayers,
+                    onCheckedChange = { config = config.copy(emulateCompositionLayers = it) },
+                    modifier = Modifier.testTag("config_composition_layers")
+                )
+                EnumChoiceRow(
+                    label = "Upscaler",
+                    values = UpscalerMode.entries,
+                    selected = config.upscalerMode,
+                    labelOf = { it.label },
+                    testTag = "config_upscaler",
+                    onSelect = { config = config.copy(upscalerMode = it) }
+                )
+                Text("Resolution Scale: ${(config.resolutionScale * 100f).roundToInt()}%", style = MaterialTheme.typography.bodySmall)
+                Slider(
+                    value = config.resolutionScale,
+                    onValueChange = { config = config.copy(resolutionScale = it) },
+                    valueRange = 0.5f..1.25f,
+                    modifier = Modifier.testTag("config_resolution_scale")
+                )
+                Text("Upscaler Sharpness: ${(config.upscalerSharpness * 100f).roundToInt()}%", style = MaterialTheme.typography.bodySmall)
+                Slider(
+                    value = config.upscalerSharpness,
+                    onValueChange = { config = config.copy(upscalerSharpness = it) },
+                    valueRange = 0f..1f,
+                    modifier = Modifier.testTag("config_upscaler_sharpness")
+                )
+                EnumChoiceRow(
+                    label = "Space Warp",
+                    values = SpaceWarpMode.entries,
+                    selected = config.spaceWarpMode,
+                    labelOf = { it.label },
+                    testTag = "config_space_warp",
+                    onSelect = { config = config.copy(spaceWarpMode = it) }
+                )
+            }
+        }
+
+        ConfigSectionHeader(
+            title = "Mixed Reality",
+            expanded = showMixedReality,
+            onClick = { showMixedReality = !showMixedReality },
+            testTag = "config_section_mixed_reality"
+        )
+        AnimatedVisibility(visible = showMixedReality) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                EnumChoiceRow(
+                    label = "Passthrough",
+                    values = PassthroughMode.entries,
+                    selected = config.passthroughMode,
+                    labelOf = { it.label },
+                    testTag = "config_passthrough_mode",
+                    onSelect = { config = config.copy(passthroughMode = it) }
+                )
+                RemapToggleRow(
+                    title = "Enable Spatial Scene",
+                    checked = config.enableSpatialScene,
+                    onCheckedChange = { config = config.copy(enableSpatialScene = it) },
+                    modifier = Modifier.testTag("config_enable_spatial_scene")
+                )
+            }
+        }
+
+        ConfigSectionHeader(
+            title = "Tracking & Haptics",
+            expanded = showTracking,
+            onClick = { showTracking = !showTracking },
+            testTag = "config_section_tracking"
+        )
+        AnimatedVisibility(visible = showTracking) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                RemapToggleRow(
+                    title = "Emulate Hand Tracking",
+                    checked = config.emulateHandTrackingExt,
+                    onCheckedChange = { config = config.copy(emulateHandTrackingExt = it) },
+                    modifier = Modifier.testTag("config_hand_tracking")
+                )
+                RemapToggleRow(
+                    title = "Controller-to-Hand Fallback",
+                    checked = config.controllerHandFallback,
+                    onCheckedChange = { config = config.copy(controllerHandFallback = it) },
+                    modifier = Modifier.testTag("config_controller_hand_fallback")
+                )
+                RemapToggleRow(
+                    title = "Emulate PCM Haptics",
+                    checked = config.emulateHapticPcm,
+                    onCheckedChange = { config = config.copy(emulateHapticPcm = it) },
+                    modifier = Modifier.testTag("config_haptic_pcm")
+                )
+                RemapToggleRow(
+                    title = "Emulate Social Tracking",
+                    checked = config.emulateSocialTracking,
+                    onCheckedChange = { config = config.copy(emulateSocialTracking = it) },
+                    modifier = Modifier.testTag("config_social_tracking")
+                )
+            }
+        }
+
+        ConfigSectionHeader(
+            title = "Meta Platform SDK",
+            expanded = showPlatform,
+            onClick = { showPlatform = !showPlatform },
+            testTag = "config_section_platform"
+        )
+        AnimatedVisibility(visible = showPlatform) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                RemapToggleRow(
+                    title = "Offline Platform Data Shim",
+                    subtitle = "Stores supported non-entitlement Platform SDK data locally",
+                    checked = config.enableOvrPlatformShim,
+                    onCheckedChange = { config = config.copy(enableOvrPlatformShim = it) },
+                    modifier = Modifier.testTag("config_ovr_platform_shim")
+                )
+            }
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.End,
@@ -499,7 +640,8 @@ private fun RemapToggleRow(
     title: String,
     subtitle: String? = null,
     checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -519,8 +661,59 @@ private fun RemapToggleRow(
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
-            modifier = Modifier.scale(0.8f)
+            modifier = Modifier.scale(0.8f).then(modifier)
         )
+    }
+}
+
+@Composable
+private fun ConfigSectionHeader(
+    title: String,
+    expanded: Boolean,
+    onClick: () -> Unit,
+    testTag: String
+) {
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).testTag(testTag)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 9.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            Icon(
+                PicoIcons.ExpandMore,
+                contentDescription = if (expanded) "Collapse $title" else "Expand $title",
+                modifier = Modifier.size(18.dp).graphicsLayer { rotationZ = if (expanded) 180f else 0f }
+            )
+        }
+    }
+}
+
+@Composable
+private fun <T> EnumChoiceRow(
+    label: String,
+    values: List<T>,
+    selected: T,
+    labelOf: (T) -> String,
+    testTag: String,
+    onSelect: (T) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.testTag(testTag)) {
+        Text(label, style = MaterialTheme.typography.bodySmall)
+        values.forEach { value ->
+            FilterChip(
+                selected = selected == value,
+                onClick = { onSelect(value) },
+                label = { Text(labelOf(value), style = MaterialTheme.typography.labelSmall) },
+                modifier = Modifier
+                    .height(30.dp)
+                    .testTag("${testTag}_${value.toString().lowercase()}")
+            )
+        }
     }
 }
 

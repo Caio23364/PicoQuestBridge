@@ -30,6 +30,38 @@ enum class ControllerInputSource(val label: String) {
     MENU("Menu")
 }
 
+@Serializable
+enum class PassthroughMode(val label: String) {
+    AUTO("Auto"),
+    FORCE_ON("Force On"),
+    DISABLED("Disabled")
+}
+
+@Serializable
+enum class ColorSpaceMode(val label: String) {
+    AUTO_GAME("Auto (Game)"),
+    REC709("Rec.709"),
+    QUEST_2("Quest 2"),
+    P3("Display P3"),
+    SRGB_LINEAR("Linear"),
+    VIVID_BOOST("Vivid Boost")
+}
+
+@Serializable
+enum class UpscalerMode(val label: String) {
+    OFF("Off"),
+    SGSR_V1("SGSR v1 (Adreno)"),
+    FSR_1_EASU_RCAS("FSR 1.0 (EASU+RCAS)"),
+    FSR_1_EASU_ONLY("FSR 1.0 (Fast)")
+}
+
+@Serializable
+enum class SpaceWarpMode(val label: String) {
+    DISABLED("Disabled"),
+    NATIVE_PASSTHROUGH("Native"),
+    COMPAT_EMULATE("Compat Emulate")
+}
+
 @Immutable
 @Serializable
 data class InputRemapConfig(
@@ -64,7 +96,20 @@ data class PackageConfig(
     val spoofOculusAudio: Boolean = true,
     val fixVulkanLoadOp: Boolean = false,
     val controllerRenderMode: ControllerRenderMode = ControllerRenderMode.NATIVE_ONLY,
-    val inputRemap: InputRemapConfig = InputRemapConfig()
+    val inputRemap: InputRemapConfig = InputRemapConfig(),
+    val passthroughMode: PassthroughMode = PassthroughMode.AUTO,
+    val enableSpatialScene: Boolean = true,
+    val colorSpaceMode: ColorSpaceMode = ColorSpaceMode.AUTO_GAME,
+    val emulateCompositionLayers: Boolean = true,
+    val upscalerMode: UpscalerMode = UpscalerMode.OFF,
+    val resolutionScale: Float = 1.0f,
+    val upscalerSharpness: Float = 0.50f,
+    val spaceWarpMode: SpaceWarpMode = SpaceWarpMode.DISABLED,
+    val emulateHandTrackingExt: Boolean = true,
+    val controllerHandFallback: Boolean = false,
+    val emulateHapticPcm: Boolean = true,
+    val emulateSocialTracking: Boolean = true,
+    val enableOvrPlatformShim: Boolean = true
 )
 
 @Immutable

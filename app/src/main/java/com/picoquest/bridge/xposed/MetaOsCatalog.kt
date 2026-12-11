@@ -350,7 +350,13 @@ object MetaOsCatalog {
         "oculus.software.camera.line_frequency_detection" to 1,
         "horizonos.software.horizon_os" to 1,
         "android.hardware.vr.headtracking" to 1,
-        "android.hardware.vr.high_performance" to 1
+        "android.hardware.vr.high_performance" to 1,
+        "oculus.software.eye_tracking" to 1,
+        "oculus.software.face_tracking" to 1,
+        "oculus.software.body_tracking" to 1,
+        "oculus.software.anchors" to 1,
+        "oculus.software.scene" to 1,
+        "oculus.software.passthrough" to 1
     )
 
     private val SIMULATED_PACKAGE_PREFIXES = listOf(

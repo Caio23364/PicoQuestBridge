@@ -2,6 +2,7 @@
 #include "dlopen_hook.hpp"
 #include "logger.hpp"
 #include "openxr_hooks.hpp"
+#include "ovr_platform_hooks.hpp"
 #include "zygisk.hpp"
 
 #include <cctype>
@@ -437,6 +438,56 @@ public:
         }
         pqb::openxr_set_package_name(pkg_name_);
         pqb::openxr_apply_config(config_);
+        if (config_.enable_ovr_platform_shim && env_) {
+            std::string app_files_dir;
+            jclass activity_thread = env_->FindClass("android/app/ActivityThread");
+            if (activity_thread) {
+                jmethodID current_application = env_->GetStaticMethodID(
+                    activity_thread, "currentApplication", "()Landroid/app/Application;");
+                jobject application = current_application
+                    ? env_->CallStaticObjectMethod(activity_thread, current_application)
+                    : nullptr;
+                if (env_->ExceptionCheck()) env_->ExceptionClear();
+                if (application) {
+                    jclass context_class = env_->FindClass("android/content/Context");
+                    jmethodID get_files_dir = context_class
+                        ? env_->GetMethodID(context_class, "getFilesDir", "()Ljava/io/File;")
+                        : nullptr;
+                    jobject files_dir = get_files_dir
+                        ? env_->CallObjectMethod(application, get_files_dir)
+                        : nullptr;
+                    if (env_->ExceptionCheck()) env_->ExceptionClear();
+                    if (files_dir) {
+                        jclass file_class = env_->FindClass("java/io/File");
+                        jmethodID get_absolute_path = file_class
+                            ? env_->GetMethodID(file_class, "getAbsolutePath", "()Ljava/lang/String;")
+                            : nullptr;
+                        jstring path = get_absolute_path
+                            ? static_cast<jstring>(env_->CallObjectMethod(files_dir, get_absolute_path))
+                            : nullptr;
+                        if (env_->ExceptionCheck()) env_->ExceptionClear();
+                        if (path) {
+                            const char* utf = env_->GetStringUTFChars(path, nullptr);
+                            if (utf) {
+                                app_files_dir = utf;
+                                env_->ReleaseStringUTFChars(path, utf);
+                            }
+                            env_->DeleteLocalRef(path);
+                        }
+                        if (get_absolute_path) env_->DeleteLocalRef(file_class);
+                        env_->DeleteLocalRef(files_dir);
+                    }
+                    if (get_files_dir) env_->DeleteLocalRef(context_class);
+                    env_->DeleteLocalRef(application);
+                }
+                env_->DeleteLocalRef(activity_thread);
+            }
+            if (!app_files_dir.empty()) {
+                pqb::ovr_platform::set_package_context(pkg_name_, app_files_dir);
+            } else {
+                PQB_INFO("Zygisk", "OVR platform shim disabled: app files dir unavailable");
+            }
+        }
         pqb::install_plt_hooks(api_, config_, lib_dir_);
     }
 

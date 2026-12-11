@@ -11,12 +11,16 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import com.picoquest.bridge.data.AppEntry
+import com.picoquest.bridge.data.ColorSpaceMode
 import com.picoquest.bridge.data.ControllerInputSource
 import com.picoquest.bridge.data.InputRemapConfig
 import com.picoquest.bridge.data.LogEntry
 import com.picoquest.bridge.data.LogLevel
 import com.picoquest.bridge.data.PackageConfig
+import com.picoquest.bridge.data.PassthroughMode
+import com.picoquest.bridge.data.SpaceWarpMode
 import com.picoquest.bridge.data.SpoofProfile
+import com.picoquest.bridge.data.UpscalerMode
 import com.picoquest.bridge.data.SystemStatus
 import com.picoquest.bridge.ui.theme.PicoQuestBridgeTheme
 import org.junit.Assert.assertEquals
@@ -228,5 +232,61 @@ class ComposeScreensTest {
         assertFalse(result.inputRemap.swapHands)
         assertEquals(ControllerInputSource.DEFAULT, result.inputRemap.triggerSource)
         assertEquals(0f, result.controllerPitchOffsetDeg)
+    }
+
+    @Test
+    fun gameConfigSheetContent_editsCompatibilitySectionsAndSaves() {
+        var savedConfig: PackageConfig? = null
+        composeTestRule.setContent {
+            PicoQuestBridgeTheme {
+                GameConfigSheetContent(
+                    app = sampleApps.first(),
+                    onDismiss = {},
+                    onSave = { savedConfig = it }
+                )
+            }
+        }
+
+        composeTestRule.onNodeWithTag("config_section_graphics").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("config_color_space_quest_2").performScrollTo().assertIsDisplayed().performClick()
+        composeTestRule.onNodeWithTag("config_upscaler_fsr_1_easu_rcas").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("config_resolution_scale").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("config_upscaler_sharpness").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("config_space_warp_compat_emulate").performScrollTo().performClick()
+
+        composeTestRule.onNodeWithTag("config_section_mixed_reality").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("config_passthrough_mode_force_on").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("config_enable_spatial_scene").performScrollTo().assertIsOn()
+            .performClick()
+
+        composeTestRule.onNodeWithTag("config_section_tracking").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("config_hand_tracking").performScrollTo().assertIsOn()
+            .performClick()
+        composeTestRule.onNodeWithTag("config_controller_hand_fallback").performScrollTo()
+            .performClick()
+        composeTestRule.onNodeWithTag("config_haptic_pcm").performScrollTo().assertIsOn()
+            .performClick()
+        composeTestRule.onNodeWithTag("config_social_tracking").performScrollTo().assertIsOn()
+            .performClick()
+
+        composeTestRule.onNodeWithTag("config_section_platform").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("config_ovr_platform_shim").performScrollTo().assertIsOn()
+            .performClick()
+        composeTestRule.onNodeWithText("Save").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+
+        val result = savedConfig!!
+        assertEquals(ColorSpaceMode.QUEST_2, result.colorSpaceMode)
+        assertEquals(UpscalerMode.FSR_1_EASU_RCAS, result.upscalerMode)
+        assertEquals(SpaceWarpMode.COMPAT_EMULATE, result.spaceWarpMode)
+        assertEquals(PassthroughMode.FORCE_ON, result.passthroughMode)
+        assertFalse(result.enableSpatialScene)
+        assertFalse(result.emulateHandTrackingExt)
+        assertTrue(result.controllerHandFallback)
+        assertFalse(result.emulateHapticPcm)
+        assertFalse(result.emulateSocialTracking)
+        assertFalse(result.enableOvrPlatformShim)
+        assertTrue(result.resolutionScale > 0.5f)
+        assertTrue(result.upscalerSharpness > 0f)
     }
 }

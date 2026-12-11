@@ -2,6 +2,7 @@
 #include "logger.hpp"
 #include "config.hpp"
 #include "openxr_hooks.hpp"
+#include "ovr_platform_hooks.hpp"
 #include "zygisk.hpp"
 
 #include <algorithm>
@@ -1197,6 +1198,13 @@ void* hook_dlsym(void* handle, const char* symbol) {
         void* wrapped = pqb::openxr_wrap_proc_addr(symbol, res);
         if (wrapped != nullptr) {
             return wrapped;
+        }
+    }
+    if (res != nullptr && symbol != nullptr && !g_in_redirect &&
+        g_config.enable_ovr_platform_shim && std::strncmp(symbol, "ovr_", 4) == 0) {
+        void* shimmed = pqb::ovr_platform::get_verified_proc(symbol, res);
+        if (shimmed != nullptr && shimmed != res) {
+            return shimmed;
         }
     }
     if (g_config.fix_vulkan_load_op && res != nullptr && symbol != nullptr && !g_in_redirect &&

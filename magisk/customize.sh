@@ -2,7 +2,7 @@
 SKIPUNZIP=0
 
 ui_print "****************************************"
-ui_print "       PicoQuestBridge v0.0.24          "
+ui_print "       PicoQuestBridge v0.0.26          "
 ui_print "  Meta Quest -> Pico Neo 3 Runtime      "
 ui_print "  Author: caiow                         "
 ui_print "****************************************"

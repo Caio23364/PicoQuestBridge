@@ -124,6 +124,48 @@ class ConfigContractTest {
     }
 
     @Test
+    fun `encodeCompact and decodeValidated round-trip compat suite fields and legacy defaults`() {
+        val original = mapOf(
+            "com.example.compat" to PackageConfig(
+                enabled = true,
+                passthroughMode = PassthroughMode.FORCE_ON,
+                enableSpatialScene = false,
+                colorSpaceMode = ColorSpaceMode.P3,
+                emulateCompositionLayers = false,
+                upscalerMode = UpscalerMode.FSR_1_EASU_RCAS,
+                resolutionScale = 0.85f,
+                upscalerSharpness = 0.75f,
+                spaceWarpMode = SpaceWarpMode.COMPAT_EMULATE,
+                emulateHandTrackingExt = false,
+                controllerHandFallback = true,
+                emulateHapticPcm = false,
+                emulateSocialTracking = false,
+                enableOvrPlatformShim = false
+            )
+        )
+        val compact = ConfigContract.encodeCompact(original)
+        val decoded = ConfigContract.decodeValidated(compact)
+        assertEquals(original, decoded)
+
+        val legacy = ConfigContract.decodeValidated("""{"com.example.legacy":{"enabled":true,"spoofProfile":"QUEST_2"}}""")
+        assertNotNull(legacy)
+        val cfg = legacy!!["com.example.legacy"]!!
+        assertEquals(PassthroughMode.AUTO, cfg.passthroughMode)
+        assertTrue(cfg.enableSpatialScene)
+        assertEquals(ColorSpaceMode.AUTO_GAME, cfg.colorSpaceMode)
+        assertTrue(cfg.emulateCompositionLayers)
+        assertEquals(UpscalerMode.OFF, cfg.upscalerMode)
+        assertEquals(1.0f, cfg.resolutionScale)
+        assertEquals(0.50f, cfg.upscalerSharpness)
+        assertEquals(SpaceWarpMode.DISABLED, cfg.spaceWarpMode)
+        assertTrue(cfg.emulateHandTrackingExt)
+        assertFalse(cfg.controllerHandFallback)
+        assertTrue(cfg.emulateHapticPcm)
+        assertTrue(cfg.emulateSocialTracking)
+        assertTrue(cfg.enableOvrPlatformShim)
+    }
+
+    @Test
     fun `parseVirtualDisplayPackage extracts valid package names only`() {
         assertEquals("com.bb.Anemirror", ConfigContract.parseVirtualDisplayPackage("NS_APP[com.bb.Anemirror]"))
         assertNull(ConfigContract.parseVirtualDisplayPackage("NS_INPUT_METHOD"))

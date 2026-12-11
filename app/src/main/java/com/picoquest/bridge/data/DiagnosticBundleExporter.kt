@@ -67,7 +67,11 @@ object DiagnosticBundleExporter {
                     val libs = app.detectedLibs.joinToString(", ")
                     appendLine(
                         "  - ${app.packageName} | spoofProfile=${app.config.spoofProfile.name} | " +
-                            "targetRefreshRate=${app.config.targetRefreshRate} | detectedLibs=[$libs]"
+                            "targetRefreshRate=${app.config.targetRefreshRate} | " +
+                            "upscaler=${app.config.upscalerMode.name}(${(app.config.resolutionScale * 100).toInt()}%) | " +
+                            "passthrough=${app.config.passthroughMode.name} | " +
+                            "spaceWarp=${app.config.spaceWarpMode.name} | " +
+                            "detectedLibs=[$libs]"
                     )
                 }
             }

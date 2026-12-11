@@ -62,6 +62,9 @@
 - **OpenXR Runtime Hooks & Input Remapping:**
   - Intercepts `dlsym` and `xrGetInstanceProcAddr` to wrap OpenXR calls on top of OVRPort's interaction profile translation (`/interaction_profiles/oculus/touch_controller` -> `/interaction_profiles/bytedance/pico_neo3_controller`).
   - Supports Grip/Trigger swap, full per-button remapping (`InputRemapConfig`), thumbstick swap/Y-inversion, trigger-to-touch bridging, and controller pitch/yaw/position offsets.
+- **Quest Compatibility Suite (OpenXR Emulation Modules):**
+  - `xr_passthrough` (native passthrough with `Pxr_SetSeeThrough*` fallback), `xr_spatial_scene` (Guardian room bounds, anchors and synthetic spaces), `xr_composition` (color space, alpha blend/depth/layout/settings layer extensions and SpaceWarp), `xr_upscaler` + `vk_upscaler`/`gles_upscaler` (SGSR1 and FSR1 EASU/RCAS with a Vulkan ring of 3 command buffers and a circuit breaker), `xr_hand_tracking`, `xr_haptics_touch` (Touch Plus/Pro binding translation and PCM haptics), and `xr_social_tracking` (body/face/eye tracking).
+  - Each module advertises only the extensions enabled by the per-game config that the PICO runtime does not provide natively, and forwards natively supported ones untouched (Native-First).
 - **In-VR 6DoF Vulkan Controller Overlay & `XR_FB_render_model`:**
   - `vk_overlay.cpp` and `controller_mesh.cpp` render 6DoF controller meshes in `xrEndFrame` using native PICO system `.obj` controller models (with a procedural fallback mesh), alongside optional `XR_FB_render_model` support.
 - **Legacy Oculus Mobile SDK (`VrApi`) Support:** Translates legacy `libvrapi.so` calls to PICO's native `PxrApi` via `libpico_vrapi_shim.so` -> `libpqb_pxr_api.so` (isolated from `com.pvr.vrshell` so system apps never crash).
@@ -113,6 +116,7 @@
    - **Spoof Profile:** `Quest 2 (hollywood)`, `Quest 1 (monterey)`, or `Disabled`.
    - **Meta OS Services Simulation:** Keep enabled for games requiring Horizon OS / Entitlement / `com.oculus.os.*` APIs.
    - **OpenXR & Controller Options:** Grip/Trigger swap, button remapping, thumbstick options, pitch/yaw/Y/Z pose offsets, target refresh rate, foveation emulation, and **Controller Render Mode** (`Native Only`, `XR_FB_render_model`, `3D System Overlay`, or `Both`).
+   - **Graphics & Upscaling / Mixed Reality / Tracking & Haptics / Meta Platform SDK:** collapsible sections for color space, upscaler mode/scale/sharpness, space warp, passthrough, spatial scene, hand tracking and controller fallback, PCM haptics, social tracking, and the offline Platform data shim.
    - **Fix Vulkan Adreno RenderPass Artifacts (`fixVulkanLoadOp`):** Leave **OFF** by default for normal games. Turn **ON** for Vulkan Quest apps (such as **Roblox**) that show flickering, striped, or tiled 2D UI corruption on Pico Neo 3's Adreno 650 driver.
 6. Tap **Launch in VR** to start the game directly on the native VR display.
 
@@ -146,6 +150,7 @@ When disabled, the Zygisk companion rejects the config and unloads the module (`
 - **Input Remapping:** Per-game profiles support swapping hands, swapping thumbsticks, inverting thumbstick Y, bridging Trigger to Touch, and remapping Trigger, Grip, A/X, B/Y, Thumbstick Click, and Menu buttons.
 - **Pose Offsets:** Adjust **Pitch (deg)**, **Yaw (deg)**, **Y Offset (m)**, and **Z Offset (m)** in the game's configuration sheet to align Touch controller grip/aim poses to the Pico Neo 3 controller ergonomics.
 - **6DoF Vulkan Controller Overlay:** Set **Controller Render Mode** to **Overlay 3D** or **Both** to render native PICO controller meshes directly into `xrEndFrame` using Vulkan (automatically falls back to a procedural 3D mesh if system `.obj` files are unavailable).
+- **Offline Platform Data Shim:** When the Platform SDK shim is enabled, the verified non-entitlement platform requests it implements (**Cloud Storage** v1/v2 save/load/delete/metadata and **Achievements unlock**, plus their message handle getters) are answered from the app's private `files/pqb_platform/` directory. Every other symbol — leaderboards, asset files, rooms, matchmaking, group presence, **and every `ovr_Entitlement_*` / authentication call** — is passed through untouched to OVRPort, because only ABIs verified against the shipped loader are routed locally.
 
 ---
 
@@ -197,6 +202,14 @@ Both produce `PicoQuestBridge-v<version>.zip` and `PicoQuestBridge-v<version>.ap
 ### Running Unit Tests
 ```bash
 gradle testDebugUnitTest
+```
+
+### Running Native Host Tests
+The dependency-free C++ tests build separately from the Android NDK tree:
+```bash
+cmake -S native -B native/build-host -DBUILD_HOST_TESTS=ON
+cmake --build native/build-host
+ctest --test-dir native/build-host --output-on-failure
 ```
 
 ---

@@ -35,7 +35,7 @@ Responsibilities are strictly split across three layers:
 - `build.gradle.kts`, `settings.gradle.kts`, `gradle.properties`: Root Gradle configuration.
 
 ### Native Layer (`native/`)
-- `native/CMakeLists.txt`: CMake build definition (`arm64-v8a`, C++20). Builds `pqb_common` (static), `zygisk_pico_quest` (shared, 16KB page-size aligned, links `pqb_common`, `log`, `dl`), and `pico_vrapi_shim` (shared, links imported `pxr_api`, `GLESv3`, `EGL`, `android`, `log`, `m`). **Note:** No ShadowHook dependency.
+- `native/CMakeLists.txt`: CMake build definition (`arm64-v8a`, C++20). Builds `pqb_common` (static), `zygisk_pico_quest` (shared, 16KB page-size aligned, links `pqb_common`, `log`, `dl`), and `pico_vrapi_shim` (shared, links imported `pxr_api`, `GLESv3`, `EGL`, `android`, `log`, `m`). The `BUILD_HOST_TESTS` option configures a host-only `pqb_config` target plus dependency-free executables under `native/tests/`. **Note:** No ShadowHook dependency.
 - `native/zygisk/`:
   - `main.cpp` & `zygisk.hpp`: Zygisk v4 module entry (`preAppSpecialize` / `postAppSpecialize`) and Zygisk companion handler (serves config from `/data/local/tmp/pico_quest_bridge/`, checks `disable` flag, writes unified live/per-package/public logs).
   - `dlopen_hook.cpp` & `dlopen_hook.hpp`: Zygisk PLT hooks (`pltHookRegister`/`pltHookCommit`), custom ELF64 PLT/GOT patcher (`patch_loaded_target_elfs` via `dl_iterate_phdr`) with dynamic `DT_NEEDED` scanning for app-owned libraries (`xr*`, `ovr*`, `ovrp*`, `vrapi_*`), `__loader_dlopen` / `__loader_android_dlopen_ext` / `__loader_dlsym` caller-namespace forwarding, `RTLD_LOCAL` shim preloading with `JNI_OnLoad` (`set_dlopen_java_vm`), scoped `hook_ovrplatform_strcasestr` vendor guard, `dlsym` OpenXR wrapping (`openxr_wrap_proc_addr`), opt-in Vulkan `vkCreateRenderPass`/`vkCreateRenderPass2` `DONT_CARE -> LOAD` hook (`fixVulkanLoadOp`), and `__system_property_get` spoofing.
@@ -43,6 +43,11 @@ Responsibilities are strictly split across three layers:
   - `openxr_layer.cpp` & `openxr_hooks.hpp`: Wraps OpenXR exports (`xrGetInstanceProcAddr`, `xrCreateInstance`, `xrCreateSession`, `xrEndFrame`, `xrSuggestInteractionProfileBindings`, `xrLocateSpace`, `xrSyncActions`, `xrGetActionState*`, `xrEnumerateRenderModelPathsFB`, `xrGetRenderModelPropertiesFB`, `xrLoadRenderModelFB`, etc.) for input remapping, pose offsets, and controller rendering.
   - `vk_overlay.cpp`, `vk_overlay.hpp`, `vk_overlay_shaders.hpp`: Vulkan 6DoF controller overlay renderer injected into `xrEndFrame`.
   - `controller_mesh.cpp` & `controller_mesh.hpp`: Parses native PICO system `.obj` controller meshes (converted from cm to meters) with a procedural fallback mesh.
+  - `openxr_defs.hpp`, `xr_event_queue.{hpp,cpp}`, `xr_passthrough.{hpp,cpp}`, `xr_spatial_scene.{hpp,cpp}`, `xr_composition.{hpp,cpp}`, `xr_upscaler.{hpp,cpp}`, `vk_upscaler.{hpp,cpp}`, `gles_upscaler.{hpp,cpp}`, `xr_hand_tracking.{hpp,cpp}`, `xr_haptics_touch.{hpp,cpp}`, `xr_social_tracking.{hpp,cpp}`: ABI-exact OpenXR definitions and emulated/forwarded subsystems wired through `openxr_layer.cpp`; `shaders/` and `tools/compile_shaders.py` generate the validated SPIR-V upscaler shaders.
+- `native/ovr_platform_shim/`:
+  - `ovr_platform_types.hpp`, `ovr_platform_internal.hpp`, `ovr_platform_runtime.cpp`: Typed OVR message/payload handles and the thread-safe local request queue.
+  - `ovr_platform_store.{hpp,cpp}`: Atomic per-app key/value persistence with validated path components and size limits.
+  - `ovr_platform_hooks.hpp`, `ovr_platform_shim.cpp`: Non-entitlement Platform SDK routing (Cloud Storage, achievements, and their message getters) backed by the local store; all other symbols, including every `ovr_Entitlement_*`, remain pass-through to OVRPort.
 - `native/vrapi_shim/`:
   - `vrapi_shim.c`, `libpxr_api.so`, `Headers/`: Translates legacy Oculus Mobile SDK (`libvrapi.so`) calls to PICO's native `pxr_*` API.
 - `native/common/`:
@@ -72,9 +77,12 @@ Responsibilities are strictly split across three layers:
   - `xposed/XposedStatus.kt`: Hooked by `PicoQuestXposedEntry` to report **Vector ON** in the Manager UI.
 - `app/src/test/java/com/picoquest/bridge/`:
   - `data/ConfigContractTest.kt`
+  - `data/DiagnosticBundleTest.kt`
   - `xposed/ConfigSnapshotResolverTest.kt`
   - `xposed/LaunchPackageStackTest.kt`
   - `xposed/MetaOsCatalogTest.kt`
+  - `ui/screens/ComposeScreensTest.kt`
+- `native/tests/`: Host-only dependency-free C++ harness (`test_config.cpp`, `test_openxr_modules.cpp`, `test_ovr_platform_shim.cpp`, `test_logger.cpp`) configured by `BUILD_HOST_TESTS`.
 
 ### Tools & Helper DEX (`tools/`)
 - `tools/patch_soname.py`: Uses LIEF to rewrite `DT_SONAME` and `DT_NEEDED` entries on staged `.so` shims.
@@ -113,6 +121,7 @@ Responsibilities are strictly split across three layers:
 - **Preloaded Platform Shim `JNI_OnLoad` & Scoped `strcasestr` Guard:** `set_dlopen_java_vm(vm)` MUST be called from `postAppSpecialize` before `install_plt_hooks`, and `load_shim` MUST invoke `JNI_OnLoad(vm, nullptr)` once on newly loaded `libpqb_ovrplatform.so` and `libpqb_pxrplatform.so` (otherwise OVR platform calls crash with a null `JavaVM*`). `hook_ovrplatform_strcasestr` MUST remain scoped exclusively to `libpqb_ovrplatform.so`'s PLT so Quest spoofing does not misroute it to `libovrplatformloader_meta.so`.
 - **Opt-In Vulkan RenderPass `loadOp` Hook (`fixVulkanLoadOp`):** MUST default to `false` in both Kotlin (`Models.kt`) and C++ (`config.hpp`/`config.cpp`), only intercept `vk*` symbols in `hook_dlsym` when enabled, and only rewrite `VK_ATTACHMENT_LOAD_OP_DONT_CARE` to `VK_ATTACHMENT_LOAD_OP_LOAD` on non-depth/stencil (color) attachments so unrelated games suffer zero overhead or regressions.
 - **GPLv3 Compliance:** Never vendor GPLv3-licensed OVRPort binaries in Git source control; keep them build-time fetched/staged (`build.sh`/`build.ps1`) with complete upstream source links (`https://github.com/ovrport/app`), transparent SONAME patching (`tools/patch_soname.py`), and explicit GPLv3 attribution in `README.md`.
+- **No Entitlement Interception in the Platform Shim:** `native/ovr_platform_shim` MUST never declare, export, or replace any `ovr_Entitlement_*` or authentication/credential symbol. Only non-entitlement platform APIs with verified ABI may be routed; everything else passes through to OVRPort. Platform data persists under the app-private `files/pqb_platform/` directory, never `/data/adb`.
 
 ---
 
@@ -129,6 +138,12 @@ Responsibilities are strictly split across three layers:
 - **Run Unit Tests:**
   ```bash
   gradle testDebugUnitTest
+  ```
+- **Run Native Host Tests:**
+  ```bash
+  cmake -S native -B native/build-host -DBUILD_HOST_TESTS=ON
+  cmake --build native/build-host
+  ctest --test-dir native/build-host --output-on-failure
   ```
 - **Check Undefined Symbols in Native Libraries:**
   ```bash
