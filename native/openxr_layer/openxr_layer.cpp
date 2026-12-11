@@ -304,8 +304,25 @@ XrSpace g_right_aim_space = 0;
 std::mutex g_action_meta_mutex;
 std::unordered_set<uint64_t> g_aim_actions;
 std::unordered_set<uint64_t> g_trigger_actions;
+std::unordered_set<uint64_t> g_grip_actions;
 std::unordered_set<uint64_t> g_primary_actions;
 std::unordered_set<uint64_t> g_secondary_actions;
+// Hand mask per action handle (bit0 = left, bit1 = right), derived from the
+// suggested binding paths so emulated hand/body tracking knows which hand an
+// analog action value belongs to.
+std::unordered_map<uint64_t, uint32_t> g_action_hand_mask;
+
+// Latest controller poses and analog trigger/grip values used to feed the
+// emulated hand tracking and social (body/eye) tracking solvers.
+std::mutex g_hand_state_mutex;
+XrPosef g_left_hand_pose{};
+XrPosef g_right_hand_pose{};
+bool g_left_hand_pose_valid = false;
+bool g_right_hand_pose_valid = false;
+float g_left_trigger_value = 0.0f;
+float g_right_trigger_value = 0.0f;
+float g_left_grip_value = 0.0f;
+float g_right_grip_value = 0.0f;
 
 XrPath g_fb_left_model_path = 0;
 XrPath g_fb_right_model_path = 0;
@@ -476,8 +493,21 @@ void reset_instance_state_locked() {
         std::lock_guard<std::mutex> mlock(g_action_meta_mutex);
         g_aim_actions.clear();
         g_trigger_actions.clear();
+        g_grip_actions.clear();
         g_primary_actions.clear();
         g_secondary_actions.clear();
+        g_action_hand_mask.clear();
+    }
+    {
+        std::lock_guard<std::mutex> hlock(g_hand_state_mutex);
+        g_left_hand_pose = XrPosef{};
+        g_right_hand_pose = XrPosef{};
+        g_left_hand_pose_valid = false;
+        g_right_hand_pose_valid = false;
+        g_left_trigger_value = 0.0f;
+        g_right_trigger_value = 0.0f;
+        g_left_grip_value = 0.0f;
+        g_right_grip_value = 0.0f;
     }
     reset_bridge_inputs();
 
@@ -1183,10 +1213,22 @@ XrResult hooked_xrSuggestInteractionProfileBindings(
             // Classify action intent before remapping so aim/bridge hooks stay accurate
             {
                 std::lock_guard<std::mutex> mlock(g_action_meta_mutex);
+                uint32_t hand_mask = 0;
+                if (bpath.find("/user/hand/left") != std::string::npos) {
+                    hand_mask = 1u;
+                } else if (bpath.find("/user/hand/right") != std::string::npos) {
+                    hand_mask = 2u;
+                }
+                if (hand_mask != 0) {
+                    g_action_hand_mask[b.action] |= hand_mask;
+                }
                 if (bpath.find("/input/aim/pose") != std::string::npos) {
                     g_aim_actions.insert(b.action);
                 } else if (bpath.find("/input/trigger/") != std::string::npos) {
                     g_trigger_actions.insert(b.action);
+                } else if (bpath.find("/input/grip/value") != std::string::npos ||
+                           bpath.find("/input/squeeze/value") != std::string::npos) {
+                    g_grip_actions.insert(b.action);
                 } else if (bpath.find("/input/a/click") != std::string::npos ||
                            bpath.find("/input/x/click") != std::string::npos) {
                     g_primary_actions.insert(b.action);
@@ -1596,6 +1638,33 @@ XrResult hooked_xrGetActionStateFloat(
     if (!orig) return XR_ERROR_FUNCTION_UNSUPPORTED;
 
     const XrResult res = orig(session, getInfo, state);
+    if (res == XR_SUCCESS && getInfo && state && state->isActive) {
+        // Cache analog trigger/grip values per hand so the emulated hand and body
+        // tracking solvers can reproduce finger curl and arm pose.
+        bool analog_trigger = false;
+        bool analog_grip = false;
+        uint32_t hand_mask = 0;
+        {
+            std::lock_guard<std::mutex> meta_lock(g_action_meta_mutex);
+            analog_trigger = g_trigger_actions.count(getInfo->action) > 0;
+            analog_grip = g_grip_actions.count(getInfo->action) > 0;
+            const auto it = g_action_hand_mask.find(getInfo->action);
+            if (it != g_action_hand_mask.end()) {
+                hand_mask = it->second;
+            }
+        }
+        if ((analog_trigger || analog_grip) && hand_mask != 0) {
+            const float value = state->currentState;
+            std::lock_guard<std::mutex> hand_lock(g_hand_state_mutex);
+            if (analog_trigger) {
+                if ((hand_mask & 1u) != 0) g_left_trigger_value = value;
+                if ((hand_mask & 2u) != 0) g_right_trigger_value = value;
+            } else {
+                if ((hand_mask & 1u) != 0) g_left_grip_value = value;
+                if ((hand_mask & 2u) != 0) g_right_grip_value = value;
+            }
+        }
+    }
     if (res == XR_SUCCESS && getInfo && state && state->isActive &&
         g_remap_bridge_touch.load(std::memory_order_relaxed)) {
         bool is_trig = false;
@@ -1795,6 +1864,40 @@ XrResult hooked_xrLocateSpace(
             location->pose.position.y += pos_y;
             location->pose.position.z += pos_z;
         }
+    }
+
+    // Feed the emulated hand tracking and social tracking solvers with the latest
+    // controller pose and analog inputs (only active when those modules are enabled).
+    if ((hand_kind == 1 || hand_kind == 2) &&
+        (location->locationFlags & (XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT)) ==
+        (XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT)) {
+        const int hand_index = hand_kind - 1;
+        float trigger_value = 0.0f;
+        float grip_value = 0.0f;
+        XrPosef left_pose{};
+        XrPosef right_pose{};
+        bool left_valid = false;
+        bool right_valid = false;
+        {
+            std::lock_guard<std::mutex> lock(g_hand_state_mutex);
+            if (hand_index == 0) {
+                g_left_hand_pose = location->pose;
+                g_left_hand_pose_valid = true;
+                trigger_value = g_left_trigger_value;
+                grip_value = g_left_grip_value;
+            } else {
+                g_right_hand_pose = location->pose;
+                g_right_hand_pose_valid = true;
+                trigger_value = g_right_trigger_value;
+                grip_value = g_right_grip_value;
+            }
+            left_pose = g_left_hand_pose;
+            right_pose = g_right_hand_pose;
+            left_valid = g_left_hand_pose_valid;
+            right_valid = g_right_hand_pose_valid;
+        }
+        xr_hand_tracking_update_controller_state(hand_index, location->pose, true, trigger_value, grip_value);
+        xr_social_tracking_update_poses(XrPosef{}, false, left_pose, left_valid, right_pose, right_valid);
     }
 
     const int rmode = g_controller_render_mode.load(std::memory_order_relaxed);
@@ -2148,8 +2251,21 @@ XrResult hooked_xrDestroySession(XrSession session) {
         std::lock_guard<std::mutex> mlock(g_action_meta_mutex);
         g_aim_actions.clear();
         g_trigger_actions.clear();
+        g_grip_actions.clear();
         g_primary_actions.clear();
         g_secondary_actions.clear();
+        g_action_hand_mask.clear();
+    }
+    {
+        std::lock_guard<std::mutex> hlock(g_hand_state_mutex);
+        g_left_hand_pose = XrPosef{};
+        g_right_hand_pose = XrPosef{};
+        g_left_hand_pose_valid = false;
+        g_right_hand_pose_valid = false;
+        g_left_trigger_value = 0.0f;
+        g_right_trigger_value = 0.0f;
+        g_left_grip_value = 0.0f;
+        g_right_grip_value = 0.0f;
     }
     reset_bridge_inputs();
     auto orig = g_orig_destroy_session.load(std::memory_order_acquire);
