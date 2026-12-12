@@ -248,6 +248,8 @@ class ComposeScreensTest {
         }
 
         composeTestRule.onNodeWithTag("config_section_graphics").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("config_composition_layers").performScrollTo().assertIsOn()
+            .performClick()
         composeTestRule.onNodeWithTag("config_color_space_quest_2").performScrollTo().assertIsDisplayed().performClick()
         composeTestRule.onNodeWithTag("config_upscaler_fsr_1_easu_rcas").performScrollTo().performClick()
         composeTestRule.onNodeWithTag("config_resolution_scale").performScrollTo().performClick()
@@ -280,6 +282,7 @@ class ComposeScreensTest {
         assertEquals(UpscalerMode.FSR_1_EASU_RCAS, result.upscalerMode)
         assertEquals(SpaceWarpMode.COMPAT_EMULATE, result.spaceWarpMode)
         assertEquals(PassthroughMode.FORCE_ON, result.passthroughMode)
+        assertFalse(result.emulateCompositionLayers)
         assertFalse(result.enableSpatialScene)
         assertFalse(result.emulateHandTrackingExt)
         assertTrue(result.controllerHandFallback)
