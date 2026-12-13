@@ -163,7 +163,11 @@ bool g_seethrough_active = false;
 void* g_pxr_lib_handle = nullptr;
 PFN_Pxr_SetSeeThroughBackground g_pxr_set_seethrough_bg = nullptr;
 PFN_Pxr_SetSeeThroughVisible g_pxr_set_seethrough_visible = nullptr;
+bool g_pxr_resolve_attempted = false;
 bool g_pxr_warned_missing = false;
+
+constexpr uint32_t kMaxTriangleMeshVertices = 1u << 20;   // 1M vertices
+constexpr uint32_t kMaxTriangleMeshTriangles = 1u << 20;  // 1M triangles
 
 // ============================================================================
 // Internal Helpers
@@ -212,6 +216,10 @@ void resolve_pxr_seethrough_locked() {
     if (g_pxr_set_seethrough_bg != nullptr || g_pxr_set_seethrough_visible != nullptr) {
         return;
     }
+    if (g_pxr_resolve_attempted) {
+        return;
+    }
+    g_pxr_resolve_attempted = true;
 
     if (g_pxr_lib_handle == nullptr) {
         g_pxr_lib_handle = dlopen("libpqb_pxr_api.so", RTLD_NOW | RTLD_NOLOAD);
@@ -509,6 +517,9 @@ XrResult hook_xrCreatePassthroughLayerFB(XrSession session,
         createInfo->type != XR_TYPE_PASSTHROUGH_LAYER_CREATE_INFO_FB) {
         return XR_ERROR_VALIDATION_FAILURE;
     }
+    if (createInfo->passthrough == XR_NULL_HANDLE) {
+        return XR_ERROR_HANDLE_INVALID;
+    }
 
     PFN_xrCreatePassthroughLayerFB native_fn = nullptr;
     bool is_keyboard_hands_purpose =
@@ -544,6 +555,9 @@ XrResult hook_xrCreatePassthroughLayerFB(XrSession session,
     bool seethrough_target = false;
     {
         std::lock_guard<std::mutex> lock(g_state_mutex);
+        if (g_passthroughs.find(createInfo->passthrough) == g_passthroughs.end()) {
+            return XR_ERROR_HANDLE_INVALID;
+        }
         SyntheticPassthroughLayer layer{};
         layer.session = session;
         layer.passthrough = createInfo->passthrough;
@@ -809,6 +823,14 @@ XrResult hook_xrCreateTriangleMeshFB(XrSession session,
                                      XrTriangleMeshFB* outTriangleMesh) {
     if (createInfo == nullptr || outTriangleMesh == nullptr ||
         createInfo->type != XR_TYPE_TRIANGLE_MESH_CREATE_INFO_FB) {
+        return XR_ERROR_VALIDATION_FAILURE;
+    }
+    if (createInfo->vertexCount > kMaxTriangleMeshVertices ||
+        createInfo->triangleCount > kMaxTriangleMeshTriangles) {
+        return XR_ERROR_VALIDATION_FAILURE;
+    }
+    if ((createInfo->vertexCount > 0 && createInfo->vertexBuffer == nullptr) ||
+        (createInfo->triangleCount > 0 && createInfo->indexBuffer == nullptr)) {
         return XR_ERROR_VALIDATION_FAILURE;
     }
 
@@ -1232,6 +1254,10 @@ void xr_passthrough_on_instance_created(XrInstance instance,
         g_native_preferences_supported = native_preferences_supported;
         g_native_procs = procs;
     }
+    {
+        std::lock_guard<std::mutex> pxr_lock(g_pxr_mutex);
+        g_pxr_resolve_attempted = false;
+    }
 
     PQB_INFO(kLogTag,
              "Passthrough initialized: native[pt=%d kb_hands=%d tri_mesh=%d prefs=%d]",
@@ -1324,9 +1350,11 @@ void xr_passthrough_fill_system_properties(void* system_properties_next) {
     }
 
     PassthroughMode mode = PassthroughMode::AUTO;
+    bool native_pt = false;
     {
         std::lock_guard<std::mutex> lock(g_state_mutex);
         mode = g_passthrough_mode;
+        native_pt = g_native_passthrough_supported;
     }
 
     auto* node = static_cast<XrBaseOutStructure*>(system_properties_next);
@@ -1337,19 +1365,15 @@ void xr_passthrough_fill_system_properties(void* system_properties_next) {
             auto* props = reinterpret_cast<XrSystemPassthroughPropertiesFB*>(node);
             if (mode == PassthroughMode::DISABLED) {
                 props->supportsPassthrough = XR_FALSE;
-            } else if (props->supportsPassthrough == XR_FALSE) {
+            } else if (!native_pt && props->supportsPassthrough == XR_FALSE) {
                 props->supportsPassthrough = XR_TRUE;
             }
         } else if (node->type == XR_TYPE_SYSTEM_PASSTHROUGH_PROPERTIES2_FB) {
             auto* props2 = reinterpret_cast<XrSystemPassthroughProperties2FB*>(node);
             if (mode == PassthroughMode::DISABLED) {
                 props2->capabilities = 0;
-            } else {
-                // Preserves XR_PASSTHROUGH_CAPABILITY_COLOR_BIT_FB (and any other native bit)
-                // if the native runtime already populated it.
-                props2->capabilities |=
-                    (XR_PASSTHROUGH_CAPABILITY_BIT_FB |
-                     XR_PASSTHROUGH_CAPABILITY_LAYER_DEPTH_BIT_FB);
+            } else if (!native_pt) {
+                props2->capabilities |= XR_PASSTHROUGH_CAPABILITY_BIT_FB;
             }
         }
         node = node->next;
@@ -1363,113 +1387,135 @@ void* xr_passthrough_get_proc_addr(const char* name, void* orig_fn) {
     }
 
     std::lock_guard<std::mutex> lock(g_state_mutex);
+    const bool disabled = (g_passthrough_mode == PassthroughMode::DISABLED);
 
     if (std::strcmp(name, "xrCreatePassthroughFB") == 0) {
+        if (disabled && !g_native_passthrough_supported) return nullptr;
         cache_orig_proc_locked(
             g_native_passthrough_supported, orig_fn, g_native_procs.create_passthrough);
         return reinterpret_cast<void*>(&hook_xrCreatePassthroughFB);
     }
     if (std::strcmp(name, "xrDestroyPassthroughFB") == 0) {
+        if (disabled && !g_native_passthrough_supported) return nullptr;
         cache_orig_proc_locked(
             g_native_passthrough_supported, orig_fn, g_native_procs.destroy_passthrough);
         return reinterpret_cast<void*>(&hook_xrDestroyPassthroughFB);
     }
     if (std::strcmp(name, "xrPassthroughStartFB") == 0) {
+        if (disabled && !g_native_passthrough_supported) return nullptr;
         cache_orig_proc_locked(
             g_native_passthrough_supported, orig_fn, g_native_procs.passthrough_start);
         return reinterpret_cast<void*>(&hook_xrPassthroughStartFB);
     }
     if (std::strcmp(name, "xrPassthroughPauseFB") == 0) {
+        if (disabled && !g_native_passthrough_supported) return nullptr;
         cache_orig_proc_locked(
             g_native_passthrough_supported, orig_fn, g_native_procs.passthrough_pause);
         return reinterpret_cast<void*>(&hook_xrPassthroughPauseFB);
     }
     if (std::strcmp(name, "xrCreatePassthroughLayerFB") == 0) {
+        if (disabled && !g_native_passthrough_supported) return nullptr;
         cache_orig_proc_locked(
             g_native_passthrough_supported, orig_fn, g_native_procs.create_passthrough_layer);
         return reinterpret_cast<void*>(&hook_xrCreatePassthroughLayerFB);
     }
     if (std::strcmp(name, "xrDestroyPassthroughLayerFB") == 0) {
+        if (disabled && !g_native_passthrough_supported) return nullptr;
         cache_orig_proc_locked(
             g_native_passthrough_supported, orig_fn, g_native_procs.destroy_passthrough_layer);
         return reinterpret_cast<void*>(&hook_xrDestroyPassthroughLayerFB);
     }
     if (std::strcmp(name, "xrPassthroughLayerPauseFB") == 0) {
+        if (disabled && !g_native_passthrough_supported) return nullptr;
         cache_orig_proc_locked(
             g_native_passthrough_supported, orig_fn, g_native_procs.passthrough_layer_pause);
         return reinterpret_cast<void*>(&hook_xrPassthroughLayerPauseFB);
     }
     if (std::strcmp(name, "xrPassthroughLayerResumeFB") == 0) {
+        if (disabled && !g_native_passthrough_supported) return nullptr;
         cache_orig_proc_locked(
             g_native_passthrough_supported, orig_fn, g_native_procs.passthrough_layer_resume);
         return reinterpret_cast<void*>(&hook_xrPassthroughLayerResumeFB);
     }
     if (std::strcmp(name, "xrPassthroughLayerSetStyleFB") == 0) {
+        if (disabled && !g_native_passthrough_supported) return nullptr;
         cache_orig_proc_locked(
             g_native_passthrough_supported, orig_fn, g_native_procs.passthrough_layer_set_style);
         return reinterpret_cast<void*>(&hook_xrPassthroughLayerSetStyleFB);
     }
     if (std::strcmp(name, "xrPassthroughLayerSetKeyboardHandsIntensityFB") == 0) {
+        if (disabled && !g_native_keyboard_hands_supported) return nullptr;
         cache_orig_proc_locked(g_native_keyboard_hands_supported,
                                orig_fn,
                                g_native_procs.set_keyboard_hands_intensity);
         return reinterpret_cast<void*>(&hook_xrPassthroughLayerSetKeyboardHandsIntensityFB);
     }
     if (std::strcmp(name, "xrGetPassthroughPreferencesMETA") == 0) {
+        if (disabled && !g_native_preferences_supported) return nullptr;
         cache_orig_proc_locked(g_native_preferences_supported,
                                orig_fn,
                                g_native_procs.get_passthrough_preferences);
         return reinterpret_cast<void*>(&hook_xrGetPassthroughPreferencesMETA);
     }
     if (std::strcmp(name, "xrCreateTriangleMeshFB") == 0) {
+        if (disabled && !g_native_triangle_mesh_supported) return nullptr;
         cache_orig_proc_locked(
             g_native_triangle_mesh_supported, orig_fn, g_native_procs.create_triangle_mesh);
         return reinterpret_cast<void*>(&hook_xrCreateTriangleMeshFB);
     }
     if (std::strcmp(name, "xrDestroyTriangleMeshFB") == 0) {
+        if (disabled && !g_native_triangle_mesh_supported) return nullptr;
         cache_orig_proc_locked(
             g_native_triangle_mesh_supported, orig_fn, g_native_procs.destroy_triangle_mesh);
         return reinterpret_cast<void*>(&hook_xrDestroyTriangleMeshFB);
     }
     if (std::strcmp(name, "xrTriangleMeshGetVertexBufferFB") == 0) {
+        if (disabled && !g_native_triangle_mesh_supported) return nullptr;
         cache_orig_proc_locked(g_native_triangle_mesh_supported,
                                orig_fn,
                                g_native_procs.triangle_mesh_get_vertex_buffer);
         return reinterpret_cast<void*>(&hook_xrTriangleMeshGetVertexBufferFB);
     }
     if (std::strcmp(name, "xrTriangleMeshGetIndexBufferFB") == 0) {
+        if (disabled && !g_native_triangle_mesh_supported) return nullptr;
         cache_orig_proc_locked(g_native_triangle_mesh_supported,
                                orig_fn,
                                g_native_procs.triangle_mesh_get_index_buffer);
         return reinterpret_cast<void*>(&hook_xrTriangleMeshGetIndexBufferFB);
     }
     if (std::strcmp(name, "xrTriangleMeshBeginUpdateFB") == 0) {
+        if (disabled && !g_native_triangle_mesh_supported) return nullptr;
         cache_orig_proc_locked(
             g_native_triangle_mesh_supported, orig_fn, g_native_procs.triangle_mesh_begin_update);
         return reinterpret_cast<void*>(&hook_xrTriangleMeshBeginUpdateFB);
     }
     if (std::strcmp(name, "xrTriangleMeshEndUpdateFB") == 0) {
+        if (disabled && !g_native_triangle_mesh_supported) return nullptr;
         cache_orig_proc_locked(
             g_native_triangle_mesh_supported, orig_fn, g_native_procs.triangle_mesh_end_update);
         return reinterpret_cast<void*>(&hook_xrTriangleMeshEndUpdateFB);
     }
     if (std::strcmp(name, "xrTriangleMeshBeginVertexBufferUpdateFB") == 0) {
+        if (disabled && !g_native_triangle_mesh_supported) return nullptr;
         cache_orig_proc_locked(g_native_triangle_mesh_supported,
                                orig_fn,
                                g_native_procs.triangle_mesh_begin_vertex_update);
         return reinterpret_cast<void*>(&hook_xrTriangleMeshBeginVertexBufferUpdateFB);
     }
     if (std::strcmp(name, "xrCreateGeometryInstanceFB") == 0) {
+        if (disabled && !g_native_passthrough_supported) return nullptr;
         cache_orig_proc_locked(
             g_native_passthrough_supported, orig_fn, g_native_procs.create_geometry_instance);
         return reinterpret_cast<void*>(&hook_xrCreateGeometryInstanceFB);
     }
     if (std::strcmp(name, "xrDestroyGeometryInstanceFB") == 0) {
+        if (disabled && !g_native_passthrough_supported) return nullptr;
         cache_orig_proc_locked(
             g_native_passthrough_supported, orig_fn, g_native_procs.destroy_geometry_instance);
         return reinterpret_cast<void*>(&hook_xrDestroyGeometryInstanceFB);
     }
     if (std::strcmp(name, "xrGeometryInstanceSetTransformFB") == 0) {
+        if (disabled && !g_native_passthrough_supported) return nullptr;
         cache_orig_proc_locked(g_native_passthrough_supported,
                                orig_fn,
                                g_native_procs.geometry_instance_set_transform);

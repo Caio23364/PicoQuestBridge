@@ -12,14 +12,14 @@ VERSION_FILE="$ROOT_DIR/build.version"
 if [ -f "$VERSION_FILE" ]; then
   VERSION="$(tr -d '[:space:]' < "$VERSION_FILE")"
 else
-  VERSION="0.0.18"
+  VERSION="0.0.27"
 fi
 python3 - "$ROOT_DIR" "$VERSION" <<'PY'
 import pathlib, re, sys
 root = pathlib.Path(sys.argv[1])
 ver = sys.argv[2]
 parts = ver.split(".")
-vcode = int(parts[0]) * 10000 + int(parts[1]) * 100 + int(parts[2]) if len(parts) == 3 and all(p.isdigit() for p in parts) else 18
+vcode = int(parts[0]) * 10000 + int(parts[1]) * 100 + int(parts[2]) if len(parts) == 3 and all(p.isdigit() for p in parts) else 27
 
 gk = root / "app" / "build.gradle.kts"
 gtxt = gk.read_text(encoding="utf-8")
@@ -158,7 +158,14 @@ chmod 0644 "$STAGE_DIR/system/lib64"/*.so
 cp "$HELPER_DEX" "$STAGE_DIR/system/framework/pico_quest_helpers.dex"
 chmod 0644 "$STAGE_DIR/system/framework/pico_quest_helpers.dex"
 
-cd "$STAGE_DIR"
-zip -r9 "$OUT_ZIP" .
+if command -v python3 >/dev/null 2>&1; then
+  python3 "$ROOT_DIR/tools/make_zip.py" "$OUT_ZIP" "$STAGE_DIR" \
+    "module.prop" "customize.sh" "post-fs-data.sh" "service.sh" \
+    "META-INF" "zygisk" "system" "PicoQuestBridge.apk"
+else
+  echo "WARN: python3 not found; falling back to zip -r9" >&2
+  chmod 0755 "$STAGE_DIR"/*.sh "$STAGE_DIR/META-INF/com/google/android/update-binary" 2>/dev/null || true
+  (cd "$STAGE_DIR" && zip -r9 "$OUT_ZIP" .)
+fi
 
 echo "=== Done: $OUT_ZIP and $ROOT_DIR/PicoQuestBridge-v${VERSION}.apk ==="

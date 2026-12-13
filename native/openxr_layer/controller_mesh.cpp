@@ -9,8 +9,8 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
-#include <sstream>
 #include <string>
+#include <utility>
 
 namespace pqb {
 
@@ -65,20 +65,120 @@ void build_fallback_mesh(std::vector<ControllerVertex>& out) {
     append_box(out,  0.036f, 0.020f, -0.028f, 0.006f, 0.030f, 0.006f);
 }
 
-bool parse_obj_index(const char* tok, int& v_idx, int& vn_idx) {
-    v_idx = 0;
-    vn_idx = 0;
-    if (!tok || !tok[0]) return false;
-    char* end1 = nullptr;
-    v_idx = static_cast<int>(std::strtol(tok, &end1, 10));
-    if (end1 == tok) return false;
-    if (*end1 == '/') {
-        const char* p2 = end1 + 1;
-        const char* slash2 = std::strchr(p2, '/');
-        if (slash2 && slash2[1] != '\0') {
-            vn_idx = static_cast<int>(std::strtol(slash2 + 1, nullptr, 10));
+bool parse_float_ascii(const char* p, const char** end_out, float& out) {
+    if (!p) return false;
+    while (*p == ' ' || *p == '\t' || *p == '\r') ++p;
+    bool neg = false;
+    if (*p == '-') {
+        neg = true;
+        ++p;
+    } else if (*p == '+') {
+        ++p;
+    }
+    if (!((*p >= '0' && *p <= '9') || *p == '.')) {
+        return false;
+    }
+    double val = 0.0;
+    bool has_digit = false;
+    while (*p >= '0' && *p <= '9') {
+        val = val * 10.0 + (*p - '0');
+        has_digit = true;
+        ++p;
+    }
+    if (*p == '.') {
+        ++p;
+        double frac = 0.1;
+        while (*p >= '0' && *p <= '9') {
+            val += (*p - '0') * frac;
+            frac *= 0.1;
+            has_digit = true;
+            ++p;
         }
     }
+    if (!has_digit) return false;
+    if (*p == 'e' || *p == 'E') {
+        ++p;
+        bool exp_neg = false;
+        if (*p == '-') {
+            exp_neg = true;
+            ++p;
+        } else if (*p == '+') {
+            ++p;
+        }
+        int exp_val = 0;
+        bool has_exp = false;
+        while (*p >= '0' && *p <= '9') {
+            if (exp_val < 1000) exp_val = exp_val * 10 + (*p - '0');
+            has_exp = true;
+            ++p;
+        }
+        if (has_exp) {
+            val *= std::pow(10.0, exp_neg ? -exp_val : exp_val);
+        }
+    }
+    out = static_cast<float>(neg ? -val : val);
+    if (end_out) *end_out = p;
+    return true;
+}
+
+bool parse_three_floats_ascii(const char* p, float& a, float& b, float& c) {
+    const char* next = nullptr;
+    return parse_float_ascii(p, &next, a) &&
+           parse_float_ascii(next, &next, b) &&
+           parse_float_ascii(next, &next, c);
+}
+
+void append_fixed5_ascii(std::string& out, float val) {
+    if (!std::isfinite(val)) {
+        out += "0.00000";
+        return;
+    }
+    const double scaled_d = std::round(static_cast<double>(val) * 100000.0);
+    if (scaled_d == 0.0) {
+        out += "0.00000";
+        return;
+    }
+    const bool neg = scaled_d < 0.0;
+    const uint64_t mag = static_cast<uint64_t>(neg ? -scaled_d : scaled_d);
+    const uint64_t whole = mag / 100000ULL;
+    const uint64_t frac = mag % 100000ULL;
+
+    char buf[48];
+    const int n = std::snprintf(
+        buf, sizeof(buf), "%s%llu.%05llu",
+        neg ? "-" : "",
+        static_cast<unsigned long long>(whole),
+        static_cast<unsigned long long>(frac));
+    if (n > 0) {
+        out.append(buf, static_cast<size_t>(n));
+    }
+}
+
+bool parse_obj_index(const char* p, const char** end_out, int& v_idx, int& vn_idx) {
+    v_idx = 0;
+    vn_idx = 0;
+    if (!p || !*p) return false;
+    char* end1 = nullptr;
+    v_idx = static_cast<int>(std::strtol(p, &end1, 10));
+    if (end1 == p) return false;
+    const char* cur = end1;
+    if (*cur == '/') {
+        ++cur;
+        // Skip optional vt index
+        while (*cur != '\0' && *cur != '/' && *cur != ' ' && *cur != '\t' && *cur != '\r') {
+            ++cur;
+        }
+        if (*cur == '/') {
+            ++cur;
+            char* end2 = nullptr;
+            vn_idx = static_cast<int>(std::strtol(cur, &end2, 10));
+            cur = end2;
+        }
+    }
+    while (*cur != '\0' && *cur != ' ' && *cur != '\t' && *cur != '\r') {
+        ++cur;
+    }
+    if (end_out) *end_out = cur;
     return true;
 }
 
@@ -97,16 +197,17 @@ bool parse_obj_file(const char* path, std::vector<ControllerVertex>& out) {
     constexpr float kCmToM = 0.01f;
 
     std::string line;
+    std::vector<std::pair<int, int>> poly_overflow;
     while (std::getline(ifs, line)) {
         if (line.size() < 3) continue;
         if (line[0] == 'v' && line[1] == ' ') {
             float x = 0.0f, y = 0.0f, z = 0.0f;
-            if (std::sscanf(line.c_str() + 2, "%f %f %f", &x, &y, &z) == 3) {
+            if (parse_three_floats_ascii(line.c_str() + 2, x, y, z)) {
                 positions.push_back({x * kCmToM, y * kCmToM, z * kCmToM});
             }
         } else if (line[0] == 'v' && line[1] == 'n' && line[2] == ' ') {
             float nx = 0.0f, ny = 1.0f, nz = 0.0f;
-            if (std::sscanf(line.c_str() + 3, "%f %f %f", &nx, &ny, &nz) == 3) {
+            if (parse_three_floats_ascii(line.c_str() + 3, nx, ny, nz)) {
                 float len = std::sqrt(nx * nx + ny * ny + nz * nz);
                 if (len > 1e-6f) {
                     nx /= len; ny /= len; nz /= len;
@@ -114,17 +215,38 @@ bool parse_obj_file(const char* path, std::vector<ControllerVertex>& out) {
                 normals.push_back({nx, ny, nz});
             }
         } else if (line[0] == 'f' && line[1] == ' ') {
-            std::istringstream iss(line.substr(2));
-            std::string tok;
-            std::vector<std::pair<int, int>> poly;
-            poly.reserve(4);
-            while (iss >> tok) {
+            constexpr size_t kStackPolyCap = 16;
+            std::pair<int, int> poly_stack[kStackPolyCap];
+            size_t poly_count = 0;
+            bool use_overflow = false;
+
+            const char* p = line.c_str() + 2;
+            while (*p != '\0') {
+                while (*p == ' ' || *p == '\t' || *p == '\r') ++p;
+                if (*p == '\0' || *p == '#') break;
                 int vi = 0, vni = 0;
-                if (parse_obj_index(tok.c_str(), vi, vni)) {
-                    poly.emplace_back(vi, vni);
+                const char* next = nullptr;
+                if (parse_obj_index(p, &next, vi, vni)) {
+                    if (!use_overflow) {
+                        if (poly_count < kStackPolyCap) {
+                            poly_stack[poly_count++] = {vi, vni};
+                        } else {
+                            poly_overflow.assign(poly_stack, poly_stack + poly_count);
+                            poly_overflow.emplace_back(vi, vni);
+                            use_overflow = true;
+                        }
+                    } else {
+                        poly_overflow.emplace_back(vi, vni);
+                    }
+                    p = next;
+                } else {
+                    while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\r') ++p;
                 }
             }
-            if (poly.size() < 3) continue;
+
+            const std::pair<int, int>* poly_data = use_overflow ? poly_overflow.data() : poly_stack;
+            const size_t n_poly = use_overflow ? poly_overflow.size() : poly_count;
+            if (n_poly < 3) continue;
 
             auto resolve = [](int idx, size_t count) -> int {
                 if (idx > 0 && static_cast<size_t>(idx) <= count) return idx - 1;
@@ -132,8 +254,8 @@ bool parse_obj_file(const char* path, std::vector<ControllerVertex>& out) {
                 return -1;
             };
 
-            for (size_t i = 1; i + 1 < poly.size(); ++i) {
-                const std::pair<int, int> tri[3] = {poly[0], poly[i], poly[i + 1]};
+            for (size_t i = 1; i + 1 < n_poly; ++i) {
+                const std::pair<int, int> tri[3] = {poly_data[0], poly_data[i], poly_data[i + 1]};
                 int pi[3];
                 bool ok = true;
                 for (int k = 0; k < 3; ++k) {
@@ -245,9 +367,9 @@ bool build_system_controller_glb(bool is_right, std::vector<uint8_t>& out_glb) {
     const uint32_t bin_len = pos_bytes + norm_bytes;
     const uint32_t bin_padded = (bin_len + 3u) & ~3u;
 
-    char json_buf[1024];
+    char json_prefix[768];
     std::snprintf(
-        json_buf, sizeof(json_buf),
+        json_prefix, sizeof(json_prefix),
         "{\"asset\":{\"version\":\"2.0\",\"generator\":\"PicoQuestBridge\"},"
         "\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
         "\"nodes\":[{\"mesh\":0,\"name\":\"%s\"}],"
@@ -259,15 +381,27 @@ bool build_system_controller_glb(bool is_right, std::vector<uint8_t>& out_glb) {
         "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":%u,\"target\":34962},"
         "{\"buffer\":0,\"byteOffset\":%u,\"byteLength\":%u,\"target\":34962}],"
         "\"accessors\":["
-        "{\"bufferView\":0,\"componentType\":5126,\"count\":%u,\"type\":\"VEC3\","
-        "\"min\":[%.5f,%.5f,%.5f],\"max\":[%.5f,%.5f,%.5f]},"
-        "{\"bufferView\":1,\"componentType\":5126,\"count\":%u,\"type\":\"VEC3\"}]}",
+        "{\"bufferView\":0,\"componentType\":5126,\"count\":%u,\"type\":\"VEC3\",\"min\":[",
         is_right ? "controller_right" : "controller_left",
-        bin_len, pos_bytes, pos_bytes, norm_bytes,
-        vcount, min_p[0], min_p[1], min_p[2], max_p[0], max_p[1], max_p[2],
-        vcount);
+        bin_len, pos_bytes, pos_bytes, norm_bytes, vcount);
 
-    std::string json(json_buf);
+    std::string json;
+    json.reserve(896);
+    json += json_prefix;
+    append_fixed5_ascii(json, min_p[0]); json.push_back(',');
+    append_fixed5_ascii(json, min_p[1]); json.push_back(',');
+    append_fixed5_ascii(json, min_p[2]); json += "],\"max\":[";
+    append_fixed5_ascii(json, max_p[0]); json.push_back(',');
+    append_fixed5_ascii(json, max_p[1]); json.push_back(',');
+    append_fixed5_ascii(json, max_p[2]);
+
+    char json_suffix[128];
+    std::snprintf(
+        json_suffix, sizeof(json_suffix),
+        "]},{\"bufferView\":1,\"componentType\":5126,\"count\":%u,\"type\":\"VEC3\"}]}",
+        vcount);
+    json += json_suffix;
+
     while ((json.size() & 3u) != 0) json.push_back(' ');
 
     const uint32_t json_len = static_cast<uint32_t>(json.size());

@@ -34,6 +34,9 @@ import com.picoquest.bridge.ui.screens.AppListScreen
 import com.picoquest.bridge.ui.screens.DiagnosticsScreen
 import com.picoquest.bridge.ui.screens.GameConfigSheet
 import com.picoquest.bridge.ui.theme.PicoQuestBridgeTheme
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -64,6 +67,9 @@ fun PicoQuestBridgeApp() {
     var fileLogEnabled by remember { mutableStateOf(true) }
     var bridgeEnabled by remember { mutableStateOf(true) }
     var isExportingBundle by remember { mutableStateOf(false) }
+    var lastSaveJob by remember { mutableStateOf<Job?>(null) }
+    var lastBridgeJob by remember { mutableStateOf<Job?>(null) }
+    var bridgeToggleGen by remember { mutableIntStateOf(0) }
 
     val editingApp = remember(apps, editingPackageName) {
         editingPackageName?.let { pkg -> apps.firstOrNull { it.packageName == pkg } }
@@ -76,24 +82,80 @@ fun PicoQuestBridgeApp() {
         }
     }
 
+    fun enqueueConfigSave(
+        pkg: String,
+        appName: String,
+        prevCfg: PackageConfig,
+        updatedCfg: PackageConfig,
+        onSuccess: suspend () -> Unit
+    ) {
+        val prevJob = lastSaveJob
+        val job = scope.launch {
+            try {
+                prevJob?.join()
+            } catch (_: Throwable) {
+            }
+            val saved = RootBridge.saveConfigs(
+                context = context,
+                configs = configs,
+                fileLogEnabled = fileLogEnabled
+            )
+            if (!saved) {
+                if (configs[pkg] == updatedCfg) {
+                    configs = configs + (pkg to prevCfg)
+                    apps = apps.map {
+                        if (it.packageName == pkg) it.copy(config = prevCfg) else it
+                    }
+                }
+                showMessage("Failed to save config for $appName")
+            } else {
+                onSuccess()
+            }
+        }
+        lastSaveJob = job
+    }
+
     LaunchedEffect(Unit) {
         isLoading = true
-        RootBridge.syncLibDir(context)
-        val loadedConfigs = RootBridge.loadConfigs(context)
-        configs = loadedConfigs
-        RootBridge.syncXposedPrefs(context, loadedConfigs)
-        fileLogEnabled = RootBridge.isFileLogEnabled()
-        bridgeEnabled = RootBridge.isBridgeEnabled()
-        RootBridge.syncSettingsMirror(context, loadedConfigs, bridgeEnabled, fileLogEnabled)
-        apps = RootBridge.loadInstalledApps(context, loadedConfigs)
-        systemStatus = RootBridge.getSystemStatus(context)
-        logs = RootBridge.readLogs(exportSnapshot = false)
-        RootBridge.appendLocalLog(
-            context,
-            "INFO",
-            "Manager opened (root=${systemStatus.hasRoot}, zygisk=${systemStatus.zygiskModuleActive}, vector=${systemStatus.xposedModuleActive})"
-        )
-        isLoading = false
+        PicoHaptics.preloadAsync()
+        coroutineScope {
+            val libDirDeferred = async { RootBridge.syncLibDir(context) }
+            val configsDeferred = async { RootBridge.loadConfigs(context) }
+            val fileLogDeferred = async { RootBridge.isFileLogEnabled() }
+            val bridgeDeferred = async { RootBridge.isBridgeEnabled() }
+            val statusDeferred = async { RootBridge.getSystemStatus(context) }
+
+            val loadedConfigs = configsDeferred.await()
+            val loadedFileLog = fileLogDeferred.await()
+            val loadedBridge = bridgeDeferred.await()
+
+            configs = loadedConfigs
+            fileLogEnabled = loadedFileLog
+            bridgeEnabled = loadedBridge
+
+            val xposedSyncDeferred = async { RootBridge.syncXposedPrefs(context, loadedConfigs) }
+            val appsDeferred = async { RootBridge.loadInstalledApps(context, loadedConfigs) }
+            val mirrorDeferred = async {
+                RootBridge.syncSettingsMirror(context, loadedConfigs, loadedBridge, loadedFileLog)
+            }
+
+            apps = appsDeferred.await()
+            val loadedStatus = statusDeferred.await()
+            systemStatus = loadedStatus
+
+            libDirDeferred.await()
+            xposedSyncDeferred.await()
+            mirrorDeferred.await()
+
+            isLoading = false
+            launch {
+                RootBridge.appendLocalLog(
+                    context,
+                    "INFO",
+                    "Manager opened (root=${loadedStatus.hasRoot}, zygisk=${loadedStatus.zygiskModuleActive}, vector=${loadedStatus.xposedModuleActive})"
+                )
+            }
+        }
     }
 
     LaunchedEffect(selectedTab, context) {
@@ -193,57 +255,73 @@ fun PicoQuestBridgeApp() {
                     bridgeEnabled = bridgeEnabled,
                     onToggleBridge = { enabled ->
                         PicoHaptics.toggle(enabled)
+                        val gen = ++bridgeToggleGen
+                        val prevBridgeJob = lastBridgeJob
                         bridgeEnabled = enabled
-                        scope.launch {
+                        lastBridgeJob = scope.launch {
+                            try {
+                                prevBridgeJob?.join()
+                            } catch (_: Throwable) {
+                            }
                             if (!RootBridge.setBridgeEnabled(context, enabled)) {
-                                bridgeEnabled = !enabled
+                                if (bridgeToggleGen == gen) {
+                                    bridgeEnabled = !enabled
+                                }
                                 showMessage("Failed to update global bridge state (check root)")
                             } else {
-                                if (!enabled) {
+                                if (!enabled && bridgeToggleGen == gen) {
                                     RootBridge.forceStopPackages(configs.filterValues { it.enabled }.keys)
                                 }
                                 showMessage(if (enabled) "Bridge enabled" else "Bridge disabled")
                             }
-                            logs = RootBridge.readLogs(exportSnapshot = false)
+                            if (selectedTab == 1) {
+                                logs = RootBridge.readLogs(exportSnapshot = false)
+                            }
                         }
                     },
                     onToggleApp = { app, enabled ->
                         PicoHaptics.toggle(enabled)
-                        val prevCfg = app.config
+                        val prevCfg = configs[app.packageName] ?: app.config
                         val updatedCfg = prevCfg.copy(enabled = enabled)
-                        val newConfigs = configs + (app.packageName to updatedCfg)
-                        configs = newConfigs
+                        configs = configs + (app.packageName to updatedCfg)
                         apps = apps.map {
                             if (it.packageName == app.packageName) it.copy(config = updatedCfg) else it
                         }
-                        scope.launch {
-                            val saved = RootBridge.saveConfigs(context, newConfigs)
-                            if (!saved) {
-                                configs = configs + (app.packageName to prevCfg)
-                                apps = apps.map {
-                                    if (it.packageName == app.packageName) it.copy(config = prevCfg) else it
-                                }
-                                showMessage("Failed to save config for ${app.appName}")
-                            } else {
-                                if (!enabled) {
-                                    RootBridge.forceStopPackage(app.packageName)
-                                }
-                                RootBridge.appendLocalLog(
-                                    context,
-                                    "INFO",
-                                    "Bridge ${if (enabled) "ENABLED" else "DISABLED"} for ${app.packageName} (spoof=${updatedCfg.spoofProfile.name})"
-                                )
+                        enqueueConfigSave(
+                            pkg = app.packageName,
+                            appName = app.appName,
+                            prevCfg = prevCfg,
+                            updatedCfg = updatedCfg
+                        ) {
+                            if (!enabled && configs[app.packageName]?.enabled == false) {
+                                RootBridge.forceStopPackage(app.packageName)
                             }
+                            RootBridge.appendLocalLog(
+                                context,
+                                "INFO",
+                                "Bridge ${if (enabled) "ENABLED" else "DISABLED"} for ${app.packageName} (spoof=${updatedCfg.spoofProfile.name})"
+                            )
                         }
                     },
                     onOpenConfig = { editingPackageName = it.packageName },
                     onLaunchApp = { app ->
                         PicoHaptics.click()
+                        val pendingBridge = lastBridgeJob
+                        val pendingSave = lastSaveJob
                         scope.launch {
+                            try {
+                                pendingBridge?.join()
+                            } catch (_: Throwable) {
+                            }
+                            try {
+                                pendingSave?.join()
+                            } catch (_: Throwable) {
+                            }
+                            val liveCfg = configs[app.packageName] ?: app.config
                             val result = RootBridge.launchQuestApp(
                                 context,
                                 app.packageName,
-                                useVrLaunch = bridgeEnabled && app.config.enabled
+                                useVrLaunch = bridgeEnabled && liveCfg.enabled
                             )
                             showMessage(result)
                         }
@@ -315,29 +393,24 @@ fun PicoQuestBridgeApp() {
             onDismiss = { editingPackageName = null },
             onSave = { newCfg ->
                 PicoHaptics.click()
-                val prevCfg = app.config
-                val newConfigs = configs + (app.packageName to newCfg)
-                configs = newConfigs
+                val prevCfg = configs[app.packageName] ?: app.config
+                configs = configs + (app.packageName to newCfg)
                 apps = apps.map {
                     if (it.packageName == app.packageName) it.copy(config = newCfg) else it
                 }
                 editingPackageName = null
-                scope.launch {
-                    val saved = RootBridge.saveConfigs(context, newConfigs)
-                    if (!saved) {
-                        configs = configs + (app.packageName to prevCfg)
-                        apps = apps.map {
-                            if (it.packageName == app.packageName) it.copy(config = prevCfg) else it
-                        }
-                        showMessage("Failed to save config for ${app.appName}")
-                    } else {
-                        RootBridge.appendLocalLog(
-                            context,
-                            "INFO",
-                            "Config saved for ${app.packageName}: spoof=${newCfg.spoofProfile.name}, hz=${newCfg.targetRefreshRate}"
-                        )
-                        showMessage("Saved ${app.appName}")
-                    }
+                enqueueConfigSave(
+                    pkg = app.packageName,
+                    appName = app.appName,
+                    prevCfg = prevCfg,
+                    updatedCfg = newCfg
+                ) {
+                    RootBridge.appendLocalLog(
+                        context,
+                        "INFO",
+                        "Config saved for ${app.packageName}: spoof=${newCfg.spoofProfile.name}, hz=${newCfg.targetRefreshRate}"
+                    )
+                    showMessage("Saved ${app.appName}")
                 }
             }
         )

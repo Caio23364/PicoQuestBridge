@@ -1,10 +1,13 @@
 package com.picoquest.bridge.ui.components
 
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
@@ -13,18 +16,28 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 /**
  * Animates scrollbar alpha based on active scroll state without triggering
  * recomposition during scroll frames when read inside [lazyVerticalScrollbar].
  */
 @Composable
-fun rememberLazyScrollbarAlpha(state: LazyListState): State<Float> =
-    animateFloatAsState(
-        targetValue = if (state.isScrollInProgress) 1f else 0.45f,
-        animationSpec = tween(durationMillis = if (state.isScrollInProgress) 120 else 600),
-        label = "scrollbarAlpha"
-    )
+fun rememberLazyScrollbarAlpha(state: LazyListState): State<Float> {
+    val alphaAnim = remember { Animatable(0.45f) }
+    LaunchedEffect(state) {
+        snapshotFlow { state.isScrollInProgress }
+            .distinctUntilChanged()
+            .collectLatest { scrolling ->
+                alphaAnim.animateTo(
+                    targetValue = if (scrolling) 1f else 0.45f,
+                    animationSpec = tween(durationMillis = if (scrolling) 120 else 600)
+                )
+            }
+    }
+    return alphaAnim.asState()
+}
 
 /**
  * Draws a smooth vertical scrollbar in the draw phase (deferred read of [LazyListState.layoutInfo]

@@ -9,7 +9,9 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <dirent.h>
+#include <fcntl.h>
 #include <fstream>
 #include <jni.h>
 #include <mutex>
@@ -71,6 +73,8 @@ std::string g_cfg_json_cached;
 FileStamp g_filelog_stamp{};
 std::string g_filelog_path_cached;
 bool g_filelog_cached = true;
+bool g_filelog_checked_once = false;
+struct timespec g_filelog_last_check{};
 
 FileStamp g_libdir_stamp{};
 std::string g_libdir_cached;
@@ -135,8 +139,21 @@ std::string read_text_file(const char* path) {
     return oss.str();
 }
 
-bool is_file_logging_enabled_cached() {
+bool is_file_logging_enabled_cached(bool force_refresh = false) {
     std::lock_guard<std::mutex> lock(g_companion_cache_mutex);
+    struct timespec now{};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (!force_refresh && g_filelog_checked_once) {
+        long long elapsed_ms =
+            static_cast<long long>(now.tv_sec - g_filelog_last_check.tv_sec) * 1000LL +
+            static_cast<long long>(now.tv_nsec - g_filelog_last_check.tv_nsec) / 1000000LL;
+        if (elapsed_ms >= 0 && elapsed_ms < 1000LL) {
+            return g_filelog_cached;
+        }
+    }
+    g_filelog_checked_once = true;
+    g_filelog_last_check = now;
+
     const char* candidates[2] = {kFileLogFlagPath, kLegacyFileLogFlagPath};
     for (const char* path : candidates) {
         struct stat st{};
@@ -155,6 +172,9 @@ bool is_file_logging_enabled_cached() {
             return g_filelog_cached;
         }
     }
+    g_filelog_path_cached.clear();
+    g_filelog_stamp = FileStamp{};
+    g_filelog_cached = true;
     return true;
 }
 
@@ -268,14 +288,23 @@ void ensure_heartbeat_once() {
     }
 }
 
-void append_capped(const std::string& path, const char* data, size_t len) {
+void append_capped(const char* path, const char* data, size_t len) {
     constexpr off_t kMaxLogBytes = 512 * 1024;
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd < 0) return;
     struct stat st{};
-    const char* mode = (stat(path.c_str(), &st) == 0 && st.st_size > kMaxLogBytes) ? "w" : "a";
-    if (FILE* fp = std::fopen(path.c_str(), mode)) {
-        std::fwrite(data, 1, len, fp);
-        std::fclose(fp);
+    if (fstat(fd, &st) == 0) {
+        if (st.st_size == 0) {
+            fchmod(fd, 0644);
+        } else if (st.st_size > kMaxLogBytes) {
+            close(fd);
+            fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            if (fd < 0) return;
+            fchmod(fd, 0644);
+        }
     }
+    write_exact(fd, data, len);
+    close(fd);
 }
 
 void append_log_bytes(const std::string& pkg, const char* data, size_t len) {
@@ -285,10 +314,12 @@ void append_log_bytes(const std::string& pkg, const char* data, size_t len) {
     if (!g_log_dirs_created) {
         mkdir(pqb::kRuntimeDir, 0777);
         mkdir(kLogsDir, 0777);
+        chmod(kLogsDir, 0777);
         g_log_dirs_created = (access(kLogsDir, W_OK) == 0);
     }
 
-    append_capped(std::string(kLogsDir) + "/" + pkg + ".log", data, len);
+    const std::string pkg_log_path = std::string(kLogsDir) + "/" + pkg + ".log";
+    append_capped(pkg_log_path.c_str(), data, len);
     append_capped(kLiveLogPath, data, len);
     append_capped(kPublicLogPath, data, len);
 }
@@ -312,7 +343,7 @@ void companion_handler(int client_fd) {
     if (!flag_present(kDisableFlagPath, kLegacyDisableFlagPath)) {
         if (load_package_config_cached(pkg, reply.config) && reply.config.enabled) {
             reply.enabled = 1;
-            reply.file_log_enabled = is_file_logging_enabled_cached() ? 1 : 0;
+            reply.file_log_enabled = is_file_logging_enabled_cached(true) ? 1 : 0;
             std::string dir = read_lib_dir_cached();
             if (!dir.empty()) {
                 std::strncpy(reply.lib_dir, dir.c_str(), sizeof(reply.lib_dir) - 1);
@@ -320,7 +351,7 @@ void companion_handler(int client_fd) {
         }
     }
 
-    if (!write_exact(client_fd, &reply, sizeof(reply)) || !reply.enabled) {
+    if (!write_exact(client_fd, &reply, sizeof(reply)) || !reply.enabled || !reply.file_log_enabled) {
         close(client_fd);
         return;
     }
@@ -411,7 +442,7 @@ public:
         PQB_INFO("Zygisk", "config loaded for %s (spoof=%d, hz=%d, libDir=%s)",
                  pkg_name_.c_str(), static_cast<int>(config_.spoof_profile),
                  config_.target_refresh_rate, lib_dir_.c_str());
-        if (api_->exemptFd(cfd)) {
+        if (reply.file_log_enabled && api_->exemptFd(cfd)) {
             companion_fd_ = cfd;
         } else {
             close(cfd);
@@ -419,7 +450,6 @@ public:
     }
 
     void postAppSpecialize(const zygisk::AppSpecializeArgs* args) override {
-        (void)args;
         if (!enabled_) return;
 
         pqb::init_logger_fd(companion_fd_, pkg_name_);
@@ -438,49 +468,21 @@ public:
         }
         pqb::openxr_set_package_name(pkg_name_);
         pqb::openxr_apply_config(config_);
-        if (config_.enable_ovr_platform_shim && env_) {
+        if (config_.enable_ovr_platform_shim) {
             std::string app_files_dir;
-            jclass activity_thread = env_->FindClass("android/app/ActivityThread");
-            if (activity_thread) {
-                jmethodID current_application = env_->GetStaticMethodID(
-                    activity_thread, "currentApplication", "()Landroid/app/Application;");
-                jobject application = current_application
-                    ? env_->CallStaticObjectMethod(activity_thread, current_application)
-                    : nullptr;
-                if (env_->ExceptionCheck()) env_->ExceptionClear();
-                if (application) {
-                    jclass context_class = env_->FindClass("android/content/Context");
-                    jmethodID get_files_dir = context_class
-                        ? env_->GetMethodID(context_class, "getFilesDir", "()Ljava/io/File;")
-                        : nullptr;
-                    jobject files_dir = get_files_dir
-                        ? env_->CallObjectMethod(application, get_files_dir)
-                        : nullptr;
-                    if (env_->ExceptionCheck()) env_->ExceptionClear();
-                    if (files_dir) {
-                        jclass file_class = env_->FindClass("java/io/File");
-                        jmethodID get_absolute_path = file_class
-                            ? env_->GetMethodID(file_class, "getAbsolutePath", "()Ljava/lang/String;")
-                            : nullptr;
-                        jstring path = get_absolute_path
-                            ? static_cast<jstring>(env_->CallObjectMethod(files_dir, get_absolute_path))
-                            : nullptr;
-                        if (env_->ExceptionCheck()) env_->ExceptionClear();
-                        if (path) {
-                            const char* utf = env_->GetStringUTFChars(path, nullptr);
-                            if (utf) {
-                                app_files_dir = utf;
-                                env_->ReleaseStringUTFChars(path, utf);
-                            }
-                            env_->DeleteLocalRef(path);
-                        }
-                        if (get_absolute_path) env_->DeleteLocalRef(file_class);
-                        env_->DeleteLocalRef(files_dir);
+            if (args && args->app_data_dir && env_) {
+                const char* raw_dir = env_->GetStringUTFChars(args->app_data_dir, nullptr);
+                if (raw_dir) {
+                    app_files_dir = raw_dir;
+                    while (!app_files_dir.empty() && app_files_dir.back() == '/') {
+                        app_files_dir.pop_back();
                     }
-                    if (get_files_dir) env_->DeleteLocalRef(context_class);
-                    env_->DeleteLocalRef(application);
+                    if (!app_files_dir.empty()) {
+                        app_files_dir += "/files";
+                    }
+                    env_->ReleaseStringUTFChars(args->app_data_dir, raw_dir);
                 }
-                env_->DeleteLocalRef(activity_thread);
+                if (env_->ExceptionCheck()) env_->ExceptionClear();
             }
             if (!app_files_dir.empty()) {
                 pqb::ovr_platform::set_package_context(pkg_name_, app_files_dir);

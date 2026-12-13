@@ -247,6 +247,16 @@ constexpr XrStructureType XR_TYPE_HAPTIC_ACTION_INFO = 59;
 constexpr XrStructureType XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO = 60;
 constexpr XrStructureType XR_TYPE_ACTIONS_SYNC_INFO = 61;
 
+// XR_KHR_composition_layer_cube (ext 7)
+constexpr XrStructureType XR_TYPE_COMPOSITION_LAYER_CUBE_KHR = 1000006000;
+
+// XR_KHR_composition_layer_depth (ext 11)
+constexpr XrStructureType XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR = 1000010000;
+
+// XR_KHR_composition_layer_cylinder (ext 18) & equirect (ext 19)
+constexpr XrStructureType XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR = 1000017000;
+constexpr XrStructureType XR_TYPE_COMPOSITION_LAYER_EQUIRECT_KHR = 1000018000;
+
 // XR_KHR_opengl_es_enable (ext 25) & XR_KHR_vulkan_enable (ext 26)
 constexpr XrStructureType XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR = 1000024001;
 constexpr XrStructureType XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR = 1000024002;
@@ -254,6 +264,9 @@ constexpr XrStructureType XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_ES_KHR = 10000240
 constexpr XrStructureType XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR = 1000025000;
 constexpr XrStructureType XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR = 1000025001;
 constexpr XrStructureType XR_TYPE_GRAPHICS_REQUIREMENTS_VULKAN_KHR = 1000025002;
+
+// XR_KHR_composition_layer_color_scale_bias (ext 35)
+constexpr XrStructureType XR_TYPE_COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR = 1000034000;
 
 // XR_FB_composition_layer_image_layout (ext 41) & XR_FB_composition_layer_alpha_blend (ext 42)
 constexpr XrStructureType XR_TYPE_COMPOSITION_LAYER_IMAGE_LAYOUT_FB = 1000040000;
@@ -266,12 +279,18 @@ constexpr XrStructureType XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT = 1000051002;
 constexpr XrStructureType XR_TYPE_HAND_JOINT_LOCATIONS_EXT = 1000051003;
 constexpr XrStructureType XR_TYPE_HAND_JOINT_VELOCITIES_EXT = 1000051004;
 
+// XR_FB_composition_layer_secure_content (ext 73)
+constexpr XrStructureType XR_TYPE_COMPOSITION_LAYER_SECURE_CONTENT_FB = 1000072000;
+
 // XR_FB_body_tracking (ext 77)
 constexpr XrStructureType XR_TYPE_BODY_TRACKER_CREATE_INFO_FB = 1000076001;
 constexpr XrStructureType XR_TYPE_BODY_JOINTS_LOCATE_INFO_FB = 1000076002;
 constexpr XrStructureType XR_TYPE_SYSTEM_BODY_TRACKING_PROPERTIES_FB = 1000076004;
 constexpr XrStructureType XR_TYPE_BODY_JOINT_LOCATIONS_FB = 1000076005;
 constexpr XrStructureType XR_TYPE_BODY_SKELETON_FB = 1000076006;
+
+// XR_KHR_composition_layer_equirect2 (ext 92)
+constexpr XrStructureType XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR = 1000091000;
 
 // XR_FB_color_space (ext 109)
 constexpr XrStructureType XR_TYPE_SYSTEM_COLOR_SPACE_PROPERTIES_FB = 1000108000;
@@ -380,9 +399,9 @@ constexpr XrStructureType XR_TYPE_EVENT_DATA_SPACE_LIST_SAVE_COMPLETE_FB = 10002
 constexpr XrStructureType XR_TYPE_RECOMMENDED_LAYER_RESOLUTION_META = 1000254000;
 constexpr XrStructureType XR_TYPE_RECOMMENDED_LAYER_RESOLUTION_GET_INFO_META = 1000254001;
 
-// XR_META_spatial_entity_mesh (ext 263)
-constexpr XrStructureType XR_TYPE_SPACE_TRIANGLE_MESH_GET_INFO_META = 1000262001;
-constexpr XrStructureType XR_TYPE_SPACE_TRIANGLE_MESH_META = 1000262002;
+// XR_META_spatial_entity_mesh (ext 270)
+constexpr XrStructureType XR_TYPE_SPACE_TRIANGLE_MESH_GET_INFO_META = 1000269001;
+constexpr XrStructureType XR_TYPE_SPACE_TRIANGLE_MESH_META = 1000269002;
 
 // XR_META_body_tracking_full_body (ext 275)
 constexpr XrStructureType XR_TYPE_SYSTEM_PROPERTIES_BODY_TRACKING_FULL_BODY_META = 1000274000;
@@ -625,6 +644,79 @@ struct XrCompositionLayerProjection {
     XrSpace space;
     uint32_t viewCount;
     const XrCompositionLayerProjectionView* views;
+};
+
+struct XrCompositionLayerDepthInfoKHR {
+    XrStructureType type;
+    const void* next;
+    XrSwapchainSubImage subImage;
+    float minDepth;
+    float maxDepth;
+    float nearZ;
+    float farZ;
+};
+
+struct XrCompositionLayerColorScaleBiasKHR {
+    XrStructureType type;
+    const void* next;
+    XrColor4f colorScale;
+    XrColor4f colorBias;
+};
+
+struct XrCompositionLayerSecureContentFB {
+    XrStructureType type;
+    const void* next;
+    XrFlags64 flags;
+};
+
+struct XrCompositionLayerCubeKHR {
+    XrStructureType type;
+    const void* next;
+    XrCompositionLayerFlags layerFlags;
+    XrSpace space;
+    int32_t eyeVisibility;
+    XrSwapchain swapchain;
+    XrQuaternionf orientation;
+};
+
+struct XrCompositionLayerCylinderKHR {
+    XrStructureType type;
+    const void* next;
+    XrCompositionLayerFlags layerFlags;
+    XrSpace space;
+    int32_t eyeVisibility;
+    XrSwapchainSubImage subImage;
+    XrPosef pose;
+    float radius;
+    float centralAngle;
+    float aspectRatio;
+};
+
+struct XrCompositionLayerEquirectKHR {
+    XrStructureType type;
+    const void* next;
+    XrCompositionLayerFlags layerFlags;
+    XrSpace space;
+    int32_t eyeVisibility;
+    XrSwapchainSubImage subImage;
+    XrPosef pose;
+    float radius;
+    XrVector2f scale;
+    XrVector2f bias;
+};
+
+struct XrCompositionLayerEquirect2KHR {
+    XrStructureType type;
+    const void* next;
+    XrCompositionLayerFlags layerFlags;
+    XrSpace space;
+    int32_t eyeVisibility;
+    XrSwapchainSubImage subImage;
+    XrPosef pose;
+    float radius;
+    float centralHorizontalAngle;
+    float upperVerticalAngle;
+    float lowerVerticalAngle;
 };
 
 struct XrFrameEndInfo {
@@ -1559,6 +1651,7 @@ struct XrEyeGazesInfoFB {
 struct XrEyeGazeFB {
     XrBool32 isValid;
     XrPosef gazePose;
+    float gazeConfidence;
 };
 
 struct XrEyeGazesFB {
@@ -1589,6 +1682,10 @@ static_assert(sizeof(XrBodyJointLocationsFB) == 56 && alignof(XrBodyJointLocatio
               "XrBodyJointLocationsFB ABI mismatch on ARM64");
 static_assert(sizeof(XrHapticPcmVibrationFB) == 48 && alignof(XrHapticPcmVibrationFB) == 8,
               "XrHapticPcmVibrationFB ABI mismatch on ARM64");
+static_assert(sizeof(XrEyeGazeFB) == 36 && alignof(XrEyeGazeFB) == 4,
+              "XrEyeGazeFB ABI mismatch on ARM64");
+static_assert(sizeof(XrEyeGazesFB) == 96 && alignof(XrEyeGazesFB) == 8,
+              "XrEyeGazesFB ABI mismatch on ARM64");
 #endif
 
 }  // namespace pqb

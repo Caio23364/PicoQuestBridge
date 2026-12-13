@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -41,8 +42,8 @@ struct HapticsTouchState {
     PFN_xrGetDeviceSampleRateFB native_get_device_sample_rate = nullptr;
     PFN_xrApplyHapticFeedback orig_apply_haptic_feedback = nullptr;
 
-    bool logged_pcm_emulation = false;
-    bool logged_amp_env_emulation = false;
+    std::atomic<bool> logged_pcm_emulation{false};
+    std::atomic<bool> logged_amp_env_emulation{false};
 };
 
 std::mutex g_mutex;
@@ -61,17 +62,17 @@ struct BindingRewriteRule {
     std::string_view to_suffix;
 };
 
-constexpr std::array<BindingRewriteRule, 5> kBindingRewriteRules = {{
+constexpr std::array<BindingRewriteRule, 4> kBindingRewriteRules = {{
     {"/input/trigger/proximity", "/input/trigger/touch"},
     {"/input/trigger/curl_fb", "/input/trigger/value"},
     {"/input/trigger/force", "/input/trigger/value"},
     {"/input/thumb_resting_surfaces/proximity", "/input/thumbrest/touch"},
-    {"/input/thumbrest/force", "/input/thumbrest/touch"},
 }};
 
-constexpr std::array<std::string_view, 2> kBindingDropSuffixes = {
+constexpr std::array<std::string_view, 3> kBindingDropSuffixes = {
     "/input/trigger/slide_fb",
     "/input/stylus_fb/force",
+    "/input/thumbrest/force",
 };
 
 bool ends_with(std::string_view value, std::string_view suffix) {
@@ -147,6 +148,10 @@ XrResult hook_xrApplyHapticFeedback(XrSession session,
         }
 
         const auto* pcm = reinterpret_cast<const XrHapticPcmVibrationFB*>(hapticFeedback);
+        if (pcm->bufferSize > XR_MAX_HAPTIC_PCM_BUFFER_SIZE_FB ||
+            (pcm->bufferSize > 0 && pcm->buffer == nullptr)) {
+            return XR_ERROR_VALIDATION_FAILURE;
+        }
         const ConvertedHapticPulse pulse =
             xr_haptics_convert_pcm(pcm->buffer, pcm->bufferSize, pcm->sampleRate);
 
@@ -154,16 +159,12 @@ XrResult hook_xrApplyHapticFeedback(XrSession session,
             *pcm->samplesConsumed = pulse.samples_consumed;
         }
 
-        {
-            std::lock_guard<std::mutex> lock(g_mutex);
-            if (!g_state.logged_pcm_emulation) {
-                g_state.logged_pcm_emulation = true;
-                PQB_HOOK(kLogTag,
-                         "Emulating XR_FB_haptic_pcm -> XrHapticVibration (samples=%u rate=%.1fHz "
-                         "amp=%.3f freq=%.1fHz dur=%lldns)",
-                         pulse.samples_consumed, pcm->sampleRate, pulse.amplitude,
-                         pulse.frequency, static_cast<long long>(pulse.duration_ns));
-            }
+        if (!g_state.logged_pcm_emulation.exchange(true, std::memory_order_relaxed)) {
+            PQB_HOOK(kLogTag,
+                     "Emulating XR_FB_haptic_pcm -> XrHapticVibration (samples=%u rate=%.1fHz "
+                     "amp=%.3f freq=%.1fHz dur=%lldns)",
+                     pulse.samples_consumed, pcm->sampleRate, pulse.amplitude,
+                     pulse.frequency, static_cast<long long>(pulse.duration_ns));
         }
 
         if (pulse.samples_consumed == 0 || pulse.amplitude <= 0.0f) {
@@ -195,19 +196,19 @@ XrResult hook_xrApplyHapticFeedback(XrSession session,
 
         const auto* env =
             reinterpret_cast<const XrHapticAmplitudeEnvelopeVibrationFB*>(hapticFeedback);
+        if (env->amplitudeCount > XR_MAX_HAPTIC_AMPLITUDE_ENVELOPE_SAMPLES_FB ||
+            (env->amplitudeCount > 0 && env->amplitudes == nullptr)) {
+            return XR_ERROR_VALIDATION_FAILURE;
+        }
         const ConvertedHapticPulse pulse = xr_haptics_convert_amplitude_envelope(
             env->amplitudes, env->amplitudeCount, env->duration);
 
-        {
-            std::lock_guard<std::mutex> lock(g_mutex);
-            if (!g_state.logged_amp_env_emulation) {
-                g_state.logged_amp_env_emulation = true;
-                PQB_HOOK(kLogTag,
-                         "Emulating XR_FB_haptic_amplitude_envelope -> XrHapticVibration "
-                         "(count=%u amp=%.3f dur=%lldns)",
-                         pulse.samples_consumed, pulse.amplitude,
-                         static_cast<long long>(pulse.duration_ns));
-            }
+        if (!g_state.logged_amp_env_emulation.exchange(true, std::memory_order_relaxed)) {
+            PQB_HOOK(kLogTag,
+                     "Emulating XR_FB_haptic_amplitude_envelope -> XrHapticVibration "
+                     "(count=%u amp=%.3f dur=%lldns)",
+                     pulse.samples_consumed, pulse.amplitude,
+                     static_cast<long long>(pulse.duration_ns));
         }
 
         if (pulse.samples_consumed == 0 || pulse.amplitude <= 0.0f) {
@@ -252,12 +253,14 @@ void xr_haptics_touch_on_instance_created(XrInstance instance,
 
     if (gipa != nullptr && instance != XR_NULL_HANDLE) {
         PFN_xrVoidFunction fn = nullptr;
-        if (gipa(instance, "xrApplyHapticFeedback", &fn) == XR_SUCCESS && fn != nullptr) {
+        if (gipa(instance, "xrApplyHapticFeedback", &fn) == XR_SUCCESS && fn != nullptr &&
+            reinterpret_cast<PFN_xrApplyHapticFeedback>(fn) != &hook_xrApplyHapticFeedback) {
             resolved_apply = reinterpret_cast<PFN_xrApplyHapticFeedback>(fn);
         }
         if (native_pcm) {
             fn = nullptr;
-            if (gipa(instance, "xrGetDeviceSampleRateFB", &fn) == XR_SUCCESS && fn != nullptr) {
+            if (gipa(instance, "xrGetDeviceSampleRateFB", &fn) == XR_SUCCESS && fn != nullptr &&
+                reinterpret_cast<PFN_xrGetDeviceSampleRateFB>(fn) != &hook_xrGetDeviceSampleRateFB) {
                 resolved_sample_rate = reinterpret_cast<PFN_xrGetDeviceSampleRateFB>(fn);
             }
         }
@@ -269,8 +272,8 @@ void xr_haptics_touch_on_instance_created(XrInstance instance,
     g_state.native_amp_env = native_amp_env;
     g_state.orig_apply_haptic_feedback = resolved_apply;
     g_state.native_get_device_sample_rate = resolved_sample_rate;
-    g_state.logged_pcm_emulation = false;
-    g_state.logged_amp_env_emulation = false;
+    g_state.logged_pcm_emulation.store(false, std::memory_order_relaxed);
+    g_state.logged_amp_env_emulation.store(false, std::memory_order_relaxed);
 
     PQB_INFO(kLogTag,
              "Instance initialized: native_pcm=%d native_amp_env=%d emulate_haptic_pcm=%d",
@@ -285,8 +288,8 @@ void xr_haptics_touch_on_instance_destroyed() {
     g_state.native_amp_env = false;
     g_state.orig_apply_haptic_feedback = nullptr;
     g_state.native_get_device_sample_rate = nullptr;
-    g_state.logged_pcm_emulation = false;
-    g_state.logged_amp_env_emulation = false;
+    g_state.logged_pcm_emulation.store(false, std::memory_order_relaxed);
+    g_state.logged_amp_env_emulation.store(false, std::memory_order_relaxed);
 }
 
 bool xr_haptics_is_quest_touch_profile(const std::string& profile_path) {
@@ -422,7 +425,7 @@ void* xr_haptics_touch_get_proc_addr(const char* name, void* orig_fn) {
 
     if (std::strcmp(name, "xrGetDeviceSampleRateFB") == 0) {
         std::lock_guard<std::mutex> lock(g_mutex);
-        if (orig_fn != nullptr) {
+        if (orig_fn != nullptr && orig_fn != reinterpret_cast<void*>(&hook_xrGetDeviceSampleRateFB)) {
             g_state.native_get_device_sample_rate =
                 reinterpret_cast<PFN_xrGetDeviceSampleRateFB>(orig_fn);
         }
@@ -434,11 +437,14 @@ void* xr_haptics_touch_get_proc_addr(const char* name, void* orig_fn) {
 
     if (std::strcmp(name, "xrApplyHapticFeedback") == 0) {
         std::lock_guard<std::mutex> lock(g_mutex);
-        if (orig_fn != nullptr) {
+        if (orig_fn != nullptr && orig_fn != reinterpret_cast<void*>(&hook_xrApplyHapticFeedback)) {
             g_state.orig_apply_haptic_feedback =
                 reinterpret_cast<PFN_xrApplyHapticFeedback>(orig_fn);
         }
-        return reinterpret_cast<void*>(&hook_xrApplyHapticFeedback);
+        if (g_state.emulate_haptic_pcm || g_state.native_pcm || g_state.native_amp_env) {
+            return reinterpret_cast<void*>(&hook_xrApplyHapticFeedback);
+        }
+        return orig_fn;
     }
 
     return nullptr;

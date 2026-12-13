@@ -25,10 +25,12 @@ import com.picoquest.bridge.data.SpoofProfile
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
+import java.io.ByteArrayOutputStream
 import java.util.Collections
 import java.util.Locale
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executor
 
 /**
  * Runtime Meta / Quest 2 Horizon OS service simulator injected into enabled Quest games.
@@ -48,7 +50,91 @@ object MetaServicesSimulator {
         Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap()))
     private val loggedEvents = ConcurrentHashMap.newKeySet<String>()
     private val deviceSpoofedPackages = ConcurrentHashMap.newKeySet<String>()
-    private val syntheticSignature by lazy { Signature("3082010a0282010100a1b2c3d4") }
+    private val pmHookDepth = object : ThreadLocal<Int>() {
+        override fun initialValue(): Int = 0
+    }
+    private val syntheticSignature by lazy { Signature(buildValidMinimalDerCert()) }
+
+    private fun derTlv(tag: Int, content: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream(content.size + 4)
+        out.write(tag)
+        val len = content.size
+        when {
+            len < 0x80 -> out.write(len)
+            len <= 0xFF -> {
+                out.write(0x81)
+                out.write(len)
+            }
+            else -> {
+                out.write(0x82)
+                out.write((len ushr 8) and 0xFF)
+                out.write(len and 0xFF)
+            }
+        }
+        out.write(content)
+        return out.toByteArray()
+    }
+
+    private fun derConcat(vararg items: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        for (item in items) out.write(item)
+        return out.toByteArray()
+    }
+
+    private fun derSeq(vararg items: ByteArray): ByteArray = derTlv(0x30, derConcat(*items))
+    private fun derSet(vararg items: ByteArray): ByteArray = derTlv(0x31, derConcat(*items))
+    private fun derInt(bytes: ByteArray): ByteArray {
+        val normalized = if (bytes.isNotEmpty() && (bytes[0].toInt() and 0x80) != 0) {
+            byteArrayOf(0x00) + bytes
+        } else {
+            bytes
+        }
+        return derTlv(0x02, normalized)
+    }
+    private fun derBitString(bytes: ByteArray): ByteArray = derTlv(0x03, byteArrayOf(0x00) + bytes)
+    private fun derOid(bytes: ByteArray): ByteArray = derTlv(0x06, bytes)
+
+    private fun buildValidMinimalDerCert(): ByteArray {
+        val sha256WithRsa = derSeq(
+            derOid(byteArrayOf(0x2A, 0x86.toByte(), 0x48, 0x86.toByte(), 0xF7.toByte(), 0x0D, 0x01, 0x01, 0x0B)),
+            byteArrayOf(0x05, 0x00)
+        )
+        val rsaEncryption = derSeq(
+            derOid(byteArrayOf(0x2A, 0x86.toByte(), 0x48, 0x86.toByte(), 0xF7.toByte(), 0x0D, 0x01, 0x01, 0x01)),
+            byteArrayOf(0x05, 0x00)
+        )
+        val cnOculus = derSeq(
+            derSet(
+                derSeq(
+                    derOid(byteArrayOf(0x55, 0x04, 0x03)),
+                    derTlv(0x0C, "Oculus".toByteArray(Charsets.UTF_8))
+                )
+            )
+        )
+        val validity = derSeq(
+            derTlv(0x17, "200101000000Z".toByteArray(Charsets.US_ASCII)),
+            derTlv(0x17, "400101000000Z".toByteArray(Charsets.US_ASCII))
+        )
+        val modulus = ByteArray(128) { i ->
+            when (i) {
+                0 -> 0x01
+                127 -> 0x01
+                else -> 0xA5.toByte()
+            }
+        }
+        val rsaPubKey = derSeq(derInt(modulus), derInt(byteArrayOf(0x01, 0x00, 0x01)))
+        val spki = derSeq(rsaEncryption, derBitString(rsaPubKey))
+        val tbs = derSeq(
+            derTlv(0xA0, derInt(byteArrayOf(0x02))),
+            derInt(byteArrayOf(0x01)),
+            sha256WithRsa,
+            cnOculus,
+            validity,
+            cnOculus,
+            spki
+        )
+        return derSeq(tbs, sha256WithRsa, derBitString(ByteArray(128) { 0x5A }))
+    }
 
     private val CORE_LISTED_PACKAGES = listOf(
         "com.oculus.horizon",
@@ -279,6 +365,28 @@ object MetaServicesSimulator {
         }
     }
 
+    private inline fun outermostPmAfterHook(crossinline block: (XC_MethodHook.MethodHookParam) -> Unit): XC_MethodHook =
+        object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam) {
+                pmHookDepth.set((pmHookDepth.get() ?: 0) + 1)
+            }
+
+            override fun afterHookedMethod(param: MethodHookParam) {
+                val depth = pmHookDepth.get() ?: 1
+                try {
+                    if (depth <= 1) {
+                        block(param)
+                    }
+                } finally {
+                    if (depth <= 1) {
+                        pmHookDepth.remove()
+                    } else {
+                        pmHookDepth.set(depth - 1)
+                    }
+                }
+            }
+        }
+
     private fun hookPackageManager(
         pkg: String,
         cl: ClassLoader,
@@ -288,90 +396,82 @@ object MetaServicesSimulator {
 
         try {
             for (mName in listOf("getApplicationInfo", "getApplicationInfoAsUser")) {
-                XposedBridge.hookAllMethods(apmCls, mName, object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val requestedPkg = param.args.firstOrNull() as? String ?: return
-                        if (requestedPkg == pkg) {
-                            onOwnPackageInfo(param.result as? ApplicationInfo)
-                            return
-                        }
-                        if (param.throwable != null || param.result == null) {
-                            val spec = MetaOsCatalog.findPackage(requestedPkg) ?: return
-                            param.throwable = null
-                            param.result = buildApplicationInfo(spec)
-                            logOnce("pm/app/$pkg/$requestedPkg", "[Xposed][MetaSvc] ($pkg) Spoofed ApplicationInfo for $requestedPkg")
-                        }
+                XposedBridge.hookAllMethods(apmCls, mName, outermostPmAfterHook { param ->
+                    val requestedPkg = param.args.firstOrNull() as? String ?: return@outermostPmAfterHook
+                    if (requestedPkg == pkg) {
+                        onOwnPackageInfo(param.result as? ApplicationInfo)
+                        return@outermostPmAfterHook
+                    }
+                    if (param.throwable != null || param.result == null) {
+                        val spec = MetaOsCatalog.findPackage(requestedPkg) ?: return@outermostPmAfterHook
+                        param.throwable = null
+                        param.result = buildApplicationInfo(spec)
+                        logOnce("pm/app/$pkg/$requestedPkg", "[Xposed][MetaSvc] ($pkg) Spoofed ApplicationInfo for $requestedPkg")
                     }
                 })
             }
 
             for (mName in listOf("getPackageInfo", "getPackageInfoAsUser")) {
-                XposedBridge.hookAllMethods(apmCls, mName, object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val requestedPkg = param.args.firstOrNull() as? String ?: return
-                        if (requestedPkg == pkg) {
-                            val pi = param.result as? PackageInfo
-                            onOwnPackageInfo(pi?.applicationInfo)
-                            return
-                        }
-                        if (param.throwable != null || param.result == null) {
-                            val spec = MetaOsCatalog.findPackage(requestedPkg) ?: return
-                            param.throwable = null
-                            param.result = buildPackageInfo(spec, extractFlagsArg(param.args, 1))
-                            logOnce("pm/pkg/$pkg/$requestedPkg", "[Xposed][MetaSvc] ($pkg) Spoofed PackageInfo for $requestedPkg")
-                        }
+                XposedBridge.hookAllMethods(apmCls, mName, outermostPmAfterHook { param ->
+                    val requestedPkg = param.args.firstOrNull() as? String ?: return@outermostPmAfterHook
+                    if (requestedPkg == pkg) {
+                        val pi = param.result as? PackageInfo
+                        onOwnPackageInfo(pi?.applicationInfo)
+                        return@outermostPmAfterHook
+                    }
+                    if (param.throwable != null || param.result == null) {
+                        val spec = MetaOsCatalog.findPackage(requestedPkg) ?: return@outermostPmAfterHook
+                        param.throwable = null
+                        param.result = buildPackageInfo(spec, extractFlagsArg(param.args, 1))
+                        logOnce("pm/pkg/$pkg/$requestedPkg", "[Xposed][MetaSvc] ($pkg) Spoofed PackageInfo for $requestedPkg")
                     }
                 })
             }
 
             for (mName in listOf("getInstalledPackages", "getInstalledPackagesAsUser")) {
-                XposedBridge.hookAllMethods(apmCls, mName, object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val orig = param.result as? List<*> ?: return
-                        val flags = extractFlagsArg(param.args, 0)
-                        val existingNames = HashSet<String>(orig.size)
-                        val out = ArrayList<PackageInfo>(orig.size + CORE_LISTED_PACKAGES.size)
-                        for (item in orig) {
-                            if (item is PackageInfo) {
-                                existingNames.add(item.packageName)
-                                if (item.packageName == pkg) {
-                                    onOwnPackageInfo(item.applicationInfo)
-                                }
-                                out.add(item)
+                XposedBridge.hookAllMethods(apmCls, mName, outermostPmAfterHook { param ->
+                    val orig = param.result as? List<*> ?: return@outermostPmAfterHook
+                    val flags = extractFlagsArg(param.args, 0)
+                    val existingNames = HashSet<String>(orig.size)
+                    val out = ArrayList<PackageInfo>(orig.size + CORE_LISTED_PACKAGES.size)
+                    for (item in orig) {
+                        if (item is PackageInfo) {
+                            existingNames.add(item.packageName)
+                            if (item.packageName == pkg) {
+                                onOwnPackageInfo(item.applicationInfo)
                             }
+                            out.add(item)
                         }
-                        for (simName in CORE_LISTED_PACKAGES) {
-                            if (simName !in existingNames) {
-                                MetaOsCatalog.findPackage(simName)?.let { out.add(buildPackageInfo(it, flags)) }
-                            }
-                        }
-                        param.result = out
                     }
+                    for (simName in CORE_LISTED_PACKAGES) {
+                        if (simName !in existingNames) {
+                            MetaOsCatalog.findPackage(simName)?.let { out.add(buildPackageInfo(it, flags)) }
+                        }
+                    }
+                    param.result = out
                 })
             }
 
             for (mName in listOf("getInstalledApplications", "getInstalledApplicationsAsUser")) {
-                XposedBridge.hookAllMethods(apmCls, mName, object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val orig = param.result as? List<*> ?: return
-                        val existingNames = HashSet<String>(orig.size)
-                        val out = ArrayList<ApplicationInfo>(orig.size + CORE_LISTED_PACKAGES.size)
-                        for (item in orig) {
-                            if (item is ApplicationInfo) {
-                                existingNames.add(item.packageName)
-                                if (item.packageName == pkg) {
-                                    onOwnPackageInfo(item)
-                                }
-                                out.add(item)
+                XposedBridge.hookAllMethods(apmCls, mName, outermostPmAfterHook { param ->
+                    val orig = param.result as? List<*> ?: return@outermostPmAfterHook
+                    val existingNames = HashSet<String>(orig.size)
+                    val out = ArrayList<ApplicationInfo>(orig.size + CORE_LISTED_PACKAGES.size)
+                    for (item in orig) {
+                        if (item is ApplicationInfo) {
+                            existingNames.add(item.packageName)
+                            if (item.packageName == pkg) {
+                                onOwnPackageInfo(item)
                             }
+                            out.add(item)
                         }
-                        for (simName in CORE_LISTED_PACKAGES) {
-                            if (simName !in existingNames) {
-                                MetaOsCatalog.findPackage(simName)?.let { out.add(buildApplicationInfo(it)) }
-                            }
-                        }
-                        param.result = out
                     }
+                    for (simName in CORE_LISTED_PACKAGES) {
+                        if (simName !in existingNames) {
+                            MetaOsCatalog.findPackage(simName)?.let { out.add(buildApplicationInfo(it)) }
+                        }
+                    }
+                    param.result = out
                 })
             }
 
@@ -499,13 +599,25 @@ object MetaServicesSimulator {
 
                         val component = ComponentName(resolved.first, resolved.second)
                         val binder = MetaServiceBinders.createBinderFor(pkg, resolved.first, resolved.second, cloudDir)
+                        val callerExecutor = param.args.firstOrNull { it is Executor } as? Executor
+                        val callerHandler = param.args.firstOrNull { it is Handler } as? Handler
                         simulatedConnections.add(conn)
-                        mainHandler.post {
+                        val deliver = Runnable {
+                            if (conn !in simulatedConnections) return@Runnable
                             try {
                                 conn.onServiceConnected(component, binder)
                             } catch (t: Throwable) {
                                 Log.w(TAG, "[Xposed][MetaSvc] ($pkg) onServiceConnected(${component.flattenToShortString()}) err: ${t.message}")
                             }
+                        }
+                        when {
+                            callerExecutor != null -> try {
+                                callerExecutor.execute(deliver)
+                            } catch (_: Throwable) {
+                                mainHandler.post(deliver)
+                            }
+                            callerHandler != null -> callerHandler.post(deliver)
+                            else -> mainHandler.post(deliver)
                         }
                         Log.i(TAG, "[Xposed][MetaSvc] ($pkg) Simulated $mName -> ${component.flattenToShortString()}")
                         param.result = true

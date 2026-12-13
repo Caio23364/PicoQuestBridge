@@ -95,27 +95,42 @@ struct SpaceUserRecord {
 // ============================================================================
 
 std::mutex g_mutex;
+std::mutex g_persist_mutex;
 
 std::atomic<uint64_t> g_next_space_handle{kSyntheticSpaceBase};
 std::atomic<uint64_t> g_next_user_handle{kSyntheticUserBase};
 std::atomic<uint64_t> g_uuid_nonce{1};
+std::atomic<uint64_t> g_persist_tmp_seq{1};
 
 bool g_enabled = true;
+SpatialSceneNativeCaps g_native_caps{};
 std::string g_package_name;
 std::string g_storage_root;
 
 XrInstance g_instance = XR_NULL_HANDLE;
 PFN_xrGetInstanceProcAddr g_gipa = nullptr;
+PFN_xrLocateSpace g_orig_locate_space = nullptr;
+XrSpace g_stage_space = XR_NULL_HANDLE;
+
+struct CachedQueryEntry {
+    XrSession session = XR_NULL_HANDLE;
+    std::vector<XrSpaceQueryResultFB> results;
+};
+
+struct CachedDiscoveryEntry {
+    XrSession session = XR_NULL_HANDLE;
+    std::vector<XrSpaceDiscoveryResultMETA> results;
+};
 
 std::unordered_map<XrSpace, SpatialEntity> g_entities;
-std::unordered_map<std::string, XrSpace> g_uuid_to_space;
+std::unordered_map<XrSession, std::unordered_map<std::string, XrSpace>> g_uuid_to_space_by_session;
 std::unordered_map<XrSpaceUserFB, SpaceUserRecord> g_space_users;
 std::unordered_map<XrSession, SessionBounds> g_session_bounds;
 
-std::unordered_map<XrAsyncRequestIdFB, std::vector<XrSpaceQueryResultFB>> g_query_results;
+std::unordered_map<XrAsyncRequestIdFB, CachedQueryEntry> g_query_results;
 std::vector<XrAsyncRequestIdFB> g_query_order;
 
-std::unordered_map<XrAsyncRequestIdFB, std::vector<XrSpaceDiscoveryResultMETA>> g_discovery_results;
+std::unordered_map<XrAsyncRequestIdFB, CachedDiscoveryEntry> g_discovery_results;
 std::vector<XrAsyncRequestIdFB> g_discovery_order;
 
 // ============================================================================
@@ -307,8 +322,9 @@ XrSpace register_entity_locked(SpatialEntity entity) {
         entity.space = alloc_space_handle();
     }
     const XrSpace handle = entity.space;
+    const XrSession sess = entity.session;
     const std::string uuid_str = uuid_to_string(entity.uuid);
-    g_uuid_to_space[uuid_str] = handle;
+    g_uuid_to_space_by_session[sess][uuid_str] = handle;
     g_entities[handle] = std::move(entity);
     return handle;
 }
@@ -316,6 +332,16 @@ XrSpace register_entity_locked(SpatialEntity entity) {
 // ============================================================================
 // Atomic JSON Persistence (<storage_root>/spatial_anchors.json)
 // ============================================================================
+
+struct AnchorSnapshot {
+    XrUuidEXT uuid{};
+    XrPosef pose_in_stage{};
+};
+
+struct PersistSnapshot {
+    std::string dir;
+    std::vector<AnchorSnapshot> anchors;
+};
 
 std::string resolve_storage_dir_locked() {
     if (!g_storage_root.empty()) {
@@ -327,45 +353,61 @@ std::string resolve_storage_dir_locked() {
     return "";
 }
 
-void persist_saved_anchors_locked() {
-    const std::string dir = resolve_storage_dir_locked();
-    if (dir.empty()) {
+PersistSnapshot capture_persist_snapshot_locked() {
+    PersistSnapshot snap;
+    snap.dir = resolve_storage_dir_locked();
+    if (snap.dir.empty()) {
+        return snap;
+    }
+    for (const auto& [space_handle, entity] : g_entities) {
+        (void)space_handle;
+        if (!entity.saved_local || entity.is_scene_entity) {
+            continue;
+        }
+        snap.anchors.push_back({entity.uuid, entity.pose_in_stage});
+    }
+    return snap;
+}
+
+void write_persist_snapshot_unlocked(const PersistSnapshot& snap) {
+    if (snap.dir.empty()) {
         return;
     }
 
+    std::lock_guard<std::mutex> persist_lock(g_persist_mutex);
     std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
+    std::filesystem::create_directories(snap.dir, ec);
     if (ec) {
-        PQB_ERROR(TAG, "Failed to create storage directory %s: %s", dir.c_str(), ec.message().c_str());
+        PQB_ERROR(TAG, "Failed to create storage directory %s: %s",
+                  snap.dir.c_str(), ec.message().c_str());
         return;
     }
 
-    const std::filesystem::path final_path = std::filesystem::path(dir) / "spatial_anchors.json";
-    const std::filesystem::path tmp_path = std::filesystem::path(dir) / "spatial_anchors.json.tmp";
+    const uint64_t seq = g_persist_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+    const std::filesystem::path final_path =
+        std::filesystem::path(snap.dir) / "spatial_anchors.json";
+    const std::filesystem::path tmp_path =
+        std::filesystem::path(snap.dir) / ("spatial_anchors.json.tmp." + std::to_string(seq));
 
     std::ostringstream oss;
     oss << std::setprecision(9);
     oss << "{\n  \"version\": 1,\n  \"anchors\": [\n";
 
     bool first = true;
-    for (const auto& [space_handle, entity] : g_entities) {
-        (void)space_handle;
-        if (!entity.saved_local || entity.is_scene_entity) {
-            continue;
-        }
+    for (const auto& anchor : snap.anchors) {
         if (!first) {
             oss << ",\n";
         }
         first = false;
         oss << "    {"
-            << "\"uuid\":\"" << uuid_to_string(entity.uuid) << "\","
-            << "\"px\":" << entity.pose_in_stage.position.x << ","
-            << "\"py\":" << entity.pose_in_stage.position.y << ","
-            << "\"pz\":" << entity.pose_in_stage.position.z << ","
-            << "\"qx\":" << entity.pose_in_stage.orientation.x << ","
-            << "\"qy\":" << entity.pose_in_stage.orientation.y << ","
-            << "\"qz\":" << entity.pose_in_stage.orientation.z << ","
-            << "\"qw\":" << entity.pose_in_stage.orientation.w
+            << "\"uuid\":\"" << uuid_to_string(anchor.uuid) << "\","
+            << "\"px\":" << anchor.pose_in_stage.position.x << ","
+            << "\"py\":" << anchor.pose_in_stage.position.y << ","
+            << "\"pz\":" << anchor.pose_in_stage.position.z << ","
+            << "\"qx\":" << anchor.pose_in_stage.orientation.x << ","
+            << "\"qy\":" << anchor.pose_in_stage.orientation.y << ","
+            << "\"qz\":" << anchor.pose_in_stage.orientation.z << ","
+            << "\"qw\":" << anchor.pose_in_stage.orientation.w
             << "}";
     }
     oss << "\n  ]\n}\n";
@@ -381,19 +423,16 @@ void persist_saved_anchors_locked() {
         ofs.flush();
         if (!ofs.good()) {
             PQB_ERROR(TAG, "Failed to write %s", tmp_path.string().c_str());
+            std::filesystem::remove(tmp_path, ec);
             return;
         }
     }
 
     std::filesystem::rename(tmp_path, final_path, ec);
     if (ec) {
-        std::filesystem::remove(final_path, ec);
-        ec.clear();
-        std::filesystem::rename(tmp_path, final_path, ec);
-        if (ec) {
-            PQB_ERROR(TAG, "Failed to rename %s -> %s: %s",
-                      tmp_path.string().c_str(), final_path.string().c_str(), ec.message().c_str());
-        }
+        std::filesystem::remove(tmp_path, ec);
+        PQB_ERROR(TAG, "Failed to rename %s -> %s: %s",
+                  tmp_path.string().c_str(), final_path.string().c_str(), ec.message().c_str());
     }
 }
 
@@ -485,8 +524,10 @@ void load_saved_anchors_locked(XrSession session) {
             continue;
         }
 
-        // Skip if already loaded in current map
-        if (g_uuid_to_space.find(uuid_to_string(uuid)) != g_uuid_to_space.end()) {
+        // Skip if already loaded for this session
+        const auto sess_map_it = g_uuid_to_space_by_session.find(session);
+        if (sess_map_it != g_uuid_to_space_by_session.end() &&
+            sess_map_it->second.find(uuid_to_string(uuid)) != sess_map_it->second.end()) {
             continue;
         }
 
@@ -545,7 +586,10 @@ void remove_session_scene_entities_locked(XrSession session) {
     for (XrSpace space : to_remove) {
         const auto it = g_entities.find(space);
         if (it != g_entities.end()) {
-            g_uuid_to_space.erase(uuid_to_string(it->second.uuid));
+            const auto sess_it = g_uuid_to_space_by_session.find(it->second.session);
+            if (sess_it != g_uuid_to_space_by_session.end()) {
+                sess_it->second.erase(uuid_to_string(it->second.uuid));
+            }
             g_entities.erase(it);
         }
     }
@@ -793,24 +837,26 @@ bool matches_meta_discovery_filters(const SpatialEntity& entity,
     return true;
 }
 
-void store_query_results_locked(XrAsyncRequestIdFB req_id, std::vector<XrSpaceQueryResultFB> results) {
+void store_query_results_locked(XrAsyncRequestIdFB req_id, XrSession session,
+                                std::vector<XrSpaceQueryResultFB> results) {
     if (g_query_order.size() >= kMaxCachedAsyncResults) {
         const XrAsyncRequestIdFB oldest = g_query_order.front();
         g_query_order.erase(g_query_order.begin());
         g_query_results.erase(oldest);
     }
     g_query_order.push_back(req_id);
-    g_query_results[req_id] = std::move(results);
+    g_query_results[req_id] = CachedQueryEntry{session, std::move(results)};
 }
 
-void store_discovery_results_locked(XrAsyncRequestIdFB req_id, std::vector<XrSpaceDiscoveryResultMETA> results) {
+void store_discovery_results_locked(XrAsyncRequestIdFB req_id, XrSession session,
+                                    std::vector<XrSpaceDiscoveryResultMETA> results) {
     if (g_discovery_order.size() >= kMaxCachedAsyncResults) {
         const XrAsyncRequestIdFB oldest = g_discovery_order.front();
         g_discovery_order.erase(g_discovery_order.begin());
         g_discovery_results.erase(oldest);
     }
     g_discovery_order.push_back(req_id);
-    g_discovery_results[req_id] = std::move(results);
+    g_discovery_results[req_id] = CachedDiscoveryEntry{session, std::move(results)};
 }
 
 // ============================================================================
@@ -822,7 +868,11 @@ void store_discovery_results_locked(XrAsyncRequestIdFB req_id, std::vector<XrSpa
 XrResult hooked_xrCreateSpatialAnchorFB(XrSession session,
                                         const XrSpatialAnchorCreateInfoFB* info,
                                         XrAsyncRequestIdFB* requestId) {
-    if (session == XR_NULL_HANDLE || info == nullptr || requestId == nullptr) {
+    if (session == XR_NULL_HANDLE) {
+        return XR_ERROR_HANDLE_INVALID;
+    }
+    if (info == nullptr || requestId == nullptr ||
+        info->type != XR_TYPE_SPATIAL_ANCHOR_CREATE_INFO_FB) {
         return XR_ERROR_VALIDATION_FAILURE;
     }
 
@@ -831,15 +881,38 @@ XrResult hooked_xrCreateSpatialAnchorFB(XrSession session,
 
     XrSpace new_space = XR_NULL_HANDLE;
     XrUuidEXT new_uuid = make_random_uuid();
+    XrPosef pose_in_stage = {quat_normalize(info->poseInSpace.orientation), info->poseInSpace.position};
+
+    bool parent_is_synthetic = false;
+    XrSpace stage_space = XR_NULL_HANDLE;
+    PFN_xrLocateSpace orig_locate = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        const auto parent_it = g_entities.find(info->space);
+        if (parent_it != g_entities.end()) {
+            parent_is_synthetic = true;
+            pose_in_stage = pose_compose(parent_it->second.pose_in_stage, pose_in_stage);
+        } else {
+            stage_space = g_stage_space;
+            orig_locate = g_orig_locate_space;
+        }
+    }
+
+    if (!parent_is_synthetic && stage_space != XR_NULL_HANDLE &&
+        info->space != XR_NULL_HANDLE && info->space != stage_space && orig_locate != nullptr) {
+        XrSpaceLocation parent_loc{};
+        parent_loc.type = XR_TYPE_SPACE_LOCATION;
+        parent_loc.next = nullptr;
+        constexpr XrSpaceLocationFlags kValidPoseBits =
+            XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
+        if (orig_locate(info->space, stage_space, info->time, &parent_loc) == XR_SUCCESS &&
+            (parent_loc.locationFlags & kValidPoseBits) == kValidPoseBits) {
+            pose_in_stage = pose_compose(parent_loc.pose, pose_in_stage);
+        }
+    }
 
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        XrPosef pose_in_stage = {quat_normalize(info->poseInSpace.orientation), info->poseInSpace.position};
-        const auto parent_it = g_entities.find(info->space);
-        if (parent_it != g_entities.end()) {
-            pose_in_stage = pose_compose(parent_it->second.pose_in_stage, pose_in_stage);
-        }
-
         SpatialEntity anchor{};
         anchor.session = session;
         anchor.uuid = new_uuid;
@@ -1009,7 +1082,7 @@ XrResult hooked_xrQuerySpacesFB(XrSession session,
                 break;
             }
         }
-        store_query_results_locked(req_id, std::move(matched));
+        store_query_results_locked(req_id, session, std::move(matched));
     }
 
     XrEventDataSpaceQueryResultsAvailableFB avail{};
@@ -1042,7 +1115,7 @@ XrResult hooked_xrRetrieveSpaceQueryResultsFB(XrSession session,
         return XR_SUCCESS;
     }
 
-    const auto& vec = it->second;
+    const auto& vec = it->second.results;
     const uint32_t count = static_cast<uint32_t>(vec.size());
     results->resultCountOutput = count;
     if (results->resultCapacityInput == 0) {
@@ -1070,6 +1143,7 @@ XrResult hooked_xrSaveSpaceFB(XrSession session,
     }
 
     XrUuidEXT uuid{};
+    PersistSnapshot snap;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         const auto it = g_entities.find(info->space);
@@ -1083,8 +1157,9 @@ XrResult hooked_xrSaveSpaceFB(XrSession session,
             it->second.saved_local = true;
         }
         uuid = it->second.uuid;
-        persist_saved_anchors_locked();
+        snap = capture_persist_snapshot_locked();
     }
+    write_persist_snapshot_unlocked(snap);
 
     const XrAsyncRequestIdFB req_id = xr_next_async_request_id();
     *requestId = req_id;
@@ -1109,6 +1184,7 @@ XrResult hooked_xrEraseSpaceFB(XrSession session,
     }
 
     XrUuidEXT uuid{};
+    PersistSnapshot snap;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         const auto it = g_entities.find(info->space);
@@ -1121,8 +1197,9 @@ XrResult hooked_xrEraseSpaceFB(XrSession session,
             it->second.saved_local = false;
         }
         uuid = it->second.uuid;
-        persist_saved_anchors_locked();
+        snap = capture_persist_snapshot_locked();
     }
+    write_persist_snapshot_unlocked(snap);
 
     const XrAsyncRequestIdFB req_id = xr_next_async_request_id();
     *requestId = req_id;
@@ -1151,6 +1228,7 @@ XrResult hooked_xrSaveSpaceListFB(XrSession session,
         return XR_ERROR_VALIDATION_FAILURE;
     }
 
+    PersistSnapshot snap;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         for (uint32_t i = 0; i < info->spaceCount; ++i) {
@@ -1162,8 +1240,9 @@ XrResult hooked_xrSaveSpaceListFB(XrSession session,
                 }
             }
         }
-        persist_saved_anchors_locked();
+        snap = capture_persist_snapshot_locked();
     }
+    write_persist_snapshot_unlocked(snap);
 
     const XrAsyncRequestIdFB req_id = xr_next_async_request_id();
     *requestId = req_id;
@@ -1536,7 +1615,7 @@ XrResult hooked_xrDiscoverSpacesMETA(XrSession session,
             }
             matched.push_back({space, entity.uuid});
         }
-        store_discovery_results_locked(req_id, std::move(matched));
+        store_discovery_results_locked(req_id, session, std::move(matched));
     }
 
     XrEventDataSpaceDiscoveryResultsAvailableMETA avail{};
@@ -1569,7 +1648,7 @@ XrResult hooked_xrRetrieveSpaceDiscoveryResultsMETA(XrSession session,
         return XR_SUCCESS;
     }
 
-    const auto& vec = it->second;
+    const auto& vec = it->second.results;
     const uint32_t count = static_cast<uint32_t>(vec.size());
     results->resultCountOutput = count;
     if (results->resultCapacityInput == 0) {
@@ -1599,6 +1678,7 @@ XrResult hooked_xrSaveSpacesMETA(XrSession session,
         return XR_ERROR_VALIDATION_FAILURE;
     }
 
+    PersistSnapshot snap;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         for (uint32_t i = 0; i < info->spaceCount; ++i) {
@@ -1607,8 +1687,9 @@ XrResult hooked_xrSaveSpacesMETA(XrSession session,
                 it->second.saved_local = true;
             }
         }
-        persist_saved_anchors_locked();
+        snap = capture_persist_snapshot_locked();
     }
+    write_persist_snapshot_unlocked(snap);
 
     const XrAsyncRequestIdFB req_id = xr_next_async_request_id();
     *requestId = req_id;
@@ -1633,6 +1714,7 @@ XrResult hooked_xrEraseSpacesMETA(XrSession session,
         return XR_ERROR_VALIDATION_FAILURE;
     }
 
+    PersistSnapshot snap;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         for (uint32_t i = 0; i < info->spaceCount; ++i) {
@@ -1642,19 +1724,23 @@ XrResult hooked_xrEraseSpacesMETA(XrSession session,
                 it->second.saved_cloud = false;
             }
         }
-        for (uint32_t i = 0; i < info->uuidCount; ++i) {
-            const std::string key = uuid_to_string(info->uuids[i]);
-            const auto map_it = g_uuid_to_space.find(key);
-            if (map_it != g_uuid_to_space.end()) {
-                const auto ent_it = g_entities.find(map_it->second);
-                if (ent_it != g_entities.end()) {
-                    ent_it->second.saved_local = false;
-                    ent_it->second.saved_cloud = false;
+        const auto sess_map_it = g_uuid_to_space_by_session.find(session);
+        if (sess_map_it != g_uuid_to_space_by_session.end()) {
+            for (uint32_t i = 0; i < info->uuidCount; ++i) {
+                const std::string key = uuid_to_string(info->uuids[i]);
+                const auto map_it = sess_map_it->second.find(key);
+                if (map_it != sess_map_it->second.end()) {
+                    const auto ent_it = g_entities.find(map_it->second);
+                    if (ent_it != g_entities.end()) {
+                        ent_it->second.saved_local = false;
+                        ent_it->second.saved_cloud = false;
+                    }
                 }
             }
         }
-        persist_saved_anchors_locked();
+        snap = capture_persist_snapshot_locked();
     }
+    write_persist_snapshot_unlocked(snap);
 
     const XrAsyncRequestIdFB req_id = xr_next_async_request_id();
     *requestId = req_id;
@@ -1689,10 +1775,37 @@ void xr_spatial_scene_set_storage_root(const std::string& root_dir) {
     g_storage_root = root_dir;
 }
 
-void xr_spatial_scene_on_instance_created(XrInstance instance, PFN_xrGetInstanceProcAddr gipa) {
+void xr_spatial_scene_set_stage_space(XrSpace stage_space) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_stage_space = stage_space;
+}
+
+void xr_spatial_scene_on_instance_created(XrInstance instance,
+                                          PFN_xrGetInstanceProcAddr gipa,
+                                          const SpatialSceneNativeCaps& native_caps) {
+    PFN_xrLocateSpace orig_locate = nullptr;
+    if (gipa != nullptr && instance != XR_NULL_HANDLE) {
+        PFN_xrVoidFunction fn = nullptr;
+        if (gipa(instance, "xrLocateSpace", &fn) == XR_SUCCESS && fn != nullptr) {
+            orig_locate = reinterpret_cast<PFN_xrLocateSpace>(fn);
+        }
+    }
     std::lock_guard<std::mutex> lock(g_mutex);
     g_instance = instance;
     g_gipa = gipa;
+    g_orig_locate_space = orig_locate;
+    g_native_caps = native_caps;
+    g_stage_space = XR_NULL_HANDLE;
+    PQB_INFO(TAG,
+             "SpatialScene init: enabled=%d native[entity=%d query=%d storage=%d scene=%d mesh=%d disc=%d pers=%d]",
+             g_enabled ? 1 : 0,
+             native_caps.spatial_entity ? 1 : 0,
+             native_caps.query ? 1 : 0,
+             native_caps.storage ? 1 : 0,
+             native_caps.scene ? 1 : 0,
+             native_caps.mesh ? 1 : 0,
+             native_caps.discovery ? 1 : 0,
+             native_caps.persistence ? 1 : 0);
 }
 
 void xr_spatial_scene_on_session_created(XrSession session, float bounds_w, float bounds_d) {
@@ -1703,8 +1816,12 @@ void xr_spatial_scene_on_session_created(XrSession session, float bounds_w, floa
     if (!g_enabled) {
         return;
     }
-    synthesize_room_graph_locked(session, bounds_w, bounds_d);
-    load_saved_anchors_locked(session);
+    if (!g_native_caps.scene) {
+        synthesize_room_graph_locked(session, bounds_w, bounds_d);
+    }
+    if (!g_native_caps.spatial_entity || !g_native_caps.storage || !g_native_caps.persistence) {
+        load_saved_anchors_locked(session);
+    }
 }
 
 void xr_spatial_scene_on_session_destroyed(XrSession session) {
@@ -1716,12 +1833,9 @@ void xr_spatial_scene_on_session_destroyed(XrSession session) {
         }
     }
     for (XrSpace space : spaces_to_remove) {
-        const auto it = g_entities.find(space);
-        if (it != g_entities.end()) {
-            g_uuid_to_space.erase(uuid_to_string(it->second.uuid));
-            g_entities.erase(it);
-        }
+        g_entities.erase(space);
     }
+    g_uuid_to_space_by_session.erase(session);
 
     std::vector<XrSpaceUserFB> users_to_remove;
     for (const auto& [handle, rec] : g_space_users) {
@@ -1733,21 +1847,81 @@ void xr_spatial_scene_on_session_destroyed(XrSession session) {
         g_space_users.erase(handle);
     }
 
+    for (auto it = g_query_results.begin(); it != g_query_results.end();) {
+        if (it->second.session == session) {
+            const XrAsyncRequestIdFB req_id = it->first;
+            it = g_query_results.erase(it);
+            g_query_order.erase(std::remove(g_query_order.begin(), g_query_order.end(), req_id),
+                                g_query_order.end());
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = g_discovery_results.begin(); it != g_discovery_results.end();) {
+        if (it->second.session == session) {
+            const XrAsyncRequestIdFB req_id = it->first;
+            it = g_discovery_results.erase(it);
+            g_discovery_order.erase(
+                std::remove(g_discovery_order.begin(), g_discovery_order.end(), req_id),
+                g_discovery_order.end());
+        } else {
+            ++it;
+        }
+    }
+
     g_session_bounds.erase(session);
+    g_stage_space = XR_NULL_HANDLE;
 }
 
 void xr_spatial_scene_on_instance_destroyed() {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_entities.clear();
-    g_uuid_to_space.clear();
+    g_uuid_to_space_by_session.clear();
     g_space_users.clear();
     g_session_bounds.clear();
     g_query_results.clear();
     g_query_order.clear();
     g_discovery_results.clear();
     g_discovery_order.clear();
+    g_native_caps = {};
+    g_orig_locate_space = nullptr;
+    g_stage_space = XR_NULL_HANDLE;
     g_instance = XR_NULL_HANDLE;
     g_gipa = nullptr;
+}
+
+void xr_spatial_scene_fill_system_properties(void* system_properties_next) {
+    if (system_properties_next == nullptr) {
+        return;
+    }
+    bool enabled = false;
+    SpatialSceneNativeCaps native_caps{};
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        enabled = g_enabled;
+        native_caps = g_native_caps;
+    }
+    if (!enabled) {
+        return;
+    }
+
+    auto* node = static_cast<XrBaseOutStructure*>(system_properties_next);
+    uint32_t depth = 0;
+    while (node != nullptr && depth < 64) {
+        if (node->type == XR_TYPE_SYSTEM_SPATIAL_ENTITY_PROPERTIES_FB && !native_caps.spatial_entity) {
+            reinterpret_cast<XrSystemSpatialEntityPropertiesFB*>(node)->supportsSpatialEntity = XR_TRUE;
+        } else if (node->type == XR_TYPE_SYSTEM_SPATIAL_ENTITY_DISCOVERY_PROPERTIES_META &&
+                   !native_caps.discovery) {
+            reinterpret_cast<XrSystemSpatialEntityDiscoveryPropertiesMETA*>(node)
+                ->supportsSpatialEntityDiscovery = XR_TRUE;
+        } else if (node->type == XR_TYPE_SYSTEM_SPACE_PERSISTENCE_PROPERTIES_META &&
+                   !native_caps.persistence) {
+            reinterpret_cast<XrSystemSpacePersistencePropertiesMETA*>(node)
+                ->supportsSpacePersistence = XR_TRUE;
+        }
+        node = node->next;
+        ++depth;
+    }
 }
 
 bool xr_spatial_scene_is_synthetic_space(XrSpace space) {
@@ -1764,51 +1938,113 @@ bool xr_spatial_scene_locate_space(XrSpace space,
                                    PFN_xrLocateSpace orig_locate,
                                    XrSpace stage_space,
                                    XrSpaceLocation* out_location) {
-    if (out_location == nullptr || space < kSyntheticSpaceBase || space >= kSyntheticSpaceLimit) {
+    if (out_location == nullptr) {
+        return false;
+    }
+    const bool space_in_range = (space >= kSyntheticSpaceBase && space < kSyntheticSpaceLimit);
+    const bool base_in_range = (base_space >= kSyntheticSpaceBase && base_space < kSyntheticSpaceLimit);
+    if (!space_in_range && !base_in_range) {
         return false;
     }
 
-    XrPosef anchor_in_stage{};
-    bool base_is_synthetic = false;
+    constexpr XrSpaceLocationFlags kValidPoseBits =
+        XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
+    constexpr XrSpaceLocationFlags kAllPoseBits =
+        XR_SPACE_LOCATION_ORIENTATION_VALID_BIT |
+        XR_SPACE_LOCATION_POSITION_VALID_BIT |
+        XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT |
+        XR_SPACE_LOCATION_POSITION_TRACKED_BIT;
+
+    bool space_found = false;
+    bool space_locatable = false;
+    XrPosef space_in_stage{};
+    bool base_found = false;
+    bool base_locatable = false;
     XrPosef base_in_stage{};
 
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        const auto it = g_entities.find(space);
-        if (it == g_entities.end()) {
-            return false;
+        if (space_in_range) {
+            const auto it = g_entities.find(space);
+            if (it != g_entities.end()) {
+                space_found = true;
+                space_locatable =
+                    entity_has_enabled_component(it->second, XR_SPACE_COMPONENT_TYPE_LOCATABLE_FB);
+                space_in_stage = it->second.pose_in_stage;
+            }
         }
-        anchor_in_stage = it->second.pose_in_stage;
-
-        if (base_space >= kSyntheticSpaceBase && base_space < kSyntheticSpaceLimit) {
+        if (base_in_range) {
             const auto base_it = g_entities.find(base_space);
             if (base_it != g_entities.end()) {
-                base_is_synthetic = true;
+                base_found = true;
+                base_locatable =
+                    entity_has_enabled_component(base_it->second, XR_SPACE_COMPONENT_TYPE_LOCATABLE_FB);
                 base_in_stage = base_it->second.pose_in_stage;
             }
         }
     }
 
-    XrPosef result_pose = anchor_in_stage;
-    if (base_is_synthetic) {
-        result_pose = pose_compose(pose_invert(base_in_stage), anchor_in_stage);
-    } else if (stage_space != XR_NULL_HANDLE && base_space != stage_space && orig_locate != nullptr) {
+    if (!space_found && !base_found) {
+        return false;
+    }
+
+    if (space_found) {
+        if (!space_locatable) {
+            out_location->locationFlags = 0;
+            out_location->pose = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
+            return true;
+        }
+        if (base_in_range) {
+            if (!base_found || !base_locatable) {
+                out_location->locationFlags = 0;
+                out_location->pose = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
+                return true;
+            }
+            out_location->pose = pose_compose(pose_invert(base_in_stage), space_in_stage);
+            out_location->locationFlags = kAllPoseBits;
+            return true;
+        }
+        if (base_space == stage_space && stage_space != XR_NULL_HANDLE) {
+            out_location->pose = space_in_stage;
+            out_location->locationFlags = kAllPoseBits;
+            return true;
+        }
+        if (stage_space == XR_NULL_HANDLE || orig_locate == nullptr) {
+            out_location->locationFlags = 0;
+            out_location->pose = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
+            return true;
+        }
         XrSpaceLocation base_loc{};
         base_loc.type = XR_TYPE_SPACE_LOCATION;
         base_loc.next = nullptr;
         const XrResult res = orig_locate(base_space, stage_space, time, &base_loc);
-        constexpr XrSpaceLocationFlags kValidPoseBits =
-            XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
-        if (res == XR_SUCCESS && (base_loc.locationFlags & kValidPoseBits) == kValidPoseBits) {
-            result_pose = pose_compose(pose_invert(base_loc.pose), anchor_in_stage);
+        if (res != XR_SUCCESS || (base_loc.locationFlags & kValidPoseBits) != kValidPoseBits) {
+            out_location->locationFlags = 0;
+            out_location->pose = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
+            return true;
         }
+        out_location->pose = pose_compose(pose_invert(base_loc.pose), space_in_stage);
+        out_location->locationFlags = kAllPoseBits;
+        return true;
     }
 
-    out_location->locationFlags = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT |
-                                  XR_SPACE_LOCATION_POSITION_VALID_BIT |
-                                  XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT |
-                                  XR_SPACE_LOCATION_POSITION_TRACKED_BIT;
-    out_location->pose = result_pose;
+    // Native space located relative to a synthetic baseSpace.
+    if (!base_locatable || stage_space == XR_NULL_HANDLE || orig_locate == nullptr) {
+        out_location->locationFlags = 0;
+        out_location->pose = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
+        return true;
+    }
+    XrSpaceLocation space_loc{};
+    space_loc.type = XR_TYPE_SPACE_LOCATION;
+    space_loc.next = nullptr;
+    const XrResult res = orig_locate(space, stage_space, time, &space_loc);
+    if (res != XR_SUCCESS || (space_loc.locationFlags & kValidPoseBits) != kValidPoseBits) {
+        out_location->locationFlags = 0;
+        out_location->pose = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
+        return true;
+    }
+    out_location->pose = pose_compose(pose_invert(base_in_stage), space_loc.pose);
+    out_location->locationFlags = space_loc.locationFlags;
     return true;
 }
 
@@ -1821,7 +2057,10 @@ bool xr_spatial_scene_destroy_space(XrSpace space) {
     if (it == g_entities.end()) {
         return false;
     }
-    g_uuid_to_space.erase(uuid_to_string(it->second.uuid));
+    const auto sess_it = g_uuid_to_space_by_session.find(it->second.session);
+    if (sess_it != g_uuid_to_space_by_session.end()) {
+        sess_it->second.erase(uuid_to_string(it->second.uuid));
+    }
     g_entities.erase(it);
     return true;
 }
@@ -1830,113 +2069,139 @@ void* xr_spatial_scene_get_proc_addr(const char* name, void* orig_fn) {
     if (name == nullptr) {
         return orig_fn;
     }
+    SpatialSceneNativeCaps native_caps{};
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         if (!g_enabled) {
             return orig_fn;
         }
+        native_caps = g_native_caps;
     }
 
-    // XR_FB_spatial_entity
-    if (std::strcmp(name, "xrCreateSpatialAnchorFB") == 0) {
-        return reinterpret_cast<void*>(&hooked_xrCreateSpatialAnchorFB);
-    }
-    if (std::strcmp(name, "xrGetSpaceUuidFB") == 0) {
-        return reinterpret_cast<void*>(&hooked_xrGetSpaceUuidFB);
-    }
-    if (std::strcmp(name, "xrEnumerateSpaceSupportedComponentsFB") == 0) {
-        return reinterpret_cast<void*>(&hooked_xrEnumerateSpaceSupportedComponentsFB);
-    }
-    if (std::strcmp(name, "xrSetSpaceComponentStatusFB") == 0) {
-        return reinterpret_cast<void*>(&hooked_xrSetSpaceComponentStatusFB);
-    }
-    if (std::strcmp(name, "xrGetSpaceComponentStatusFB") == 0) {
-        return reinterpret_cast<void*>(&hooked_xrGetSpaceComponentStatusFB);
+    // XR_FB_spatial_entity (Native-First)
+    if (!native_caps.spatial_entity) {
+        if (std::strcmp(name, "xrCreateSpatialAnchorFB") == 0) {
+            return reinterpret_cast<void*>(&hooked_xrCreateSpatialAnchorFB);
+        }
+        if (std::strcmp(name, "xrGetSpaceUuidFB") == 0) {
+            return reinterpret_cast<void*>(&hooked_xrGetSpaceUuidFB);
+        }
+        if (std::strcmp(name, "xrEnumerateSpaceSupportedComponentsFB") == 0) {
+            return reinterpret_cast<void*>(&hooked_xrEnumerateSpaceSupportedComponentsFB);
+        }
+        if (std::strcmp(name, "xrSetSpaceComponentStatusFB") == 0) {
+            return reinterpret_cast<void*>(&hooked_xrSetSpaceComponentStatusFB);
+        }
+        if (std::strcmp(name, "xrGetSpaceComponentStatusFB") == 0) {
+            return reinterpret_cast<void*>(&hooked_xrGetSpaceComponentStatusFB);
+        }
     }
 
     // XR_FB_spatial_entity_query
-    if (std::strcmp(name, "xrQuerySpacesFB") == 0) {
-        return reinterpret_cast<void*>(&hooked_xrQuerySpacesFB);
-    }
-    if (std::strcmp(name, "xrRetrieveSpaceQueryResultsFB") == 0) {
-        return reinterpret_cast<void*>(&hooked_xrRetrieveSpaceQueryResultsFB);
+    if (!native_caps.query) {
+        if (std::strcmp(name, "xrQuerySpacesFB") == 0) {
+            return reinterpret_cast<void*>(&hooked_xrQuerySpacesFB);
+        }
+        if (std::strcmp(name, "xrRetrieveSpaceQueryResultsFB") == 0) {
+            return reinterpret_cast<void*>(&hooked_xrRetrieveSpaceQueryResultsFB);
+        }
     }
 
     // XR_FB_spatial_entity_storage
-    if (std::strcmp(name, "xrSaveSpaceFB") == 0) {
-        return reinterpret_cast<void*>(&hooked_xrSaveSpaceFB);
-    }
-    if (std::strcmp(name, "xrEraseSpaceFB") == 0) {
-        return reinterpret_cast<void*>(&hooked_xrEraseSpaceFB);
+    if (!native_caps.storage) {
+        if (std::strcmp(name, "xrSaveSpaceFB") == 0) {
+            return reinterpret_cast<void*>(&hooked_xrSaveSpaceFB);
+        }
+        if (std::strcmp(name, "xrEraseSpaceFB") == 0) {
+            return reinterpret_cast<void*>(&hooked_xrEraseSpaceFB);
+        }
     }
 
     // XR_FB_spatial_entity_storage_batch
-    if (std::strcmp(name, "xrSaveSpaceListFB") == 0) {
-        return reinterpret_cast<void*>(&hooked_xrSaveSpaceListFB);
+    if (!native_caps.storage_batch) {
+        if (std::strcmp(name, "xrSaveSpaceListFB") == 0) {
+            return reinterpret_cast<void*>(&hooked_xrSaveSpaceListFB);
+        }
     }
 
     // XR_FB_spatial_entity_container
-    if (std::strcmp(name, "xrGetSpaceContainerFB") == 0) {
-        return reinterpret_cast<void*>(&hooked_xrGetSpaceContainerFB);
+    if (!native_caps.container) {
+        if (std::strcmp(name, "xrGetSpaceContainerFB") == 0) {
+            return reinterpret_cast<void*>(&hooked_xrGetSpaceContainerFB);
+        }
     }
 
     // XR_FB_spatial_entity_user
-    if (std::strcmp(name, "xrCreateSpaceUserFB") == 0) {
-        return reinterpret_cast<void*>(&hooked_xrCreateSpaceUserFB);
-    }
-    if (std::strcmp(name, "xrGetSpaceUserIdFB") == 0) {
-        return reinterpret_cast<void*>(&hooked_xrGetSpaceUserIdFB);
-    }
-    if (std::strcmp(name, "xrDestroySpaceUserFB") == 0) {
-        return reinterpret_cast<void*>(&hooked_xrDestroySpaceUserFB);
+    if (!native_caps.user) {
+        if (std::strcmp(name, "xrCreateSpaceUserFB") == 0) {
+            return reinterpret_cast<void*>(&hooked_xrCreateSpaceUserFB);
+        }
+        if (std::strcmp(name, "xrGetSpaceUserIdFB") == 0) {
+            return reinterpret_cast<void*>(&hooked_xrGetSpaceUserIdFB);
+        }
+        if (std::strcmp(name, "xrDestroySpaceUserFB") == 0) {
+            return reinterpret_cast<void*>(&hooked_xrDestroySpaceUserFB);
+        }
     }
 
     // XR_FB_spatial_entity_sharing
-    if (std::strcmp(name, "xrShareSpacesFB") == 0) {
-        return reinterpret_cast<void*>(&hooked_xrShareSpacesFB);
+    if (!native_caps.sharing) {
+        if (std::strcmp(name, "xrShareSpacesFB") == 0) {
+            return reinterpret_cast<void*>(&hooked_xrShareSpacesFB);
+        }
     }
 
     // XR_FB_scene
-    if (std::strcmp(name, "xrGetSpaceBoundingBox2DFB") == 0) {
-        return reinterpret_cast<void*>(&hooked_xrGetSpaceBoundingBox2DFB);
-    }
-    if (std::strcmp(name, "xrGetSpaceBoundingBox3DFB") == 0) {
-        return reinterpret_cast<void*>(&hooked_xrGetSpaceBoundingBox3DFB);
-    }
-    if (std::strcmp(name, "xrGetSpaceSemanticLabelsFB") == 0) {
-        return reinterpret_cast<void*>(&hooked_xrGetSpaceSemanticLabelsFB);
-    }
-    if (std::strcmp(name, "xrGetSpaceBoundary2DFB") == 0) {
-        return reinterpret_cast<void*>(&hooked_xrGetSpaceBoundary2DFB);
-    }
-    if (std::strcmp(name, "xrGetSpaceRoomLayoutFB") == 0) {
-        return reinterpret_cast<void*>(&hooked_xrGetSpaceRoomLayoutFB);
+    if (!native_caps.scene) {
+        if (std::strcmp(name, "xrGetSpaceBoundingBox2DFB") == 0) {
+            return reinterpret_cast<void*>(&hooked_xrGetSpaceBoundingBox2DFB);
+        }
+        if (std::strcmp(name, "xrGetSpaceBoundingBox3DFB") == 0) {
+            return reinterpret_cast<void*>(&hooked_xrGetSpaceBoundingBox3DFB);
+        }
+        if (std::strcmp(name, "xrGetSpaceSemanticLabelsFB") == 0) {
+            return reinterpret_cast<void*>(&hooked_xrGetSpaceSemanticLabelsFB);
+        }
+        if (std::strcmp(name, "xrGetSpaceBoundary2DFB") == 0) {
+            return reinterpret_cast<void*>(&hooked_xrGetSpaceBoundary2DFB);
+        }
+        if (std::strcmp(name, "xrGetSpaceRoomLayoutFB") == 0) {
+            return reinterpret_cast<void*>(&hooked_xrGetSpaceRoomLayoutFB);
+        }
     }
 
     // XR_FB_scene_capture
-    if (std::strcmp(name, "xrRequestSceneCaptureFB") == 0) {
-        return reinterpret_cast<void*>(&hooked_xrRequestSceneCaptureFB);
+    if (!native_caps.scene_capture) {
+        if (std::strcmp(name, "xrRequestSceneCaptureFB") == 0) {
+            return reinterpret_cast<void*>(&hooked_xrRequestSceneCaptureFB);
+        }
     }
 
     // XR_META_spatial_entity_mesh
-    if (std::strcmp(name, "xrGetSpaceTriangleMeshMETA") == 0) {
-        return reinterpret_cast<void*>(&hooked_xrGetSpaceTriangleMeshMETA);
+    if (!native_caps.mesh) {
+        if (std::strcmp(name, "xrGetSpaceTriangleMeshMETA") == 0) {
+            return reinterpret_cast<void*>(&hooked_xrGetSpaceTriangleMeshMETA);
+        }
     }
 
     // XR_META_spatial_entity_discovery
-    if (std::strcmp(name, "xrDiscoverSpacesMETA") == 0) {
-        return reinterpret_cast<void*>(&hooked_xrDiscoverSpacesMETA);
-    }
-    if (std::strcmp(name, "xrRetrieveSpaceDiscoveryResultsMETA") == 0) {
-        return reinterpret_cast<void*>(&hooked_xrRetrieveSpaceDiscoveryResultsMETA);
+    if (!native_caps.discovery) {
+        if (std::strcmp(name, "xrDiscoverSpacesMETA") == 0) {
+            return reinterpret_cast<void*>(&hooked_xrDiscoverSpacesMETA);
+        }
+        if (std::strcmp(name, "xrRetrieveSpaceDiscoveryResultsMETA") == 0) {
+            return reinterpret_cast<void*>(&hooked_xrRetrieveSpaceDiscoveryResultsMETA);
+        }
     }
 
     // XR_META_spatial_entity_persistence
-    if (std::strcmp(name, "xrSaveSpacesMETA") == 0) {
-        return reinterpret_cast<void*>(&hooked_xrSaveSpacesMETA);
-    }
-    if (std::strcmp(name, "xrEraseSpacesMETA") == 0) {
-        return reinterpret_cast<void*>(&hooked_xrEraseSpacesMETA);
+    if (!native_caps.persistence) {
+        if (std::strcmp(name, "xrSaveSpacesMETA") == 0) {
+            return reinterpret_cast<void*>(&hooked_xrSaveSpacesMETA);
+        }
+        if (std::strcmp(name, "xrEraseSpacesMETA") == 0) {
+            return reinterpret_cast<void*>(&hooked_xrEraseSpacesMETA);
+        }
     }
 
     return orig_fn;

@@ -1,4 +1,6 @@
 #version 450
+precision mediump int;
+precision highp float;
 
 // Qualcomm Snapdragon Game Super Resolution (SGSR) v1 single-pass fragment shader.
 // Implements 12-tap cross directional edge detection, anisotropic fast Lanczos2
@@ -27,10 +29,10 @@ layout(set = 0, binding = 0) uniform sampler2D uSrcTex;
 layout(location = 0) in vec2 vUv;
 layout(location = 0) out vec4 oColor;
 
-// Edge detection threshold and sharpness bounds following SGSR v1.
-const float kEdgeThreshold = 8.0 / 255.0;
+// Edge detection threshold following SGSR v1.
+const mediump float kEdgeThreshold = 8.0 / 255.0;
 
-vec4 sampleSrcClamped(vec2 uv, vec2 uvMin, vec2 uvMax) {
+mediump vec4 sampleSrcClamped(vec2 uv, vec2 uvMin, vec2 uvMax) {
     vec2 cUv = clamp(uv, uvMin, uvMax);
 #if USE_ARRAY == 1
     return texture(uSrcTex, vec3(cUv, pc.flags.x));
@@ -39,25 +41,30 @@ vec4 sampleSrcClamped(vec2 uv, vec2 uvMin, vec2 uvMax) {
 #endif
 }
 
-float calcLuma(vec3 rgb) {
-    return 0.5 * rgb.g + 0.25 * (rgb.r + rgb.b);
+mediump vec4 gatherGreen(vec2 uv) {
+#if USE_ARRAY == 1
+    return textureGather(uSrcTex, vec3(uv, pc.flags.x), 1);
+#else
+    return textureGather(uSrcTex, uv, 1);
+#endif
 }
 
 // Fast Lanczos2 polynomial approximation for squared distance x in [0, 4].
-float fastLanczos2(float x) {
-    float wA = x - 4.0;
-    float wB = x * wA - wA;
+mediump float fastLanczos2(mediump float x) {
+    mediump float wA = x - 4.0;
+    mediump float wB = x * wA - wA;
     wA *= wA;
     return wB * wA;
 }
 
 // Computes anisotropic Lanczos2 weight for a tap at offset (dx, dy) from the
 // subpixel sample position, aligned to the detected edge direction.
-vec2 weightY(float dx, float dy, float c, float stdDev, vec2 dir, float aniso) {
-    float x = dx * dir.x + dy * dir.y;
-    float y = -dx * dir.y + dy * dir.x;
-    float d2 = (x * x) * (1.0 - aniso) + (y * y) * (1.0 + aniso);
-    float w = fastLanczos2(min(d2 * stdDev, 4.0));
+mediump vec2 weightY(mediump float dx, mediump float dy, mediump float c,
+                       mediump float stdDev, mediump vec2 dir, mediump float aniso) {
+    mediump float x = dx * dir.x + dy * dir.y;
+    mediump float y = -dx * dir.y + dy * dir.x;
+    mediump float d2 = (x * x) * (1.0 - aniso) + (y * y) * (1.0 + aniso);
+    mediump float w = fastLanczos2(min(d2 * stdDev, 4.0));
     return vec2(w * c, w);
 }
 
@@ -68,65 +75,64 @@ vec2 weightY(float dx, float dy, float c, float stdDev, vec2 dir, float aniso) {
 //     i j k l
 //       n o
 void computeEdgeDirection(
-    float b, float c,
-    float e, float f, float g, float h,
-    float i, float j, float k, float l,
-    float n, float o,
-    out vec2 dir,
-    out float edgeStrength
+    mediump float b, mediump float c,
+    mediump float e, mediump float f, mediump float g, mediump float h,
+    mediump float i, mediump float j, mediump float k, mediump float l,
+    mediump float n, mediump float o,
+    out mediump vec2 dir,
+    out mediump float edgeStrength
 ) {
     // Horizontal and vertical gradient estimates across the 2x2 core and outer cross.
-    float gx0 = (g - e) + (h - f);
-    float gx1 = (k - i) + (l - j);
-    float gy0 = (j - b) + (n - f);
-    float gy1 = (k - c) + (o - g);
+    mediump float gx0 = (g - e) + (h - f);
+    mediump float gx1 = (k - i) + (l - j);
+    mediump float gy0 = (j - b) + (n - f);
+    mediump float gy1 = (k - c) + (o - g);
 
-    float gx = 0.25 * (gx0 + gx1);
-    float gy = 0.25 * (gy0 + gy1);
+    mediump float gx = 0.25 * (gx0 + gx1);
+    mediump float gy = 0.25 * (gy0 + gy1);
 
     // Diagonal differences refine edge orientation at 45-degree contours.
-    float d1 = (k - f);
-    float d2 = (j - g);
-    float gradX = gx + 0.25 * (d1 - d2);
-    float gradY = gy + 0.25 * (d1 + d2);
+    mediump float d1 = (k - f);
+    mediump float d2 = (j - g);
+    mediump float gradX = gx + 0.25 * (d1 - d2);
+    mediump float gradY = gy + 0.25 * (d1 + d2);
 
     // Edge tangent is perpendicular to the luminance gradient.
-    vec2 tangent = vec2(-gradY, gradX);
-    float lenSq = dot(tangent, tangent);
-    float len = sqrt(lenSq);
+    mediump vec2 tangent = vec2(-gradY, gradX);
+    mediump float lenSq = dot(tangent, tangent);
 
-    if (len > 1e-5) {
-        dir = tangent / len;
+    if (lenSq > 1e-10) {
+        dir = tangent * inversesqrt(lenSq);
     } else {
         dir = vec2(1.0, 0.0);
     }
 
     // Measure local contrast around the 2x2 core to modulate anisotropy.
-    float lMin = min(min(f, g), min(j, k));
-    float lMax = max(max(f, g), max(j, k));
-    float contrast = lMax - lMin;
+    mediump float lMin = min(min(f, g), min(j, k));
+    mediump float lMax = max(max(f, g), max(j, k));
+    mediump float contrast = lMax - lMin;
     edgeStrength = clamp((contrast - kEdgeThreshold) / max(contrast, 1e-4), 0.0, 1.0);
 }
 
-vec3 applyColorGrade(vec3 c) {
-    vec3 m = vec3(
+mediump vec3 applyColorGrade(mediump vec3 c) {
+    mediump vec3 m = vec3(
         dot(pc.color_row0.xyz, c),
         dot(pc.color_row1.xyz, c),
         dot(pc.color_row2.xyz, c)
     );
     m = max(m, vec3(0.0));
 
-    float gamma = pc.color_row0.w;
+    mediump float gamma = pc.color_row0.w;
     if (abs(gamma - 1.0) > 1e-4 && gamma > 0.0) {
-        m = pow(m, vec3(gamma));
+        m = pow(max(m, vec3(1e-6)), vec3(gamma));
     }
 
-    float contrast = pc.color_row1.w;
+    mediump float contrast = pc.color_row1.w;
     if (abs(contrast - 1.0) > 1e-4) {
-        m = (m - 0.5) * contrast + 0.5;
+        m = max((m - 0.5) * contrast + 0.5, vec3(0.0));
     }
 
-    return clamp(m, vec3(0.0), vec3(1.0));
+    return m;
 }
 
 void main() {
@@ -141,47 +147,44 @@ void main() {
     vec2 halfTexel = 0.5 * texelSize;
     vec2 uvMin = min(rectA, rectB) + halfTexel;
     vec2 uvMax = max(rectA, rectB) - halfTexel;
+    vec2 midUv = 0.5 * (uvMin + uvMax);
+    vec2 gatherMin = min(uvMin + 0.51 * texelSize, midUv);
+    vec2 gatherMax = max(uvMax - 0.51 * texelSize, midUv);
 
     vec2 srcUv = pc.src_uv_rect.xy + uv * pc.src_uv_rect.zw;
 
-    // Base bilinear sample provides chroma and alpha.
-    vec4 baseColor = sampleSrcClamped(srcUv, uvMin, uvMax);
+    // Single bilinear sample provides interpolated RGB chroma and alpha.
+    mediump vec4 baseColor = sampleSrcClamped(srcUv, uvMin, uvMax);
 
     // Sub-texel coordinates relative to top-left texel center 'f'.
     vec2 texCoord = srcUv * pc.src_tex_size.xy - 0.5;
     vec2 baseTexel = floor(texCoord);
-    vec2 pl = texCoord - baseTexel;
+    mediump vec2 pl = texCoord - baseTexel;
     vec2 fUv = (baseTexel + 0.5) * texelSize;
 
-    // Sample 12-tap cross neighborhood.
-    vec3 cB = sampleSrcClamped(fUv + vec2( 0.0, -1.0) * texelSize, uvMin, uvMax).rgb;
-    vec3 cC = sampleSrcClamped(fUv + vec2( 1.0, -1.0) * texelSize, uvMin, uvMax).rgb;
-    vec3 cE = sampleSrcClamped(fUv + vec2(-1.0,  0.0) * texelSize, uvMin, uvMax).rgb;
-    vec3 cF = sampleSrcClamped(fUv + vec2( 0.0,  0.0) * texelSize, uvMin, uvMax).rgb;
-    vec3 cG = sampleSrcClamped(fUv + vec2( 1.0,  0.0) * texelSize, uvMin, uvMax).rgb;
-    vec3 cH = sampleSrcClamped(fUv + vec2( 2.0,  0.0) * texelSize, uvMin, uvMax).rgb;
-    vec3 cI = sampleSrcClamped(fUv + vec2(-1.0,  1.0) * texelSize, uvMin, uvMax).rgb;
-    vec3 cJ = sampleSrcClamped(fUv + vec2( 0.0,  1.0) * texelSize, uvMin, uvMax).rgb;
-    vec3 cK = sampleSrcClamped(fUv + vec2( 1.0,  1.0) * texelSize, uvMin, uvMax).rgb;
-    vec3 cL = sampleSrcClamped(fUv + vec2( 2.0,  1.0) * texelSize, uvMin, uvMax).rgb;
-    vec3 cN = sampleSrcClamped(fUv + vec2( 0.0,  2.0) * texelSize, uvMin, uvMax).rgb;
-    vec3 cO = sampleSrcClamped(fUv + vec2( 1.0,  2.0) * texelSize, uvMin, uvMax).rgb;
+    // 4 textureGather calls on green channel cover the 12-tap cross neighborhood:
+    //   q0: b(w) c(z) f(x) g(y)    q1: e(w) f(z) i(x) j(y)
+    //   q2: g(w) h(z) k(x) l(y)    q3: j(w) k(z) n(x) o(y)
+    mediump vec4 q0 = gatherGreen(clamp(fUv + vec2( 0.5, -0.5) * texelSize, gatherMin, gatherMax));
+    mediump vec4 q1 = gatherGreen(clamp(fUv + vec2(-0.5,  0.5) * texelSize, gatherMin, gatherMax));
+    mediump vec4 q2 = gatherGreen(clamp(fUv + vec2( 1.5,  0.5) * texelSize, gatherMin, gatherMax));
+    mediump vec4 q3 = gatherGreen(clamp(fUv + vec2( 0.5,  1.5) * texelSize, gatherMin, gatherMax));
 
-    float lB = calcLuma(cB);
-    float lC = calcLuma(cC);
-    float lE = calcLuma(cE);
-    float lF = calcLuma(cF);
-    float lG = calcLuma(cG);
-    float lH = calcLuma(cH);
-    float lI = calcLuma(cI);
-    float lJ = calcLuma(cJ);
-    float lK = calcLuma(cK);
-    float lL = calcLuma(cL);
-    float lN = calcLuma(cN);
-    float lO = calcLuma(cO);
+    mediump float lB = q0.w;
+    mediump float lC = q0.z;
+    mediump float lE = q1.w;
+    mediump float lF = q0.x;
+    mediump float lG = q0.y;
+    mediump float lH = q2.z;
+    mediump float lI = q1.x;
+    mediump float lJ = q1.y;
+    mediump float lK = q2.x;
+    mediump float lL = q2.y;
+    mediump float lN = q3.x;
+    mediump float lO = q3.y;
 
-    vec2 edgeDir;
-    float edgeStrength;
+    mediump vec2 edgeDir;
+    mediump float edgeStrength;
     computeEdgeDirection(
         lB, lC,
         lE, lF, lG, lH,
@@ -192,12 +195,12 @@ void main() {
     );
 
     // Adaptive kernel spread and directional anisotropy.
-    float sharpness = clamp(pc.color_row2.w, 0.0, 2.0);
-    float stdDev = mix(0.85, 1.15, edgeStrength);
-    float aniso = 0.45 * edgeStrength;
+    mediump float sharpness = clamp(pc.color_row2.w, 0.0, 2.0);
+    mediump float stdDev = mix(0.85, 1.15, edgeStrength);
+    mediump float aniso = 0.45 * edgeStrength;
 
     // Accumulate adaptive Lanczos2 luminance across the 12-tap cross.
-    vec2 aWY = vec2(0.0);
+    mediump vec2 aWY = vec2(0.0);
     aWY += weightY( 0.0 - pl.x, -1.0 - pl.y, lB, stdDev, edgeDir, aniso);
     aWY += weightY( 1.0 - pl.x, -1.0 - pl.y, lC, stdDev, edgeDir, aniso);
     aWY += weightY(-1.0 - pl.x,  0.0 - pl.y, lE, stdDev, edgeDir, aniso);
@@ -211,17 +214,22 @@ void main() {
     aWY += weightY( 0.0 - pl.x,  2.0 - pl.y, lN, stdDev, edgeDir, aniso);
     aWY += weightY( 1.0 - pl.x,  2.0 - pl.y, lO, stdDev, edgeDir, aniso);
 
-    float lanczosLuma = (abs(aWY.y) > 1e-5) ? (aWY.x / aWY.y) : calcLuma(baseColor.rgb);
+    mediump float baseLuma = baseColor.g;
+    mediump float lanczosLuma = (abs(aWY.y) > 1e-5) ? (aWY.x / aWY.y) : baseLuma;
 
-    // Local anti-ringing clamp against the 2x2 neighborhood luminance bounds.
-    float minL = min(min(lF, lG), min(lJ, lK));
-    float maxL = max(max(lF, lG), max(lJ, lK));
-    float clampedLuma = clamp(lanczosLuma, minL, maxL);
+    // Local anti-ringing clamp against the 2x2 neighborhood bounds.
+    mediump float minL = min(min(lF, lG), min(lJ, lK));
+    mediump float maxL = max(max(lF, lG), max(lJ, lK));
+    mediump float clampedLuma = clamp(lanczosLuma, minL, maxL);
 
-    // Apply edge-directed luminance delta modulated by sharpness.
-    float baseLuma = calcLuma(baseColor.rgb);
-    float deltaLuma = (clampedLuma - baseLuma) * sharpness * mix(0.35, 1.0, edgeStrength);
+    // Always apply edge-directed Lanczos2 reconstruction even at sharpness == 0.0;
+    // sharpness adds high-pass edge crispness bounded by local extrema.
+    mediump float edgeLuma = mix(baseLuma, clampedLuma, mix(0.45, 1.0, edgeStrength));
+    mediump float ringAvg = 0.25 * (lE + lG + lJ + lK);
+    mediump float sharpGain = sharpness * mix(0.25, 0.85, edgeStrength);
+    mediump float finalLuma = clamp(edgeLuma + (clampedLuma - ringAvg) * sharpGain, minL, maxL);
+    mediump float deltaLuma = finalLuma - baseLuma;
 
-    vec3 upscaled = clamp(baseColor.rgb + vec3(deltaLuma), vec3(0.0), vec3(1.0));
+    mediump vec3 upscaled = max(baseColor.rgb + vec3(deltaLuma), vec3(0.0));
     oColor = vec4(applyColorGrade(upscaled), baseColor.a);
 }

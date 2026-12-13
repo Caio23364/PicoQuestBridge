@@ -4,6 +4,7 @@
 #include "openxr_defs.hpp"
 
 #include <cstdint>
+#include <mutex>
 
 namespace pqb {
 
@@ -39,5 +40,11 @@ bool vk_upscaler_init(XrSession session, const XrGraphicsBindingVulkanKHR* bindi
 void vk_upscaler_destroy(XrSession session);
 bool vk_upscaler_is_ready(XrSession session);
 bool vk_upscaler_run_pass(XrSession session, const UpscalerPassParams& params);
+bool vk_upscaler_run_passes(XrSession session, const UpscalerPassParams* passes, uint32_t count);
+void vk_upscaler_evict_images(XrSession session, const uint64_t* images, uint32_t count);
+
+// Shared per-VkQueue mutex for serializing external vkQueueSubmit calls across
+// vk_upscaler and vk_overlay. Never hold across vkWaitForFences.
+std::mutex& vk_get_queue_mutex(uint64_t vk_queue);
 
 } // namespace pqb

@@ -1,6 +1,11 @@
 package com.picoquest.bridge.ui.screens
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -291,5 +296,63 @@ class ComposeScreensTest {
         assertFalse(result.enableOvrPlatformShim)
         assertTrue(result.resolutionScale > 0.5f)
         assertTrue(result.upscalerSharpness > 0f)
+    }
+
+    @Test
+    fun appListScreen_launchAndToggleCallbacksReceiveUpdatedAppEntry() {
+        var appsState by mutableStateOf(sampleApps)
+        var launchedApp: AppEntry? = null
+        var toggledApp: AppEntry? = null
+
+        composeTestRule.setContent {
+            PicoQuestBridgeTheme {
+                AppListScreen(
+                    apps = appsState,
+                    status = SystemStatus(hasRoot = true, zygiskModuleActive = true, xposedModuleActive = true),
+                    isLoading = false,
+                    bridgeEnabled = true,
+                    onToggleBridge = {},
+                    onToggleApp = { app, _ -> toggledApp = app },
+                    onOpenConfig = {},
+                    onLaunchApp = { app -> launchedApp = app }
+                )
+            }
+        }
+
+        // Update File Manager entry after initial composition (simulates toggling + editing config)
+        val updatedEntry = sampleApps[1].copy(
+            config = PackageConfig(enabled = true, spoofProfile = SpoofProfile.QUEST_3, targetRefreshRate = 120)
+        )
+        appsState = listOf(sampleApps[0], updatedEntry)
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithContentDescription("Launch File Manager").performClick()
+        assertEquals(updatedEntry, launchedApp)
+
+        composeTestRule.onNodeWithTag("switch_com.example.utility").assertIsOn().performClick()
+        assertEquals(updatedEntry, toggledApp)
+    }
+
+    @Test
+    fun gameConfigSheetContent_disablesUpscalerSlidersWhenOffAndEnablesWhenActive() {
+        composeTestRule.setContent {
+            PicoQuestBridgeTheme {
+                GameConfigSheetContent(
+                    app = sampleApps.first().copy(
+                        config = PackageConfig(enabled = true, upscalerMode = UpscalerMode.OFF)
+                    ),
+                    onDismiss = {},
+                    onSave = {}
+                )
+            }
+        }
+
+        composeTestRule.onNodeWithTag("config_section_graphics").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("config_resolution_scale").performScrollTo().assertIsNotEnabled()
+        composeTestRule.onNodeWithTag("config_upscaler_sharpness").performScrollTo().assertIsNotEnabled()
+
+        composeTestRule.onNodeWithTag("config_upscaler_sgsr_v1").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("config_resolution_scale").performScrollTo().assertIsEnabled()
+        composeTestRule.onNodeWithTag("config_upscaler_sharpness").performScrollTo().assertIsEnabled()
     }
 }

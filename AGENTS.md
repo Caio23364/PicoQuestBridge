@@ -160,7 +160,7 @@ Responsibilities are strictly split across three layers:
 ## 6. Development Conventions for Agents
 
 - **100% English:** All source code, comments, UI strings, logs, documentation, and commit messages MUST be in English.
-- **Zero Sensitive Data:** Never commit secrets, tokens, personal paths, or internal credentials. Keep module author attribution as **`caiow`**.
+- **Zero Sensitive Data:** Never commit secrets, tokens, personal paths, or internal credentials. 
 - **Complete, Compilable Code:** Never leave `TODO`s, placeholders, or stubbed-out functions in production paths.
 - **Unified Log Tag:** Prefix all diagnostic `logcat` output with `PicoQuestBridge`.
 - **Verify After Edits:** Whenever modifying native C++ or Kotlin/Java code, run unit tests (`testDebugUnitTest`) and the full build (`build.ps1` or `build.sh`) and fix all compiler/linker errors before finishing.

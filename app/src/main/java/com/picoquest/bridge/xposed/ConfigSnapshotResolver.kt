@@ -2,6 +2,7 @@ package com.picoquest.bridge.xposed
 
 import com.picoquest.bridge.data.ConfigContract
 import com.picoquest.bridge.data.PackageConfig
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class ConfigSnapshot(
     val generationKey: String,
@@ -35,9 +36,14 @@ class ConfigSnapshotResolver(
     private val elapsedRealtimeMs: () -> Long,
     private val probeIntervalMs: Long = 400L,
     private val onSourceChanged: (String, Int, Boolean) -> Unit = { _, _, _ -> },
-    private val onStaleRetained: () -> Unit = {}
+    private val onStaleRetained: () -> Unit = {},
+    private val refreshExecutor: ((Runnable) -> Unit)? = null
 ) {
-    private val lock = Any()
+    private val writerLock = Any()
+    private val refreshInFlight = AtomicBoolean(false)
+    private val inRefresh = object : ThreadLocal<Boolean>() {
+        override fun initialValue(): Boolean = false
+    }
     @Volatile private var lastSnapshot: ConfigSnapshot? = null
     @Volatile private var lastProbeMs: Long = Long.MIN_VALUE
     private var lastSettingsGen: String? = null
@@ -48,6 +54,9 @@ class ConfigSnapshotResolver(
     private var lastReportedDisabled: Boolean? = null
 
     fun snapshot(): ConfigSnapshot {
+        if (inRefresh.get() == true) {
+            return lastSnapshot ?: EMPTY_SNAPSHOT
+        }
         val nowFast = elapsedRealtimeMs()
         val fastSnap = lastSnapshot
         val fastProbe = lastProbeMs
@@ -55,107 +64,178 @@ class ConfigSnapshotResolver(
             return fastSnap
         }
 
-        return synchronized(lock) {
-            val now = elapsedRealtimeMs()
-            val cached = lastSnapshot
-            if (cached != null && lastProbeMs != Long.MIN_VALUE && (now - lastProbeMs) in 0 until probeIntervalMs) {
-                return@synchronized cached
-            }
-            lastProbeMs = now
+        val executor = refreshExecutor
+        if (executor != null) {
+            scheduleBackgroundRefresh(executor)
+            return fastSnap ?: EMPTY_SNAPSHOT
+        }
 
-            val currentGen = sources.readSettingsGeneration()?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
-            val bridgeDisabled = resolveBridgeDisabled()
-            val fileLogEnabled = resolveFileLogEnabled()
+        return refreshSynchronized()
+    }
 
-            // Fast generation-matched path: skip reading and re-parsing Settings.Global JSON when generation is unchanged.
-            if (cached != null &&
-                cached.source == SOURCE_SETTINGS_GLOBAL &&
-                currentGen != null &&
-                currentGen == lastSettingsGen
-            ) {
-                if (cached.bridgeDisabled == bridgeDisabled && cached.fileLogEnabled == fileLogEnabled) {
-                    return@synchronized cached
-                }
-                val activeSet = if (bridgeDisabled) {
-                    emptySet()
-                } else {
-                    cached.configs.entries.asSequence().filter { it.value.enabled }.map { it.key }.toSet()
-                }
-                val updated = cached.copy(
-                    generationKey = formatGenerationKey(currentGen, bridgeDisabled, cached.source, lastRawForHash),
-                    bridgeDisabled = bridgeDisabled,
-                    fileLogEnabled = fileLogEnabled,
-                    activePackages = activeSet
-                )
-                lastSnapshot = updated
-                notifySourceIfChanged(updated)
-                return@synchronized updated
-            }
-
-            val resolvedConfigs = resolveConfigs()
-            if (resolvedConfigs == null) {
-                if (cached != null) {
-                    if (!staleReportedInStreak) {
-                        staleReportedInStreak = true
-                        onStaleRetained()
-                    }
-                    val updated = if (cached.bridgeDisabled != bridgeDisabled ||
-                        cached.fileLogEnabled != fileLogEnabled ||
-                        currentGen != lastSettingsGen
-                    ) {
-                        lastSettingsGen = currentGen
-                        val activeSet = if (bridgeDisabled) {
-                            emptySet()
-                        } else {
-                            cached.configs.entries.asSequence().filter { it.value.enabled }.map { it.key }.toSet()
-                        }
-                        cached.copy(
-                            generationKey = formatGenerationKey(currentGen ?: "", bridgeDisabled, cached.source, "stale"),
-                            bridgeDisabled = bridgeDisabled,
-                            fileLogEnabled = fileLogEnabled,
-                            activePackages = activeSet
-                        ).also {
-                            lastSnapshot = it
-                            notifySourceIfChanged(it)
-                        }
-                    } else {
-                        cached
-                    }
-                    return@synchronized updated
-                }
-                lastSettingsGen = currentGen
-                lastRawForHash = ""
-                val emptySnap = ConfigSnapshot(
-                    generationKey = formatGenerationKey(currentGen ?: "", bridgeDisabled, "none", ""),
-                    configs = emptyMap(),
-                    bridgeDisabled = bridgeDisabled,
-                    fileLogEnabled = fileLogEnabled,
-                    source = "none",
-                    activePackages = emptySet()
-                )
-                lastSnapshot = emptySnap
-                notifySourceIfChanged(emptySnap)
-                return@synchronized emptySnap
-            }
-
-            staleReportedInStreak = false
-            val (configs, source, rawForHash) = resolvedConfigs
-            lastSettingsGen = currentGen
-            lastRawForHash = rawForHash
-            val snap = ConfigSnapshot(
-                generationKey = formatGenerationKey(currentGen ?: "", bridgeDisabled, source, rawForHash),
-                configs = configs,
-                bridgeDisabled = bridgeDisabled,
-                fileLogEnabled = fileLogEnabled,
-                source = source
-            )
-            lastSnapshot = snap
-            notifySourceIfChanged(snap)
-            snap
+    /**
+     * Triggers an asynchronous warm-up when no snapshot has been loaded yet.
+     */
+    fun prefetchAsync() {
+        if (lastSnapshot != null) return
+        val executor = refreshExecutor
+        if (executor != null) {
+            scheduleBackgroundRefresh(executor)
+        } else {
+            snapshot()
         }
     }
 
-    fun invalidate() = synchronized(lock) {
+    /**
+     * Loads synchronously only on cold start (when [lastSnapshot] is still null),
+     * then delegates to the normal non-blocking [snapshot] path once warm.
+     */
+    fun snapshotBlockingIfCold(): ConfigSnapshot {
+        if (inRefresh.get() == true) {
+            return lastSnapshot ?: EMPTY_SNAPSHOT
+        }
+        if (lastSnapshot != null) {
+            return snapshot()
+        }
+        return refreshSynchronized()
+    }
+
+    private fun scheduleBackgroundRefresh(executor: (Runnable) -> Unit) {
+        if (!refreshInFlight.compareAndSet(false, true)) return
+        try {
+            executor.invoke(Runnable {
+                try {
+                    synchronized(writerLock) {
+                        val now = elapsedRealtimeMs()
+                        val cached = lastSnapshot
+                        if (cached == null || lastProbeMs == Long.MIN_VALUE || (now - lastProbeMs) !in 0 until probeIntervalMs) {
+                            inRefresh.set(true)
+                            try {
+                                performRefreshLocked(now)
+                            } finally {
+                                inRefresh.set(false)
+                            }
+                        }
+                    }
+                } finally {
+                    refreshInFlight.set(false)
+                }
+            })
+        } catch (_: Throwable) {
+            refreshInFlight.set(false)
+        }
+    }
+
+    private fun refreshSynchronized(): ConfigSnapshot = synchronized(writerLock) {
+        val now = elapsedRealtimeMs()
+        val cached = lastSnapshot
+        if (cached != null && lastProbeMs != Long.MIN_VALUE && (now - lastProbeMs) in 0 until probeIntervalMs) {
+            return@synchronized cached
+        }
+        inRefresh.set(true)
+        try {
+            performRefreshLocked(now)
+        } finally {
+            inRefresh.set(false)
+        }
+    }
+
+    private fun performRefreshLocked(now: Long): ConfigSnapshot {
+        val cached = lastSnapshot
+        lastProbeMs = now
+
+        val currentGen = sources.readSettingsGeneration()?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
+        val bridgeDisabled = resolveBridgeDisabled()
+        val fileLogEnabled = resolveFileLogEnabled()
+
+        // Fast generation-matched path: skip reading and re-parsing Settings.Global JSON when generation is unchanged.
+        if (cached != null &&
+            cached.source == SOURCE_SETTINGS_GLOBAL &&
+            currentGen != null &&
+            currentGen == lastSettingsGen
+        ) {
+            if (cached.bridgeDisabled == bridgeDisabled && cached.fileLogEnabled == fileLogEnabled) {
+                return cached
+            }
+            val activeSet = if (bridgeDisabled) {
+                emptySet()
+            } else {
+                cached.configs.entries.asSequence().filter { it.value.enabled }.map { it.key }.toSet()
+            }
+            val updated = cached.copy(
+                generationKey = formatGenerationKey(currentGen, bridgeDisabled, cached.source, lastRawForHash),
+                bridgeDisabled = bridgeDisabled,
+                fileLogEnabled = fileLogEnabled,
+                activePackages = activeSet
+            )
+            lastSnapshot = updated
+            notifySourceIfChanged(updated)
+            return updated
+        }
+
+        val resolvedConfigs = resolveConfigs()
+        if (resolvedConfigs == null) {
+            if (cached != null) {
+                if (!staleReportedInStreak) {
+                    staleReportedInStreak = true
+                    onStaleRetained()
+                }
+                val updated = if (cached.bridgeDisabled != bridgeDisabled ||
+                    cached.fileLogEnabled != fileLogEnabled ||
+                    currentGen != lastSettingsGen
+                ) {
+                    lastSettingsGen = currentGen
+                    val activeSet = if (bridgeDisabled) {
+                        emptySet()
+                    } else {
+                        cached.configs.entries.asSequence().filter { it.value.enabled }.map { it.key }.toSet()
+                    }
+                    cached.copy(
+                        generationKey = formatGenerationKey(currentGen ?: "", bridgeDisabled, cached.source, "stale"),
+                        bridgeDisabled = bridgeDisabled,
+                        fileLogEnabled = fileLogEnabled,
+                        activePackages = activeSet
+                    ).also {
+                        lastSnapshot = it
+                        notifySourceIfChanged(it)
+                    }
+                } else {
+                    cached
+                }
+                return updated
+            }
+            lastSettingsGen = currentGen
+            lastRawForHash = ""
+            val emptySnap = ConfigSnapshot(
+                generationKey = formatGenerationKey(currentGen ?: "", bridgeDisabled, "none", ""),
+                configs = emptyMap(),
+                bridgeDisabled = bridgeDisabled,
+                fileLogEnabled = fileLogEnabled,
+                source = "none",
+                activePackages = emptySet()
+            )
+            lastSnapshot = emptySnap
+            notifySourceIfChanged(emptySnap)
+            return emptySnap
+        }
+
+        staleReportedInStreak = false
+        val (configs, source, rawForHash) = resolvedConfigs
+        lastSettingsGen = currentGen
+        lastRawForHash = rawForHash
+        val snap = ConfigSnapshot(
+            generationKey = formatGenerationKey(currentGen ?: "", bridgeDisabled, source, rawForHash),
+            configs = configs,
+            bridgeDisabled = bridgeDisabled,
+            fileLogEnabled = fileLogEnabled,
+            source = source
+        )
+        lastSnapshot = snap
+        notifySourceIfChanged(snap)
+        return snap
+    }
+
+    fun invalidate() = synchronized(writerLock) {
         lastSnapshot = null
         lastProbeMs = Long.MIN_VALUE
         lastSettingsGen = null
@@ -167,10 +247,11 @@ class ConfigSnapshotResolver(
     }
 
     private fun resolveBridgeDisabled(): Boolean {
-        sources.readSettingsDisabled()?.let { return it }
+        // Boot-loop kill-switch files must unconditionally override Settings.Global and XSharedPreferences.
         if (sources.fileExists(PRIMARY_DISABLE_PATH) || sources.fileExists(FALLBACK_DISABLE_PATH)) {
             return true
         }
+        sources.readSettingsDisabled()?.let { return it }
         return sources.readXposedPrefsDisabled() ?: false
     }
 
@@ -244,5 +325,14 @@ class ConfigSnapshotResolver(
         const val FALLBACK_FILE_LOG_PATH = "/data/adb/pico_quest_bridge/file_log_enabled"
         const val PRIMARY_DISABLE_PATH = "/data/local/tmp/pico_quest_bridge/disable"
         const val FALLBACK_DISABLE_PATH = "/data/adb/pico_quest_bridge/disable"
+
+        private val EMPTY_SNAPSHOT = ConfigSnapshot(
+            generationKey = "::none:0",
+            configs = emptyMap(),
+            bridgeDisabled = false,
+            fileLogEnabled = false,
+            source = "none",
+            activePackages = emptySet()
+        )
     }
 }

@@ -2,6 +2,7 @@
 #include "logger.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -14,9 +15,18 @@ namespace {
 constexpr const char* kLogTag = "XR_SOCIAL";
 constexpr float kPi = 3.14159265358979f;
 
+using PFN_xrLocateSpace = XrResult (*)(XrSpace, XrSpace, XrTime, XrSpaceLocation*);
+
 std::mutex g_mu;
+std::atomic<bool> g_needs_poses{false};
 bool g_emulate = true;
 bool g_nat_body = false, g_nat_face2 = false, g_nat_face1 = false, g_nat_eye = false;
+bool g_nat_full_body = false, g_nat_body_fidelity = false, g_nat_body_calibration = false;
+PFN_xrLocateSpace g_orig_locate_space = nullptr;
+XrSpace g_view_space = XR_NULL_HANDLE;
+XrSpace g_stage_space = XR_NULL_HANDLE;
+XrSpace g_local_space = XR_NULL_HANDLE;
+XrSpace g_head_ref_space = XR_NULL_HANDLE;
 uint64_t g_next_handle = 0x50514200ULL;
 
 struct Tracker {
@@ -25,6 +35,21 @@ struct Tracker {
     int joints;
 };
 std::unordered_map<uint64_t, Tracker> g_trackers;
+
+void refresh_needs_poses_locked() {
+    if (!g_emulate) {
+        g_needs_poses.store(false, std::memory_order_release);
+        return;
+    }
+    bool needed = false;
+    for (const auto& kv : g_trackers) {
+        if ((kv.second.kind == 0 && !g_nat_body) || (kv.second.kind == 3 && !g_nat_eye)) {
+            needed = true;
+            break;
+        }
+    }
+    g_needs_poses.store(needed, std::memory_order_release);
+}
 
 XrPosef g_head{{0, 0, 0, 1}, {0, 1.70f, 0}};
 XrPosef g_hand[2]{{{0, 0, 0, 1}, {-0.25f, 1.0f, -0.3f}}, {{0, 0, 0, 1}, {0.25f, 1.0f, -0.3f}}};
@@ -54,6 +79,34 @@ float head_yaw(const XrQuaternionf& q) {
 }
 
 XrPosef pose(const XrQuaternionf& q, V3 p) { return XrPosef{q, p}; }
+
+XrQuaternionf quat_norm(const XrQuaternionf& q) {
+    const float n2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    if (!std::isfinite(n2) || n2 < 1e-12f) return {0, 0, 0, 1};
+    const float inv = 1.0f / std::sqrt(n2);
+    return {q.x * inv, q.y * inv, q.z * inv, q.w * inv};
+}
+
+XrQuaternionf quat_mul(const XrQuaternionf& a, const XrQuaternionf& b) {
+    return {
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    };
+}
+
+XrPosef pose_invert(const XrPosef& p) {
+    const XrQuaternionf q = quat_norm(p.orientation);
+    const XrQuaternionf qi{-q.x, -q.y, -q.z, q.w};
+    return {qi, rotate(qi, v(-p.position.x, -p.position.y, -p.position.z))};
+}
+
+XrPosef pose_compose(const XrPosef& a, const XrPosef& b) {
+    const XrQuaternionf qa = quat_norm(a.orientation);
+    const XrQuaternionf qb = quat_norm(b.orientation);
+    return {quat_norm(quat_mul(qa, qb)), add(a.position, rotate(qa, b.position))};
+}
 
 int64_t now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -143,9 +196,9 @@ struct Body {
     XrQuaternionf rot[84];
 };
 
-void solve_body(Body& out, float height) {
+void solve_body(Body& out, const XrPosef& head, const XrPosef (&hand)[2],
+                const bool (&hand_valid)[2], float height) {
     const float s = height / 1.70f;
-    const XrPosef head = g_head;
     const float yaw = head_yaw(head.orientation);
     const XrQuaternionf yq = yaw_quat(yaw);
     const V3 right = v(std::cos(yaw), 0, -std::sin(yaw));
@@ -174,13 +227,13 @@ void solve_body(Body& out, float height) {
         int hand_first = side == 0 ? 18 : 43;
         int wrist_j = side == 0 ? 19 : 44;
         V3 sh = add(add(chest, mul(right, sg * 0.18f * s)), v(0, 0.05f * s, 0));
-        V3 target = g_hand_valid[side]
-                        ? g_hand[side].position
+        V3 target = hand_valid[side]
+                        ? hand[side].position
                         : add(add(sh, mul(right, sg * 0.05f * s)), add(v(0, -0.55f * s, 0), mul(fwd, 0.05f * s)));
         V3 pole = add(add(mul(right, sg * 0.3f), v(0, -1.0f, 0)), mul(fwd, -0.5f));
         V3 el, wr;
         solve_ik(sh, target, pole, ua, la, el, wr);
-        XrQuaternionf hq = g_hand_valid[side] ? g_hand[side].orientation : yq;
+        XrQuaternionf hq = hand_valid[side] ? hand[side].orientation : yq;
         out.pos[base] = add(chest, mul(right, sg * 0.04f * s));
         out.pos[base + 1] = add(chest, mul(right, sg * 0.10f * s));
         out.pos[base + 2] = sh;
@@ -209,7 +262,8 @@ void solve_body(Body& out, float height) {
     }
 }
 
-void fill_nat_flag(void* chain_head, bool emulate_body, bool emulate_face2, bool emulate_face1, bool emulate_eye) {
+void fill_nat_flag(void* chain_head, bool emulate_body, bool emulate_full_body,
+                   bool emulate_face2, bool emulate_face1, bool emulate_eye) {
     struct Hdr { XrStructureType type; void* next; };
     for (Hdr* h = static_cast<Hdr*>(chain_head); h; h = static_cast<Hdr*>(h->next)) {
         switch (h->type) {
@@ -217,7 +271,7 @@ void fill_nat_flag(void* chain_head, bool emulate_body, bool emulate_face2, bool
                 if (emulate_body) reinterpret_cast<XrSystemBodyTrackingPropertiesFB*>(h)->supportsBodyTracking = 1;
                 break;
             case XR_TYPE_SYSTEM_PROPERTIES_BODY_TRACKING_FULL_BODY_META:
-                if (emulate_body) reinterpret_cast<XrSystemPropertiesBodyTrackingFullBodyMETA*>(h)->supportsFullBodyTracking = 1;
+                if (emulate_full_body) reinterpret_cast<XrSystemPropertiesBodyTrackingFullBodyMETA*>(h)->supportsFullBodyTracking = 1;
                 break;
             case XR_TYPE_SYSTEM_FACE_TRACKING_PROPERTIES2_FB:
                 if (emulate_face2) {
@@ -241,6 +295,7 @@ uint64_t add_tracker(XrSession s, int kind, int joints) {
     std::lock_guard<std::mutex> lk(g_mu);
     uint64_t h = ++g_next_handle;
     g_trackers[h] = Tracker{s, kind, joints};
+    refresh_needs_poses_locked();
     return h;
 }
 
@@ -253,10 +308,12 @@ bool find_tracker(uint64_t h, int kind, Tracker& out) {
 }
 
 XrResult destroy_tracker(uint64_t h, int kind) {
+    if (h == XR_NULL_HANDLE) return XR_ERROR_HANDLE_INVALID;
     std::lock_guard<std::mutex> lk(g_mu);
     auto it = g_trackers.find(h);
     if (it == g_trackers.end() || it->second.kind != kind) return XR_ERROR_HANDLE_INVALID;
     g_trackers.erase(it);
+    refresh_needs_poses_locked();
     return XR_SUCCESS;
 }
 
@@ -276,7 +333,8 @@ void fill_weights(float* w, uint32_t cap, uint32_t n, float* conf, uint32_t ccap
 
 // ---- Hooked entry points ----
 XrResult hook_create_body(XrSession s, const XrBodyTrackerCreateInfoFB* ci, XrBodyTrackerFB* out) {
-    if (!ci || !out) return XR_ERROR_VALIDATION_FAILURE;
+    if (s == XR_NULL_HANDLE) return XR_ERROR_HANDLE_INVALID;
+    if (!ci || !out || ci->type != XR_TYPE_BODY_TRACKER_CREATE_INFO_FB) return XR_ERROR_VALIDATION_FAILURE;
     int n;
     if (ci->bodyJointSet == XR_BODY_JOINT_SET_DEFAULT_FB) n = int(XR_BODY_JOINT_COUNT_FB);
     else if (ci->bodyJointSet == XR_BODY_JOINT_SET_FULL_BODY_META) n = int(XR_FULL_BODY_JOINT_COUNT_META);
@@ -287,39 +345,96 @@ XrResult hook_create_body(XrSession s, const XrBodyTrackerCreateInfoFB* ci, XrBo
 XrResult hook_destroy_body(XrBodyTrackerFB t) { return destroy_tracker(t, 0); }
 
 XrResult hook_get_skeleton(XrBodyTrackerFB t, XrBodySkeletonFB* sk) {
+    if (!sk || sk->type != XR_TYPE_BODY_SKELETON_FB) return XR_ERROR_VALIDATION_FAILURE;
     Tracker tr;
-    if (!sk || !find_tracker(t, 0, tr)) return XR_ERROR_HANDLE_INVALID;
-    if (!sk->joints || sk->jointCount < uint32_t(tr.joints)) return XR_ERROR_SIZE_INSUFFICIENT;
+    if (!find_tracker(t, 0, tr)) return XR_ERROR_HANDLE_INVALID;
+    if (sk->jointCount < uint32_t(tr.joints)) return XR_ERROR_SIZE_INSUFFICIENT;
+    if (!sk->joints) return XR_ERROR_VALIDATION_FAILURE;
     float height;
     { std::lock_guard<std::mutex> lk(g_mu); height = clamp_height(g_head.position.y); }
-    float s = height / 1.70f;
-    V3 world[84];
+    const float s = height / 1.70f;
+    V3 world[84]{};
+    bool computed[84]{};
+    auto compute_joint = [&](auto& self, int idx) -> V3 {
+        if (idx < 0 || idx >= tr.joints) return v(0, 0, 0);
+        if (computed[idx]) return world[idx];
+        computed[idx] = true;  // Cycle guard
+        const JointDef d = joint_def(idx);
+        const V3 off = mul(v(d.x, d.y, d.z), s);
+        world[idx] = (d.parent >= 0 && d.parent < tr.joints)
+                         ? add(self(self, d.parent), off)
+                         : off;
+        return world[idx];
+    };
     for (int i = 0; i < tr.joints; ++i) {
-        JointDef d = joint_def(i);
-        V3 off = mul(v(d.x, d.y, d.z), s);
-        world[i] = d.parent >= 0 ? add(world[d.parent], off) : off;
+        const JointDef d = joint_def(i);
+        const V3 pos = compute_joint(compute_joint, i);
         sk->joints[i].joint = i;
         sk->joints[i].parentJoint = d.parent;
-        sk->joints[i].pose = pose(XrQuaternionf{0, 0, 0, 1}, world[i]);
+        sk->joints[i].pose = pose(XrQuaternionf{0, 0, 0, 1}, pos);
     }
     sk->jointCount = uint32_t(tr.joints);
     return XR_SUCCESS;
 }
 
 XrResult hook_locate_body(XrBodyTrackerFB t, const XrBodyJointsLocateInfoFB* info, XrBodyJointLocationsFB* loc) {
+    if (!info || !loc ||
+        info->type != XR_TYPE_BODY_JOINTS_LOCATE_INFO_FB ||
+        loc->type != XR_TYPE_BODY_JOINT_LOCATIONS_FB) {
+        return XR_ERROR_VALIDATION_FAILURE;
+    }
     Tracker tr;
-    if (!info || !loc || !find_tracker(t, 0, tr)) return XR_ERROR_HANDLE_INVALID;
-    if (!loc->jointLocations || loc->jointCount < uint32_t(tr.joints)) return XR_ERROR_SIZE_INSUFFICIENT;
-    Body b;
+    XrPosef head_snap{};
+    XrPosef hand_snap[2]{};
+    bool hand_valid_snap[2]{};
+    XrSpace view_sp = XR_NULL_HANDLE;
+    XrSpace head_ref_sp = XR_NULL_HANDLE;
+    PFN_xrLocateSpace orig_locate = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        solve_body(b, clamp_height(g_head.position.y));
+        auto it = g_trackers.find(t);
+        if (it == g_trackers.end() || it->second.kind != 0) return XR_ERROR_HANDLE_INVALID;
+        tr = it->second;
+        head_snap = g_head;
+        hand_snap[0] = g_hand[0];
+        hand_snap[1] = g_hand[1];
+        hand_valid_snap[0] = g_hand_valid[0];
+        hand_valid_snap[1] = g_hand_valid[1];
+        view_sp = g_view_space;
+        head_ref_sp = g_head_ref_space != XR_NULL_HANDLE
+                          ? g_head_ref_space
+                          : (g_stage_space != XR_NULL_HANDLE ? g_stage_space : g_local_space);
+        orig_locate = g_orig_locate_space;
     }
+    if (loc->jointCount < uint32_t(tr.joints)) return XR_ERROR_SIZE_INSUFFICIENT;
+    if (!loc->jointLocations) return XR_ERROR_VALIDATION_FAILURE;
+
+    Body b;
+    solve_body(b, head_snap, hand_snap, hand_valid_snap, clamp_height(head_snap.position.y));
+
+    bool apply_xform = false;
+    XrPosef world_to_base{{0, 0, 0, 1}, {0, 0, 0}};
+    if (info->baseSpace != XR_NULL_HANDLE && info->baseSpace == view_sp) {
+        world_to_base = pose_invert(head_snap);
+        apply_xform = true;
+    } else if (info->baseSpace != XR_NULL_HANDLE && head_ref_sp != XR_NULL_HANDLE &&
+               info->baseSpace != head_ref_sp && orig_locate != nullptr) {
+        XrSpaceLocation base_loc{XR_TYPE_SPACE_LOCATION, nullptr, 0, {}};
+        constexpr XrSpaceLocationFlags kValidBits =
+            XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
+        if (orig_locate(info->baseSpace, head_ref_sp, info->time, &base_loc) == XR_SUCCESS &&
+            (base_loc.locationFlags & kValidBits) == kValidBits) {
+            world_to_base = pose_invert(base_loc.pose);
+            apply_xform = true;
+        }
+    }
+
     const XrSpaceLocationFlags all = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT |
                                      XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT | XR_SPACE_LOCATION_POSITION_TRACKED_BIT;
     for (int i = 0; i < tr.joints; ++i) {
         loc->jointLocations[i].locationFlags = all;
-        loc->jointLocations[i].pose = pose(b.rot[i], b.pos[i]);
+        const XrPosef jp = pose(b.rot[i], b.pos[i]);
+        loc->jointLocations[i].pose = apply_xform ? pose_compose(world_to_base, jp) : jp;
     }
     loc->isActive = 1;
     loc->confidence = 1.0f;
@@ -329,31 +444,44 @@ XrResult hook_locate_body(XrBodyTrackerFB t, const XrBodyJointsLocateInfoFB* inf
     return XR_SUCCESS;
 }
 
-XrResult hook_body_fidelity(XrBodyTrackerFB t, int32_t) {
-    Tracker tr;
-    return find_tracker(t, 0, tr) ? XR_SUCCESS : XR_ERROR_HANDLE_INVALID;
+bool valid_body_handle_for_meta(XrBodyTrackerFB t) {
+    if (t == XR_NULL_HANDLE) return false;
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (g_nat_body) return true;
+    auto it = g_trackers.find(t);
+    return it != g_trackers.end() && it->second.kind == 0;
 }
-XrResult hook_body_calib_suggest(XrBodyTrackerFB t, const void*) {
-    Tracker tr;
-    return find_tracker(t, 0, tr) ? XR_SUCCESS : XR_ERROR_HANDLE_INVALID;
+
+XrResult hook_body_fidelity(XrBodyTrackerFB t, int32_t) {
+    return valid_body_handle_for_meta(t) ? XR_SUCCESS : XR_ERROR_HANDLE_INVALID;
+}
+XrResult hook_body_calib_suggest(XrBodyTrackerFB t, const void* calib_info) {
+    if (!valid_body_handle_for_meta(t)) return XR_ERROR_HANDLE_INVALID;
+    if (!calib_info) return XR_ERROR_VALIDATION_FAILURE;
+    return XR_SUCCESS;
 }
 XrResult hook_body_calib_reset(XrBodyTrackerFB t) {
-    Tracker tr;
-    return find_tracker(t, 0, tr) ? XR_SUCCESS : XR_ERROR_HANDLE_INVALID;
+    return valid_body_handle_for_meta(t) ? XR_SUCCESS : XR_ERROR_HANDLE_INVALID;
 }
 
 XrResult hook_create_face2(XrSession s, const XrFaceTrackerCreateInfo2FB* ci, XrFaceTracker2FB* out) {
-    if (!ci || !out) return XR_ERROR_VALIDATION_FAILURE;
+    if (s == XR_NULL_HANDLE) return XR_ERROR_HANDLE_INVALID;
+    if (!ci || !out || ci->type != XR_TYPE_FACE_TRACKER_CREATE_INFO2_FB) return XR_ERROR_VALIDATION_FAILURE;
     *out = add_tracker(s, 1, 0);
     return XR_SUCCESS;
 }
 XrResult hook_destroy_face2(XrFaceTracker2FB t) { return destroy_tracker(t, 1); }
 XrResult hook_weights2(XrFaceTracker2FB t, const XrFaceExpressionInfo2FB* info, XrFaceExpressionWeights2FB* w) {
+    if (!info || !w ||
+        info->type != XR_TYPE_FACE_EXPRESSION_INFO2_FB ||
+        w->type != XR_TYPE_FACE_EXPRESSION_WEIGHTS2_FB) {
+        return XR_ERROR_VALIDATION_FAILURE;
+    }
     Tracker tr;
-    if (!info || !w || !find_tracker(t, 1, tr)) return XR_ERROR_HANDLE_INVALID;
-    if (w->weightCount < XR_FACE_EXPRESSION2_COUNT_FB || w->confidenceCount < XR_FACE_CONFIDENCE2_COUNT_FB ||
-        !w->weights || !w->confidences)
+    if (!find_tracker(t, 1, tr)) return XR_ERROR_HANDLE_INVALID;
+    if (w->weightCount < XR_FACE_EXPRESSION2_COUNT_FB || w->confidenceCount < XR_FACE_CONFIDENCE2_COUNT_FB)
         return XR_ERROR_SIZE_INSUFFICIENT;
+    if (!w->weights || !w->confidences) return XR_ERROR_VALIDATION_FAILURE;
     fill_weights(w->weights, w->weightCount, XR_FACE_EXPRESSION2_COUNT_FB, w->confidences, w->confidenceCount);
     w->isValid = 1;
     w->isEyeFollowingBlendshapesValid = 1;
@@ -363,17 +491,23 @@ XrResult hook_weights2(XrFaceTracker2FB t, const XrFaceExpressionInfo2FB* info, 
 }
 
 XrResult hook_create_face1(XrSession s, const XrFaceTrackerCreateInfoFB* ci, XrFaceTrackerFB* out) {
-    if (!ci || !out) return XR_ERROR_VALIDATION_FAILURE;
+    if (s == XR_NULL_HANDLE) return XR_ERROR_HANDLE_INVALID;
+    if (!ci || !out || ci->type != XR_TYPE_FACE_TRACKER_CREATE_INFO_FB) return XR_ERROR_VALIDATION_FAILURE;
     *out = add_tracker(s, 2, 0);
     return XR_SUCCESS;
 }
 XrResult hook_destroy_face1(XrFaceTrackerFB t) { return destroy_tracker(t, 2); }
 XrResult hook_weights1(XrFaceTrackerFB t, const XrFaceExpressionInfoFB* info, XrFaceExpressionWeightsFB* w) {
+    if (!info || !w ||
+        info->type != XR_TYPE_FACE_EXPRESSION_INFO_FB ||
+        w->type != XR_TYPE_FACE_EXPRESSION_WEIGHTS_FB) {
+        return XR_ERROR_VALIDATION_FAILURE;
+    }
     Tracker tr;
-    if (!info || !w || !find_tracker(t, 2, tr)) return XR_ERROR_HANDLE_INVALID;
-    if (w->weightCount < XR_FACE_EXPRESSION_COUNT_FB || w->confidenceCount < XR_FACE_CONFIDENCE_COUNT_FB ||
-        !w->weights || !w->confidences)
+    if (!find_tracker(t, 2, tr)) return XR_ERROR_HANDLE_INVALID;
+    if (w->weightCount < XR_FACE_EXPRESSION_COUNT_FB || w->confidenceCount < XR_FACE_CONFIDENCE_COUNT_FB)
         return XR_ERROR_SIZE_INSUFFICIENT;
+    if (!w->weights || !w->confidences) return XR_ERROR_VALIDATION_FAILURE;
     fill_weights(w->weights, w->weightCount, XR_FACE_EXPRESSION_COUNT_FB, w->confidences, w->confidenceCount);
     w->status.isValid = 1;
     w->status.isEyeFollowingBlendshapesValid = 1;
@@ -382,20 +516,52 @@ XrResult hook_weights1(XrFaceTrackerFB t, const XrFaceExpressionInfoFB* info, Xr
 }
 
 XrResult hook_create_eye(XrSession s, const XrEyeTrackerCreateInfoFB* ci, XrEyeTrackerFB* out) {
-    if (!ci || !out) return XR_ERROR_VALIDATION_FAILURE;
+    if (s == XR_NULL_HANDLE) return XR_ERROR_HANDLE_INVALID;
+    if (!ci || !out || ci->type != XR_TYPE_EYE_TRACKER_CREATE_INFO_FB) return XR_ERROR_VALIDATION_FAILURE;
     *out = add_tracker(s, 3, 0);
     return XR_SUCCESS;
 }
 XrResult hook_destroy_eye(XrEyeTrackerFB t) { return destroy_tracker(t, 3); }
 XrResult hook_get_gazes(XrEyeTrackerFB t, const XrEyeGazesInfoFB* info, XrEyeGazesFB* g) {
-    Tracker tr;
-    if (!info || !g || !find_tracker(t, 3, tr)) return XR_ERROR_HANDLE_INVALID;
+    if (!info || !g ||
+        info->type != XR_TYPE_EYE_GAZES_INFO_FB ||
+        g->type != XR_TYPE_EYE_GAZES_FB) {
+        return XR_ERROR_VALIDATION_FAILURE;
+    }
     XrPosef head;
-    { std::lock_guard<std::mutex> lk(g_mu); head = g_head; }
+    XrSpace view_sp = XR_NULL_HANDLE;
+    XrSpace head_ref_sp = XR_NULL_HANDLE;
+    PFN_xrLocateSpace orig_locate = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        auto it = g_trackers.find(t);
+        if (it == g_trackers.end() || it->second.kind != 3) return XR_ERROR_HANDLE_INVALID;
+        head = g_head;
+        view_sp = g_view_space;
+        head_ref_sp = g_head_ref_space != XR_NULL_HANDLE
+                          ? g_head_ref_space
+                          : (g_stage_space != XR_NULL_HANDLE ? g_stage_space : g_local_space);
+        orig_locate = g_orig_locate_space;
+    }
+    XrPosef head_in_base = head;
+    if (info->baseSpace != XR_NULL_HANDLE && info->baseSpace == view_sp) {
+        head_in_base = XrPosef{{0, 0, 0, 1}, {0, 0, 0}};
+    } else if (info->baseSpace != XR_NULL_HANDLE && head_ref_sp != XR_NULL_HANDLE &&
+               info->baseSpace != head_ref_sp && orig_locate != nullptr) {
+        XrSpaceLocation base_loc{XR_TYPE_SPACE_LOCATION, nullptr, 0, {}};
+        constexpr XrSpaceLocationFlags kValidBits =
+            XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
+        if (orig_locate(info->baseSpace, head_ref_sp, info->time, &base_loc) == XR_SUCCESS &&
+            (base_loc.locationFlags & kValidBits) == kValidBits) {
+            head_in_base = pose_compose(pose_invert(base_loc.pose), head);
+        }
+    }
     for (int i = 0; i < 2; ++i) {
         float x = i == 0 ? -0.032f : 0.032f;
         g->gaze[i].isValid = 1;
-        g->gaze[i].gazePose = pose(head.orientation, add(head.position, rotate(head.orientation, v(x, 0, 0))));
+        g->gaze[i].gazePose = pose(head_in_base.orientation,
+                                    add(head_in_base.position, rotate(head_in_base.orientation, v(x, 0, 0))));
+        g->gaze[i].gazeConfidence = 1.0f;
     }
     g->time = info->time;
     return XR_SUCCESS;
@@ -406,24 +572,53 @@ XrResult hook_get_gazes(XrEyeTrackerFB t, const XrEyeGazesInfoFB* info, XrEyeGaz
 void xr_social_tracking_apply_config(const PackageConfig& cfg) {
     std::lock_guard<std::mutex> lk(g_mu);
     g_emulate = cfg.emulate_social_tracking;
+    refresh_needs_poses_locked();
 }
 
-void xr_social_tracking_on_instance_created(XrInstance, PFN_xrGetInstanceProcAddr, bool native_body, bool native_face2,
-                                            bool native_face1, bool native_eye) {
+void xr_social_tracking_on_instance_created(XrInstance instance, PFN_xrGetInstanceProcAddr gipa, bool native_body,
+                                            bool native_face2, bool native_face1, bool native_eye,
+                                            bool native_full_body, bool native_body_fidelity,
+                                            bool native_body_calibration) {
+    PFN_xrLocateSpace orig_locate = nullptr;
+    if (gipa && instance != XR_NULL_HANDLE) {
+        PFN_xrVoidFunction fn = nullptr;
+        if (gipa(instance, "xrLocateSpace", &fn) == XR_SUCCESS && fn) {
+            orig_locate = reinterpret_cast<PFN_xrLocateSpace>(fn);
+        }
+    }
     std::lock_guard<std::mutex> lk(g_mu);
     g_nat_body = native_body;
+    g_nat_full_body = native_full_body;
+    g_nat_body_fidelity = native_body_fidelity;
+    g_nat_body_calibration = native_body_calibration;
     g_nat_face2 = native_face2;
     g_nat_face1 = native_face1;
     g_nat_eye = native_eye;
+    g_orig_locate_space = orig_locate;
+    g_view_space = XR_NULL_HANDLE;
+    g_stage_space = XR_NULL_HANDLE;
+    g_local_space = XR_NULL_HANDLE;
+    g_head_ref_space = XR_NULL_HANDLE;
     g_trackers.clear();
-    PQB_INFO(kLogTag, "social tracking: emulate=%d native body=%d face2=%d face1=%d eye=%d", int(g_emulate),
-             int(native_body), int(native_face2), int(native_face1), int(native_eye));
+    refresh_needs_poses_locked();
+    PQB_INFO(kLogTag, "social tracking: emulate=%d native body=%d full=%d fid=%d cal=%d face2=%d face1=%d eye=%d",
+             int(g_emulate), int(native_body), int(native_full_body), int(native_body_fidelity),
+             int(native_body_calibration), int(native_face2), int(native_face1), int(native_eye));
 }
 
 void xr_social_tracking_on_instance_destroyed() {
     std::lock_guard<std::mutex> lk(g_mu);
     g_trackers.clear();
-    g_nat_body = g_nat_face2 = g_nat_face1 = g_nat_eye = false;
+    g_nat_body = g_nat_full_body = g_nat_body_fidelity = g_nat_body_calibration = false;
+    g_nat_face2 = g_nat_face1 = g_nat_eye = false;
+    g_orig_locate_space = nullptr;
+    g_view_space = XR_NULL_HANDLE;
+    g_stage_space = XR_NULL_HANDLE;
+    g_local_space = XR_NULL_HANDLE;
+    g_head_ref_space = XR_NULL_HANDLE;
+    g_head = XrPosef{{0, 0, 0, 1}, {0, 1.70f, 0}};
+    g_hand_valid[0] = g_hand_valid[1] = false;
+    refresh_needs_poses_locked();
 }
 
 void xr_social_tracking_on_session_destroyed(XrSession session) {
@@ -432,12 +627,34 @@ void xr_social_tracking_on_session_destroyed(XrSession session) {
         if (it->second.session == session) it = g_trackers.erase(it);
         else ++it;
     }
+    g_view_space = XR_NULL_HANDLE;
+    g_stage_space = XR_NULL_HANDLE;
+    g_local_space = XR_NULL_HANDLE;
+    g_head_ref_space = XR_NULL_HANDLE;
+    refresh_needs_poses_locked();
+}
+
+void xr_social_tracking_set_spaces(XrSpace view_space, XrSpace stage_space, XrSpace local_space) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_view_space = view_space;
+    g_stage_space = stage_space;
+    g_local_space = local_space;
+}
+
+bool xr_social_tracking_needs_poses() {
+    return g_needs_poses.load(std::memory_order_acquire);
 }
 
 void xr_social_tracking_update_poses(const XrPosef& head_pose, bool head_valid, const XrPosef& left_hand,
-                                     bool left_valid, const XrPosef& right_hand, bool right_valid) {
+                                     bool left_valid, const XrPosef& right_hand, bool right_valid,
+                                     XrSpace head_ref_space) {
     std::lock_guard<std::mutex> lk(g_mu);
-    if (head_valid && finite3(head_pose.position)) g_head = head_pose;
+    if (head_valid && finite3(head_pose.position)) {
+        g_head = head_pose;
+        if (head_ref_space != XR_NULL_HANDLE) {
+            g_head_ref_space = head_ref_space;
+        }
+    }
     g_hand_valid[0] = left_valid && finite3(left_hand.position);
     g_hand_valid[1] = right_valid && finite3(right_hand.position);
     if (g_hand_valid[0]) g_hand[0] = left_hand;
@@ -447,25 +664,42 @@ void xr_social_tracking_update_poses(const XrPosef& head_pose, bool head_valid, 
 void xr_social_tracking_fill_system_properties(void* chain) {
     if (!chain) return;
     bool em;
-    bool nb, nf2, nf1, ne;
-    { std::lock_guard<std::mutex> lk(g_mu); em = g_emulate; nb = g_nat_body; nf2 = g_nat_face2; nf1 = g_nat_face1; ne = g_nat_eye; }
+    bool nb, nfb, nf2, nf1, ne;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        em = g_emulate;
+        nb = g_nat_body;
+        nfb = g_nat_full_body;
+        nf2 = g_nat_face2;
+        nf1 = g_nat_face1;
+        ne = g_nat_eye;
+    }
     if (!em) return;
-    fill_nat_flag(chain, !nb, !nf2, !nf1, !ne);
+    fill_nat_flag(chain, !nb, !nfb, !nf2, !nf1, !ne);
 }
 
 void* xr_social_tracking_get_proc_addr(const char* name, void* orig_fn) {
     if (!name) return nullptr;
-    bool em, nb, nf2, nf1, ne;
-    { std::lock_guard<std::mutex> lk(g_mu); em = g_emulate; nb = g_nat_body; nf2 = g_nat_face2; nf1 = g_nat_face1; ne = g_nat_eye; }
+    bool em, nb, nf2, nf1, ne, nfid, ncal;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        em = g_emulate;
+        nb = g_nat_body;
+        nf2 = g_nat_face2;
+        nf1 = g_nat_face1;
+        ne = g_nat_eye;
+        nfid = g_nat_body_fidelity;
+        ncal = g_nat_body_calibration;
+    }
     struct E { const char* n; void* fn; int fam; };
     static const E table[] = {
         {"xrCreateBodyTrackerFB", (void*)&hook_create_body, 0},
         {"xrDestroyBodyTrackerFB", (void*)&hook_destroy_body, 0},
         {"xrGetBodySkeletonFB", (void*)&hook_get_skeleton, 0},
         {"xrLocateBodyJointsFB", (void*)&hook_locate_body, 0},
-        {"xrRequestBodyTrackingFidelityMETA", (void*)&hook_body_fidelity, 0},
-        {"xrSuggestBodyTrackingCalibrationOverrideMETA", (void*)&hook_body_calib_suggest, 0},
-        {"xrResetBodyTrackingCalibrationMETA", (void*)&hook_body_calib_reset, 0},
+        {"xrRequestBodyTrackingFidelityMETA", (void*)&hook_body_fidelity, 4},
+        {"xrSuggestBodyTrackingCalibrationOverrideMETA", (void*)&hook_body_calib_suggest, 5},
+        {"xrResetBodyTrackingCalibrationMETA", (void*)&hook_body_calib_reset, 5},
         {"xrCreateFaceTracker2FB", (void*)&hook_create_face2, 1},
         {"xrDestroyFaceTracker2FB", (void*)&hook_destroy_face2, 1},
         {"xrGetFaceExpressionWeights2FB", (void*)&hook_weights2, 1},
@@ -478,7 +712,16 @@ void* xr_social_tracking_get_proc_addr(const char* name, void* orig_fn) {
     };
     for (const E& e : table) {
         if (std::strcmp(e.n, name) != 0) continue;
-        bool native = e.fam == 0 ? nb : e.fam == 1 ? nf2 : e.fam == 2 ? nf1 : ne;
+        bool native = false;
+        switch (e.fam) {
+            case 0: native = nb; break;
+            case 1: native = nf2; break;
+            case 2: native = nf1; break;
+            case 3: native = ne; break;
+            case 4: native = nfid; break;
+            case 5: native = ncal; break;
+            default: break;
+        }
         if (native) return orig_fn;       // Native-First
         if (em) return e.fn;              // procedural fallback
         return nullptr;

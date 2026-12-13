@@ -14,6 +14,7 @@
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <vector>
 
 namespace pqb {
 
@@ -28,19 +29,35 @@ enum class GlesProgramKind : size_t {
     FSR_EASU_2D = 2,
     FSR_EASU_ARRAY = 3,
     FSR_RCAS_2D = 4,
-    FSR_RCAS_ARRAY = 5,
-    COLOR_BLIT_2D = 6,
-    COLOR_BLIT_ARRAY = 7,
-    COUNT = 8
+    COLOR_BLIT_2D = 5,
+    COLOR_BLIT_ARRAY = 6,
+    COUNT = 7
 };
 
 constexpr size_t kProgramCount = static_cast<size_t>(GlesProgramKind::COUNT);
+
+struct FboCacheKey {
+    GLuint texture = 0;
+    uint32_t layer = 0;
+    bool is_array = false;
+
+    bool operator==(const FboCacheKey& o) const = default;
+};
+
+struct FboCacheKeyHash {
+    size_t operator()(const FboCacheKey& k) const noexcept {
+        size_t h = std::hash<uint32_t>{}(k.texture);
+        h ^= std::hash<uint32_t>{}(k.layer) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= std::hash<bool>{}(k.is_array) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        return h;
+    }
+};
 
 // Function pointer types for dynamic GLES3/EGL resolution (zero DT_NEEDED)
 using PFN_eglGetProcAddress_t = void* (*)(const char*);
 using PFN_eglGetCurrentContext_t = EGLContext (*)(void);
 
-using PFN_glGetError_t = GLenum (*)(void);
+using PFN_glGetStringi_t = const GLubyte* (*)(GLenum, GLuint);
 using PFN_glGetIntegerv_t = void (*)(GLenum, GLint*);
 using PFN_glGetBooleanv_t = void (*)(GLenum, GLboolean*);
 using PFN_glIsEnabled_t = GLboolean (*)(GLenum);
@@ -56,6 +73,7 @@ using PFN_glBindFramebuffer_t = void (*)(GLenum, GLuint);
 using PFN_glFramebufferTexture2D_t = void (*)(GLenum, GLenum, GLenum, GLuint, GLint);
 using PFN_glFramebufferTextureLayer_t = void (*)(GLenum, GLenum, GLuint, GLint, GLint);
 using PFN_glCheckFramebufferStatus_t = GLenum (*)(GLenum);
+using PFN_glInvalidateFramebuffer_t = void (*)(GLenum, GLsizei, const GLenum*);
 
 using PFN_glGenTextures_t = void (*)(GLsizei, GLuint*);
 using PFN_glDeleteTextures_t = void (*)(GLsizei, const GLuint*);
@@ -97,7 +115,7 @@ struct GlesProcs {
     PFN_eglGetProcAddress_t eglGetProcAddress = nullptr;
     PFN_eglGetCurrentContext_t eglGetCurrentContext = nullptr;
 
-    PFN_glGetError_t glGetError = nullptr;
+    PFN_glGetStringi_t glGetStringi = nullptr;
     PFN_glGetIntegerv_t glGetIntegerv = nullptr;
     PFN_glGetBooleanv_t glGetBooleanv = nullptr;
     PFN_glIsEnabled_t glIsEnabled = nullptr;
@@ -113,6 +131,7 @@ struct GlesProcs {
     PFN_glFramebufferTexture2D_t glFramebufferTexture2D = nullptr;
     PFN_glFramebufferTextureLayer_t glFramebufferTextureLayer = nullptr;
     PFN_glCheckFramebufferStatus_t glCheckFramebufferStatus = nullptr;
+    PFN_glInvalidateFramebuffer_t glInvalidateFramebuffer = nullptr;
 
     PFN_glGenTextures_t glGenTextures = nullptr;
     PFN_glDeleteTextures_t glDeleteTextures = nullptr;
@@ -172,12 +191,14 @@ struct GlesUpscalerSession {
 
     GLuint vao = 0;
     GLuint linear_sampler = 0;
-    GLuint dst_fbo = 0;
     GLuint inter_fbo = 0;
     GLuint inter_tex = 0;
     uint32_t inter_width = 0;
     uint32_t inter_height = 0;
     GLenum inter_internal_format = 0;
+
+    std::unordered_map<FboCacheKey, GLuint, FboCacheKeyHash> dst_fbo_cache;
+    std::vector<GLuint> pending_delete_fbos;
 
     std::array<GlProgramHandle, kProgramCount> programs{};
 };
@@ -239,151 +260,169 @@ vec4 sample_src(vec2 uv) {
 in vec2 v_uv;
 out vec4 frag_color;
 
-vec3 apply_color_grade(vec3 c) {
-    vec3 m = vec3(
+mediump vec3 apply_color_grade(mediump vec3 c) {
+    mediump vec3 m = vec3(
         dot(u_color_row0.xyz, c),
         dot(u_color_row1.xyz, c),
         dot(u_color_row2.xyz, c)
     );
     m = max(m, vec3(0.0));
-    float gamma = max(u_color_row0.w, 0.001);
-    if (abs(gamma - 1.0) > 1e-4) {
-        m = pow(m, vec3(gamma));
+    mediump float gamma = u_color_row0.w;
+    if (abs(gamma - 1.0) > 1e-4 && gamma > 0.0) {
+        m = pow(max(m, vec3(1e-6)), vec3(gamma));
     }
-    float contrast = u_color_row1.w;
-    m = (m - 0.5) * contrast + 0.5;
-    return clamp(m, 0.0, 1.0);
+    mediump float contrast = u_color_row1.w;
+    if (abs(contrast - 1.0) > 1e-4) {
+        m = max((m - 0.5) * contrast + 0.5, vec3(0.0));
+    }
+    return m;
 }
 )GLSL";
 
 constexpr const char* kColorBlitBody = R"GLSL(
 void main() {
-    vec4 s = sample_src(v_uv);
+    mediump vec4 s = sample_src(v_uv);
     frag_color = vec4(apply_color_grade(s.rgb), s.a);
 }
 )GLSL";
 
 constexpr const char* kSgsrV1Body = R"GLSL(
-float fast_lanczos2(float x) {
-    float w_a = x - 4.0;
-    float w_b = x * w_a - w_a;
+mediump float fast_lanczos2(mediump float x) {
+    mediump float w_a = x - 4.0;
+    mediump float w_b = x * w_a - w_a;
     w_a *= w_a;
     return w_b * w_a;
 }
 
-vec2 weight_y(float dx, float dy, float c, vec2 data) {
-    float std_dev = data.x;
-    vec2 dir = vec2(dx, dy);
-    float x = dot(dir, dir) + 0.001;
-    float w = fast_lanczos2(clamp(x * std_dev, 0.0, 4.0));
+mediump vec2 weight_y(mediump float dx, mediump float dy, mediump float c,
+                      mediump float std_dev, mediump vec2 dir, mediump float aniso) {
+    mediump float x = dx * dir.x + dy * dir.y;
+    mediump float y = -dx * dir.y + dy * dir.x;
+    mediump float d2 = (x * x) * (1.0 - aniso) + (y * y) * (1.0 + aniso);
+    mediump float w = fast_lanczos2(min(d2 * std_dev, 4.0));
     return vec2(w * c, w);
 }
 
 void main() {
     vec2 inv_size = u_src_tex_size.zw;
-    vec2 tex_pos = v_uv * u_src_tex_size.xy;
-    vec2 base_pos = floor(tex_pos - 0.5) + 0.5;
-    vec2 f = tex_pos - base_pos;
-    vec2 base_uv = base_pos * inv_size;
+    vec2 tex_pos = v_uv * u_src_tex_size.xy - 0.5;
+    vec2 base_pos = floor(tex_pos);
+    mediump vec2 f = tex_pos - base_pos;
+    vec2 base_uv = (base_pos + 0.5) * inv_size;
 
-    // 4-tap bilinear center & 4 cardinal neighbors for edge-directed luminance
-    vec4 center = sample_src(v_uv);
-    vec3 n = sample_src(base_uv + vec2(0.0, -inv_size.y)).rgb;
-    vec3 s = sample_src(base_uv + vec2(0.0,  inv_size.y)).rgb;
-    vec3 w = sample_src(base_uv + vec2(-inv_size.x, 0.0)).rgb;
-    vec3 e = sample_src(base_uv + vec2( inv_size.x, 0.0)).rgb;
-    vec3 c00 = sample_src(base_uv).rgb;
-    vec3 c10 = sample_src(base_uv + vec2(inv_size.x, 0.0)).rgb;
-    vec3 c01 = sample_src(base_uv + vec2(0.0, inv_size.y)).rgb;
-    vec3 c11 = sample_src(base_uv + vec2(inv_size.x, inv_size.y)).rgb;
+    // 1 bilinear center + 8 unique cross taps (zero duplicate fetches: e==c10, s==c01)
+    mediump vec4 center = sample_src(v_uv);
+    mediump vec3 c00 = sample_src(base_uv).rgb;
+    mediump vec3 c10 = sample_src(base_uv + vec2( inv_size.x,  0.0)).rgb;
+    mediump vec3 c01 = sample_src(base_uv + vec2( 0.0,         inv_size.y)).rgb;
+    mediump vec3 c11 = sample_src(base_uv + vec2( inv_size.x,  inv_size.y)).rgb;
+    mediump vec3 n   = sample_src(base_uv + vec2( 0.0,        -inv_size.y)).rgb;
+    mediump vec3 w   = sample_src(base_uv + vec2(-inv_size.x,  0.0)).rgb;
+    mediump vec3 e2  = sample_src(base_uv + vec2( 2.0 * inv_size.x, 0.0)).rgb;
+    mediump vec3 s2  = sample_src(base_uv + vec2( 0.0,  2.0 * inv_size.y)).rgb;
 
-    const vec3 luma_w = vec3(0.299, 0.587, 0.114);
-    float l00 = dot(c00, luma_w);
-    float l10 = dot(c10, luma_w);
-    float l01 = dot(c01, luma_w);
-    float l11 = dot(c11, luma_w);
-    float ln  = dot(n, luma_w);
-    float ls  = dot(s, luma_w);
-    float lw  = dot(w, luma_w);
-    float le  = dot(e, luma_w);
+    const mediump vec3 luma_w = vec3(0.25, 0.5, 0.25);
+    mediump float l00 = dot(c00, luma_w);
+    mediump float l10 = dot(c10, luma_w);
+    mediump float l01 = dot(c01, luma_w);
+    mediump float l11 = dot(c11, luma_w);
+    mediump float ln  = dot(n,   luma_w);
+    mediump float lw  = dot(w,   luma_w);
+    mediump float le2 = dot(e2,  luma_w);
+    mediump float ls2 = dot(s2,  luma_w);
 
-    float min_l = min(min(l00, l10), min(l01, l11));
-    float max_l = max(max(l00, l10), max(l01, l11));
-    float edge_contrast = max_l - min_l;
+    mediump float min_l = min(min(l00, l10), min(l01, l11));
+    mediump float max_l = max(max(l00, l10), max(l01, l11));
+    mediump float edge_contrast = max_l - min_l;
 
-    // Edge-directed Lanczos2 reconstruction on luminance
-    float dx_grad = (le - lw);
-    float dy_grad = (ls - ln);
-    float edge_str = clamp(length(vec2(dx_grad, dy_grad)) * 2.0, 0.0, 1.0);
-    float std_dev = mix(0.55, 0.85, edge_str);
+    // Edge tangent direction and anisotropy across the 2x2 core + outer cross
+    mediump float gx = 0.5 * ((l10 - lw) + (le2 - l00));
+    mediump float gy = 0.5 * ((l01 - ln) + (ls2 - l00));
+    mediump float d1 = l11 - l00;
+    mediump float d2 = l01 - l10;
+    mediump vec2 tangent = vec2(-(gy + 0.25 * (d1 + d2)), gx + 0.25 * (d1 - d2));
+    mediump float len_sq = dot(tangent, tangent);
+    mediump vec2 edge_dir = (len_sq > 1e-10) ? (tangent * inversesqrt(len_sq)) : vec2(1.0, 0.0);
 
-    vec2 acc = vec2(0.0);
-    acc += weight_y(0.0 - f.x, 0.0 - f.y, l00, vec2(std_dev, 0.0));
-    acc += weight_y(1.0 - f.x, 0.0 - f.y, l10, vec2(std_dev, 0.0));
-    acc += weight_y(0.0 - f.x, 1.0 - f.y, l01, vec2(std_dev, 0.0));
-    acc += weight_y(1.0 - f.x, 1.0 - f.y, l11, vec2(std_dev, 0.0));
-    float target_l = (abs(acc.y) > 1e-5) ? (acc.x / acc.y) : dot(center.rgb, luma_w);
+    mediump float edge_str = clamp((edge_contrast - 0.03137) / max(edge_contrast, 1e-4), 0.0, 1.0);
+    mediump float std_dev = mix(0.85, 1.15, edge_str);
+    mediump float aniso = 0.45 * edge_str;
 
-    // Edge-aware sharpening modulated by sharpness uniform
-    float sharpness = clamp(u_color_row2.w, 0.0, 1.0);
-    float avg_ring = 0.25 * (ln + ls + lw + le);
-    float high_pass = target_l - avg_ring;
-    float sharpen_gain = sharpness * 0.65 * (1.0 - clamp(edge_contrast * 0.5, 0.0, 0.5));
-    float final_l = clamp(target_l + high_pass * sharpen_gain, min_l * 0.9, max_l * 1.1);
+    mediump vec2 acc = vec2(0.0);
+    acc += weight_y( 0.0 - f.x, -1.0 - f.y, ln,  std_dev, edge_dir, aniso);
+    acc += weight_y(-1.0 - f.x,  0.0 - f.y, lw,  std_dev, edge_dir, aniso);
+    acc += weight_y( 0.0 - f.x,  0.0 - f.y, l00, std_dev, edge_dir, aniso);
+    acc += weight_y( 1.0 - f.x,  0.0 - f.y, l10, std_dev, edge_dir, aniso);
+    acc += weight_y( 2.0 - f.x,  0.0 - f.y, le2, std_dev, edge_dir, aniso);
+    acc += weight_y( 0.0 - f.x,  1.0 - f.y, l01, std_dev, edge_dir, aniso);
+    acc += weight_y( 1.0 - f.x,  1.0 - f.y, l11, std_dev, edge_dir, aniso);
+    acc += weight_y( 0.0 - f.x,  2.0 - f.y, ls2, std_dev, edge_dir, aniso);
 
-    float base_l = dot(center.rgb, luma_w);
-    vec3 rgb = center.rgb + vec3(final_l - base_l);
-    rgb = clamp(rgb, vec3(0.0), vec3(1.0));
+    mediump float base_l = dot(center.rgb, luma_w);
+    mediump float lanczos_l = (abs(acc.y) > 1e-5) ? (acc.x / acc.y) : base_l;
+    mediump float clamped_l = clamp(lanczos_l, min_l, max_l);
 
+    // Always run edge-directed upscaling even when sharpness == 0.0;
+    // sharpness adds high-pass edge crispness bounded by local extrema.
+    mediump float sharpness = clamp(u_color_row2.w, 0.0, 1.0);
+    mediump float edge_l = mix(base_l, clamped_l, mix(0.45, 1.0, edge_str));
+    mediump float avg_ring = 0.25 * (ln + lw + l10 + l01);
+    mediump float sharp_gain = sharpness * mix(0.25, 0.85, edge_str);
+    mediump float final_l = clamp(edge_l + (clamped_l - avg_ring) * sharp_gain, min_l, max_l);
+
+    mediump vec3 rgb = max(center.rgb + vec3(final_l - base_l), vec3(0.0));
     frag_color = vec4(apply_color_grade(rgb), center.a);
 }
 )GLSL";
 
 constexpr const char* kFsr1EasuBody = R"GLSL(
-float easu_luma(vec3 c) {
+mediump float easu_luma(mediump vec3 c) {
     return c.g * 0.5 + (c.r + c.b) * 0.25;
 }
 
-void easu_tap(inout vec3 a_c, inout float a_w, vec2 off, vec2 dir, vec2 len,
-              float lob, float clp, vec3 c) {
-    vec2 v;
+void easu_tap(inout mediump vec3 a_c, inout mediump float a_w, mediump vec2 off,
+              mediump vec2 dir, mediump vec2 len, mediump float lob, mediump float clp,
+              mediump vec3 c) {
+    mediump vec2 v;
     v.x = (off.x * dir.x) + (off.y * dir.y);
     v.y = (off.x * (-dir.y)) + (off.y * dir.x);
     v *= len;
-    float d2 = min(dot(v, v), clp);
-    float w_b = 0.4 * d2 - 1.0;
-    float w_a = lob * d2 - 1.0;
+    mediump float d2 = min(dot(v, v), clp);
+    mediump float w_b = 0.4 * d2 - 1.0;
+    mediump float w_a = lob * d2 - 1.0;
     w_b *= w_b;
     w_a *= w_a;
     w_b = 1.5625 * w_b - 0.5625;
-    float w = w_b * w_a;
+    mediump float w = w_b * w_a;
     a_c += c * w;
     a_w += w;
 }
 
-void easu_set(inout vec2 dir, inout float len, vec2 pp, bool bi_s, bool bi_t,
-              bool bi_u, bool bi_v, float l_a, float l_b, float l_c, float l_d, float l_e) {
-    float w = 0.0;
+void easu_set(inout mediump vec2 dir, inout mediump float len, mediump vec2 pp,
+              bool bi_s, bool bi_t, bool bi_u, bool bi_v,
+              mediump float l_a, mediump float l_b, mediump float l_c,
+              mediump float l_d, mediump float l_e) {
+    mediump float w = 0.0;
     if (bi_s) w = (1.0 - pp.x) * (1.0 - pp.y);
     if (bi_t) w = pp.x * (1.0 - pp.y);
     if (bi_u) w = (1.0 - pp.x) * pp.y;
     if (bi_v) w = pp.x * pp.y;
 
-    float dc = l_d - l_c;
-    float cb = l_c - l_b;
-    float len_x = max(abs(dc), abs(cb));
+    mediump float dc = l_d - l_c;
+    mediump float cb = l_c - l_b;
+    mediump float len_x = max(abs(dc), abs(cb));
     len_x = (len_x > 1e-5) ? (1.0 / len_x) : 0.0;
-    float dir_x = l_d - l_b;
+    mediump float dir_x = l_d - l_b;
     dir.x += dir_x * w;
     len_x = clamp(abs(dir_x) * len_x, 0.0, 1.0);
     len_x *= len_x;
     len += len_x * w;
 
-    float ec = l_e - l_c;
-    float ca = l_c - l_a;
-    float len_y = max(abs(ec), abs(ca));
+    mediump float ec = l_e - l_c;
+    mediump float ca = l_c - l_a;
+    mediump float len_y = max(abs(ec), abs(ca));
     len_y = (len_y > 1e-5) ? (1.0 / len_y) : 0.0;
-    float dir_y = l_e - l_a;
+    mediump float dir_y = l_e - l_a;
     dir.y += dir_y * w;
     len_y = clamp(abs(dir_y) * len_y, 0.0, 1.0);
     len_y *= len_y;
@@ -392,9 +431,9 @@ void easu_set(inout vec2 dir, inout float len, vec2 pp, bool bi_s, bool bi_t,
 
 void main() {
     vec2 inv_size = u_src_tex_size.zw;
-    vec2 pp = v_uv * u_src_tex_size.xy - 0.5;
-    vec2 fp = floor(pp);
-    pp -= fp;
+    vec2 pp_full = v_uv * u_src_tex_size.xy - 0.5;
+    vec2 fp = floor(pp_full);
+    mediump vec2 pp = pp_full - fp;
     vec2 base_uv = (fp + 0.5) * inv_size;
 
     // 12-tap EASU neighborhood:
@@ -402,41 +441,45 @@ void main() {
     //     e f g h
     //     i j k l
     //       n o
-    vec3 b = sample_src(base_uv + vec2( 0.0, -1.0) * inv_size).rgb;
-    vec3 c = sample_src(base_uv + vec2( 1.0, -1.0) * inv_size).rgb;
-    vec3 e = sample_src(base_uv + vec2(-1.0,  0.0) * inv_size).rgb;
-    vec4 f4 = sample_src(base_uv);
-    vec3 f = f4.rgb;
-    vec3 g = sample_src(base_uv + vec2( 1.0,  0.0) * inv_size).rgb;
-    vec3 h = sample_src(base_uv + vec2( 2.0,  0.0) * inv_size).rgb;
-    vec3 i = sample_src(base_uv + vec2(-1.0,  1.0) * inv_size).rgb;
-    vec3 j = sample_src(base_uv + vec2( 0.0,  1.0) * inv_size).rgb;
-    vec3 k = sample_src(base_uv + vec2( 1.0,  1.0) * inv_size).rgb;
-    vec3 l = sample_src(base_uv + vec2( 2.0,  1.0) * inv_size).rgb;
-    vec3 n = sample_src(base_uv + vec2( 0.0,  2.0) * inv_size).rgb;
-    vec3 o = sample_src(base_uv + vec2( 1.0,  2.0) * inv_size).rgb;
+    mediump vec3 b = sample_src(base_uv + vec2( 0.0, -1.0) * inv_size).rgb;
+    mediump vec3 c = sample_src(base_uv + vec2( 1.0, -1.0) * inv_size).rgb;
+    mediump vec3 e = sample_src(base_uv + vec2(-1.0,  0.0) * inv_size).rgb;
+    mediump vec4 f4 = sample_src(base_uv);
+    mediump vec4 g4 = sample_src(base_uv + vec2( 1.0,  0.0) * inv_size);
+    mediump vec3 h = sample_src(base_uv + vec2( 2.0,  0.0) * inv_size).rgb;
+    mediump vec3 i = sample_src(base_uv + vec2(-1.0,  1.0) * inv_size).rgb;
+    mediump vec4 j4 = sample_src(base_uv + vec2( 0.0,  1.0) * inv_size);
+    mediump vec4 k4 = sample_src(base_uv + vec2( 1.0,  1.0) * inv_size);
+    mediump vec3 l = sample_src(base_uv + vec2( 2.0,  1.0) * inv_size).rgb;
+    mediump vec3 n = sample_src(base_uv + vec2( 0.0,  2.0) * inv_size).rgb;
+    mediump vec3 o = sample_src(base_uv + vec2( 1.0,  2.0) * inv_size).rgb;
 
-    float lb = easu_luma(b);
-    float lc = easu_luma(c);
-    float le = easu_luma(e);
-    float lf = easu_luma(f);
-    float lg = easu_luma(g);
-    float lh = easu_luma(h);
-    float li = easu_luma(i);
-    float lj = easu_luma(j);
-    float lk = easu_luma(k);
-    float ll = easu_luma(l);
-    float ln = easu_luma(n);
-    float lo = easu_luma(o);
+    mediump vec3 f = f4.rgb;
+    mediump vec3 g = g4.rgb;
+    mediump vec3 j = j4.rgb;
+    mediump vec3 k = k4.rgb;
 
-    vec2 dir = vec2(0.0);
-    float len = 0.0;
+    mediump float lb = easu_luma(b);
+    mediump float lc = easu_luma(c);
+    mediump float le = easu_luma(e);
+    mediump float lf = easu_luma(f);
+    mediump float lg = easu_luma(g);
+    mediump float lh = easu_luma(h);
+    mediump float li = easu_luma(i);
+    mediump float lj = easu_luma(j);
+    mediump float lk = easu_luma(k);
+    mediump float ll = easu_luma(l);
+    mediump float ln = easu_luma(n);
+    mediump float lo = easu_luma(o);
+
+    mediump vec2 dir = vec2(0.0);
+    mediump float len = 0.0;
     easu_set(dir, len, pp, true,  false, false, false, lb, le, lf, lg, lj);
     easu_set(dir, len, pp, false, true,  false, false, lc, lf, lg, lh, lk);
     easu_set(dir, len, pp, false, false, true,  false, lf, li, lj, lk, ln);
     easu_set(dir, len, pp, false, false, false, true,  lg, lj, lk, ll, lo);
 
-    float dir_r = dot(dir, dir);
+    mediump float dir_r = dot(dir, dir);
     if (dir_r < 1.0 / 32768.0) {
         dir = vec2(1.0, 0.0);
     } else {
@@ -445,16 +488,16 @@ void main() {
 
     len = len * 0.5;
     len *= len;
-    float stretch = (dir.x * dir.x + dir.y * dir.y) / max(abs(dir.x), abs(dir.y));
-    vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
-    float lob = 0.5 + (1.0 / 4.0 - 0.04 - 0.5) * len;
-    float clp = 1.0 / lob;
+    mediump float stretch = (dir.x * dir.x + dir.y * dir.y) / max(abs(dir.x), abs(dir.y));
+    mediump vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
+    mediump float lob = 0.5 + (1.0 / 4.0 - 0.04 - 0.5) * len;
+    mediump float clp = 1.0 / lob;
 
-    vec3 min4 = min(min(f, g), min(j, k));
-    vec3 max4 = max(max(f, g), max(j, k));
+    mediump vec3 min4 = min(min(f, g), min(j, k));
+    mediump vec3 max4 = max(max(f, g), max(j, k));
 
-    vec3 a_c = vec3(0.0);
-    float a_w = 0.0;
+    mediump vec3 a_c = vec3(0.0);
+    mediump float a_w = 0.0;
     easu_tap(a_c, a_w, vec2( 0.0, -1.0) - pp, dir, len2, lob, clp, b);
     easu_tap(a_c, a_w, vec2( 1.0, -1.0) - pp, dir, len2, lob, clp, c);
     easu_tap(a_c, a_w, vec2(-1.0,  0.0) - pp, dir, len2, lob, clp, e);
@@ -468,58 +511,62 @@ void main() {
     easu_tap(a_c, a_w, vec2( 0.0,  2.0) - pp, dir, len2, lob, clp, n);
     easu_tap(a_c, a_w, vec2( 1.0,  2.0) - pp, dir, len2, lob, clp, o);
 
-    vec3 rgb = (abs(a_w) > 1e-5) ? (a_c / a_w) : f;
+    mediump vec3 rgb = (abs(a_w) > 1e-5) ? (a_c / a_w) : f;
     rgb = clamp(rgb, min4, max4);
 
-    frag_color = vec4(apply_color_grade(rgb), f4.a);
+    // Bilinearly interpolate alpha across the 2x2 core (f, g, j, k)
+    mediump float alpha_top = mix(f4.a, g4.a, pp.x);
+    mediump float alpha_bot = mix(j4.a, k4.a, pp.x);
+    mediump float alpha = mix(alpha_top, alpha_bot, pp.y);
+
+    frag_color = vec4(apply_color_grade(rgb), alpha);
 }
 )GLSL";
 
 constexpr const char* kFsr1RcasBody = R"GLSL(
-float rcas_luma(vec3 c) {
+mediump float rcas_luma(mediump vec3 c) {
     return c.g * 0.5 + (c.r + c.b) * 0.25;
 }
 
 void main() {
     vec2 inv_size = u_src_tex_size.zw;
 
-    vec4 e4 = sample_src(v_uv);
-    vec3 e = e4.rgb;
-    vec3 b = sample_src(v_uv + vec2( 0.0, -inv_size.y)).rgb;
-    vec3 d = sample_src(v_uv + vec2(-inv_size.x,  0.0)).rgb;
-    vec3 f = sample_src(v_uv + vec2( inv_size.x,  0.0)).rgb;
-    vec3 h = sample_src(v_uv + vec2( 0.0,  inv_size.y)).rgb;
+    mediump vec4 e4 = sample_src(v_uv);
+    mediump vec3 e = e4.rgb;
+    mediump vec3 b = sample_src(v_uv + vec2( 0.0, -inv_size.y)).rgb;
+    mediump vec3 d = sample_src(v_uv + vec2(-inv_size.x,  0.0)).rgb;
+    mediump vec3 f = sample_src(v_uv + vec2( inv_size.x,  0.0)).rgb;
+    mediump vec3 h = sample_src(v_uv + vec2( 0.0,  inv_size.y)).rgb;
 
-    float lb = rcas_luma(b);
-    float ld = rcas_luma(d);
-    float le = rcas_luma(e);
-    float lf = rcas_luma(f);
-    float lh = rcas_luma(h);
+    mediump float lb = rcas_luma(b);
+    mediump float ld = rcas_luma(d);
+    mediump float le = rcas_luma(e);
+    mediump float lf = rcas_luma(f);
+    mediump float lh = rcas_luma(h);
 
     // Noise detection
-    float nz = 0.25 * (lb + ld + lf + lh) - le;
-    float max_l = max(max(max(lb, ld), max(lf, lh)), le);
-    float min_l = min(min(min(lb, ld), min(lf, lh)), le);
+    mediump float nz = 0.25 * (lb + ld + lf + lh) - le;
+    mediump float max_l = max(max(max(lb, ld), max(lf, lh)), le);
+    mediump float min_l = min(min(min(lb, ld), min(lf, lh)), le);
     nz = clamp(abs(nz) / max(max_l - min_l, 1e-5), 0.0, 1.0);
     nz = -0.5 * nz + 1.0;
 
-    // Min/max of ring
-    vec3 mn4 = min(min(b, d), min(f, h));
-    vec3 mx4 = max(max(b, d), max(f, h));
+    // Min/max of 5-tap ring including center e
+    mediump vec3 mn4 = min(min(min(b, d), min(f, h)), e);
+    mediump vec3 mx4 = max(max(max(b, d), max(f, h)), e);
 
-    // Limiters for no overshoot
-    vec3 hit_min = mn4 / max(4.0 * mx4, vec3(1e-5));
-    vec3 hit_max = (1.0 - mx4) / max(4.0 * mn4 - 4.0, vec3(-1e-5));
-    vec3 lobe_rgb = max(-hit_min, hit_max);
-    float lobe = max(-0.1875, min(max(lobe_rgb.r, max(lobe_rgb.g, lobe_rgb.b)), 0.0));
+    // Limiters for no overshoot (min on negative denominator)
+    mediump vec3 hit_min = mn4 / max(4.0 * mx4, vec3(1e-5));
+    mediump vec3 hit_max = (1.0 - mx4) / min(4.0 * mn4 - 4.0, vec3(-1e-5));
+    mediump vec3 lobe_rgb = max(-hit_min, hit_max);
+    mediump float lobe = max(-0.1875, min(max(lobe_rgb.r, max(lobe_rgb.g, lobe_rgb.b)), 0.0));
 
     // Sharpness scale (0.0 = off, 1.0 = max)
-    float sharp = clamp(u_color_row2.w, 0.0, 1.0);
+    mediump float sharp = clamp(u_color_row2.w, 0.0, 1.0);
     lobe *= sharp * nz;
 
-    float rcp_w = 1.0 / (4.0 * lobe + 1.0);
-    vec3 rgb = ((b + d + f + h) * lobe + e) * rcp_w;
-    rgb = clamp(rgb, vec3(0.0), vec3(1.0));
+    mediump float rcp_w = 1.0 / (4.0 * lobe + 1.0);
+    mediump vec3 rgb = max(((b + d + f + h) * lobe + e) * rcp_w, vec3(0.0));
 
     frag_color = vec4(apply_color_grade(rgb), e4.a);
 }
@@ -565,7 +612,7 @@ bool load_gles_procs(GlesProcs& fn) {
         return true;
     };
 
-    return load("glGetError", fn.glGetError) &&
+    return load("glGetStringi", fn.glGetStringi) &&
            load("glGetIntegerv", fn.glGetIntegerv) &&
            load("glGetBooleanv", fn.glGetBooleanv) &&
            load("glIsEnabled", fn.glIsEnabled) &&
@@ -580,6 +627,7 @@ bool load_gles_procs(GlesProcs& fn) {
            load("glFramebufferTexture2D", fn.glFramebufferTexture2D) &&
            load("glFramebufferTextureLayer", fn.glFramebufferTextureLayer) &&
            load("glCheckFramebufferStatus", fn.glCheckFramebufferStatus) &&
+           load("glInvalidateFramebuffer", fn.glInvalidateFramebuffer) &&
            load("glGenTextures", fn.glGenTextures) &&
            load("glDeleteTextures", fn.glDeleteTextures) &&
            load("glActiveTexture", fn.glActiveTexture) &&
@@ -618,7 +666,7 @@ bool load_gles_procs(GlesProcs& fn) {
 
 class GlStateGuard {
 public:
-    GlStateGuard(GlesUpscalerSession& session) : s_(session) {
+    explicit GlStateGuard(GlesUpscalerSession& session) : s_(session) {
         const auto& fn = s_.fn;
 
         fn.glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo_);
@@ -638,16 +686,13 @@ public:
         blend_ = fn.glIsEnabled(GL_BLEND);
         depth_test_ = fn.glIsEnabled(GL_DEPTH_TEST);
         cull_face_ = fn.glIsEnabled(GL_CULL_FACE);
+        rasterizer_discard_ = fn.glIsEnabled(GL_RASTERIZER_DISCARD);
+        stencil_test_ = fn.glIsEnabled(GL_STENCIL_TEST);
+        sample_alpha_to_coverage_ = fn.glIsEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE);
+        sample_coverage_ = fn.glIsEnabled(GL_SAMPLE_COVERAGE);
         fn.glGetBooleanv(GL_COLOR_WRITEMASK, color_mask_);
 
-        // Drain any prior GL errors before probing GL_FRAMEBUFFER_SRGB_EXT
-        if (!s_.srgb_ext_checked) {
-            while (fn.glGetError() != GL_NO_ERROR) {}
-            framebuffer_srgb_ = fn.glIsEnabled(kGlFramebufferSrgbExt);
-            GLenum err = fn.glGetError();
-            s_.srgb_ext_checked = true;
-            s_.srgb_ext_supported = (err == GL_NO_ERROR);
-        } else if (s_.srgb_ext_supported) {
+        if (s_.srgb_ext_supported) {
             framebuffer_srgb_ = fn.glIsEnabled(kGlFramebufferSrgbExt);
         }
     }
@@ -673,6 +718,10 @@ public:
         if (blend_) fn.glEnable(GL_BLEND); else fn.glDisable(GL_BLEND);
         if (depth_test_) fn.glEnable(GL_DEPTH_TEST); else fn.glDisable(GL_DEPTH_TEST);
         if (cull_face_) fn.glEnable(GL_CULL_FACE); else fn.glDisable(GL_CULL_FACE);
+        if (rasterizer_discard_) fn.glEnable(GL_RASTERIZER_DISCARD); else fn.glDisable(GL_RASTERIZER_DISCARD);
+        if (stencil_test_) fn.glEnable(GL_STENCIL_TEST); else fn.glDisable(GL_STENCIL_TEST);
+        if (sample_alpha_to_coverage_) fn.glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE); else fn.glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+        if (sample_coverage_) fn.glEnable(GL_SAMPLE_COVERAGE); else fn.glDisable(GL_SAMPLE_COVERAGE);
         fn.glColorMask(color_mask_[0], color_mask_[1], color_mask_[2], color_mask_[3]);
 
         if (s_.srgb_ext_supported) {
@@ -703,6 +752,10 @@ private:
     GLboolean blend_ = GL_FALSE;
     GLboolean depth_test_ = GL_FALSE;
     GLboolean cull_face_ = GL_FALSE;
+    GLboolean rasterizer_discard_ = GL_FALSE;
+    GLboolean stencil_test_ = GL_FALSE;
+    GLboolean sample_alpha_to_coverage_ = GL_FALSE;
+    GLboolean sample_coverage_ = GL_FALSE;
     GLboolean color_mask_[4] = {GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
     GLboolean framebuffer_srgb_ = GL_FALSE;
 };
@@ -796,7 +849,6 @@ GlProgramHandle* get_or_create_program(GlesUpscalerSession& s, GlesProgramKind k
         case GlesProgramKind::FSR_EASU_2D:     body = kFsr1EasuBody; is_array = false; break;
         case GlesProgramKind::FSR_EASU_ARRAY:  body = kFsr1EasuBody; is_array = true;  break;
         case GlesProgramKind::FSR_RCAS_2D:     body = kFsr1RcasBody; is_array = false; break;
-        case GlesProgramKind::FSR_RCAS_ARRAY:  body = kFsr1RcasBody; is_array = true;  break;
         case GlesProgramKind::COLOR_BLIT_2D:   body = kColorBlitBody; is_array = false; break;
         case GlesProgramKind::COLOR_BLIT_ARRAY:body = kColorBlitBody; is_array = true;  break;
         default: break;
@@ -806,6 +858,32 @@ GlProgramHandle* get_or_create_program(GlesUpscalerSession& s, GlesProgramKind k
     return (s.programs[idx].program != 0) ? &s.programs[idx] : nullptr;
 }
 
+void detect_gles_extensions(GlesUpscalerSession& s) {
+    if (s.srgb_ext_checked) {
+        return;
+    }
+    s.srgb_ext_checked = true;
+    s.srgb_ext_supported = false;
+    GLint num_exts = 0;
+    s.fn.glGetIntegerv(GL_NUM_EXTENSIONS, &num_exts);
+    for (GLint i = 0; i < num_exts; ++i) {
+        const auto* ext = reinterpret_cast<const char*>(
+            s.fn.glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)));
+        if (ext && std::strcmp(ext, "GL_EXT_sRGB_write_control") == 0) {
+            s.srgb_ext_supported = true;
+            break;
+        }
+    }
+}
+
+void flush_pending_delete_fbos(GlesUpscalerSession& s) {
+    if (!s.pending_delete_fbos.empty()) {
+        s.fn.glDeleteFramebuffers(static_cast<GLsizei>(s.pending_delete_fbos.size()),
+                                  s.pending_delete_fbos.data());
+        s.pending_delete_fbos.clear();
+    }
+}
+
 bool ensure_gl_base_objects(GlesUpscalerSession& s) {
     if (s.gl_objects_ready) {
         return true;
@@ -813,11 +891,10 @@ bool ensure_gl_base_objects(GlesUpscalerSession& s) {
     const auto& fn = s.fn;
 
     fn.glGenVertexArrays(1, &s.vao);
-    fn.glGenFramebuffers(1, &s.dst_fbo);
     fn.glGenFramebuffers(1, &s.inter_fbo);
     fn.glGenSamplers(1, &s.linear_sampler);
 
-    if (!s.vao || !s.dst_fbo || !s.inter_fbo || !s.linear_sampler) {
+    if (!s.vao || !s.inter_fbo || !s.linear_sampler) {
         PQB_ERROR(TAG, "Failed to generate base GLES objects");
         return false;
     }
@@ -834,6 +911,7 @@ bool ensure_gl_base_objects(GlesUpscalerSession& s) {
 GLenum pick_intermediate_internal_format(int64_t format) {
     const GLenum fmt = static_cast<GLenum>(format);
     switch (fmt) {
+        case GL_RGBA16F:
         case GL_SRGB8_ALPHA8:
         case GL_RGBA8:
         case GL_RGB10_A2:
@@ -861,8 +939,12 @@ bool ensure_intermediate_texture(GlesUpscalerSession& s, uint32_t width, uint32_
         }
     }
 
-    const GLenum pixel_type =
-        (internal_format == GL_RGB10_A2) ? GL_UNSIGNED_INT_2_10_10_10_REV : GL_UNSIGNED_BYTE;
+    GLenum pixel_type = GL_UNSIGNED_BYTE;
+    if (internal_format == GL_RGBA16F) {
+        pixel_type = GL_HALF_FLOAT;
+    } else if (internal_format == GL_RGB10_A2) {
+        pixel_type = GL_UNSIGNED_INT_2_10_10_10_REV;
+    }
 
     fn.glBindTexture(GL_TEXTURE_2D, s.inter_tex);
     fn.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -888,11 +970,57 @@ bool ensure_intermediate_texture(GlesUpscalerSession& s, uint32_t width, uint32_
     return true;
 }
 
+GLuint get_or_create_dst_fbo(GlesUpscalerSession& s, GLuint dst_tex, bool is_array,
+                             uint32_t array_idx) {
+    const FboCacheKey key{dst_tex, is_array ? array_idx : 0u, is_array};
+    auto it = s.dst_fbo_cache.find(key);
+    if (it != s.dst_fbo_cache.end()) {
+        return it->second;
+    }
+
+    const auto& fn = s.fn;
+    GLuint fbo = 0;
+    fn.glGenFramebuffers(1, &fbo);
+    if (!fbo) {
+        return 0;
+    }
+
+    fn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+    if (is_array) {
+        fn.glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                     dst_tex, 0, static_cast<GLint>(array_idx));
+    } else {
+        fn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                  GL_TEXTURE_2D, dst_tex, 0);
+    }
+
+    const GLenum fb_status = fn.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+    if (fb_status != GL_FRAMEBUFFER_COMPLETE) {
+        PQB_ERROR(TAG, "Destination FBO incomplete: 0x%x (dst_tex=%u, is_array=%d, layer=%u)",
+                  fb_status, dst_tex, is_array ? 1 : 0, array_idx);
+        fn.glDeleteFramebuffers(1, &fbo);
+        return 0;
+    }
+
+    s.dst_fbo_cache.emplace(key, fbo);
+    return fbo;
+}
+
 void destroy_gl_resources(GlesUpscalerSession& s) {
     if (!s.procs_loaded) return;
     if (s.fn.eglGetCurrentContext() == EGL_NO_CONTEXT) {
+        s.dst_fbo_cache.clear();
+        s.pending_delete_fbos.clear();
         return;
     }
+
+    flush_pending_delete_fbos(s);
+    for (const auto& [k, fbo] : s.dst_fbo_cache) {
+        if (fbo) {
+            s.fn.glDeleteFramebuffers(1, &fbo);
+        }
+    }
+    s.dst_fbo_cache.clear();
 
     for (auto& p : s.programs) {
         if (p.program) {
@@ -907,10 +1035,6 @@ void destroy_gl_resources(GlesUpscalerSession& s) {
     if (s.inter_fbo) {
         s.fn.glDeleteFramebuffers(1, &s.inter_fbo);
         s.inter_fbo = 0;
-    }
-    if (s.dst_fbo) {
-        s.fn.glDeleteFramebuffers(1, &s.dst_fbo);
-        s.dst_fbo = 0;
     }
     if (s.linear_sampler) {
         s.fn.glDeleteSamplers(1, &s.linear_sampler);
@@ -1008,6 +1132,48 @@ bool gles_upscaler_is_ready(XrSession session) {
     return it != g_gles_sessions.end() && it->second->procs_loaded && !it->second->failed;
 }
 
+void gles_upscaler_evict_images(XrSession session, const uint64_t* images, uint32_t count) {
+    if (session == XR_NULL_HANDLE || images == nullptr || count == 0) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(g_gles_mutex);
+    auto it = g_gles_sessions.find(session);
+    if (it == g_gles_sessions.end() || !it->second->procs_loaded) {
+        return;
+    }
+
+    GlesUpscalerSession& s = *it->second;
+    auto matches_any = [images, count](GLuint tex) {
+        const uint64_t tex_u64 = static_cast<uint64_t>(tex);
+        for (uint32_t i = 0; i < count; ++i) {
+            if (images[i] != 0 && images[i] == tex_u64) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const bool has_ctx = (s.fn.eglGetCurrentContext() != EGL_NO_CONTEXT);
+    for (auto fit = s.dst_fbo_cache.begin(); fit != s.dst_fbo_cache.end();) {
+        if (matches_any(fit->first.texture)) {
+            if (fit->second) {
+                if (has_ctx) {
+                    s.fn.glDeleteFramebuffers(1, &fit->second);
+                } else {
+                    s.pending_delete_fbos.push_back(fit->second);
+                }
+            }
+            fit = s.dst_fbo_cache.erase(fit);
+        } else {
+            ++fit;
+        }
+    }
+    if (has_ctx) {
+        flush_pending_delete_fbos(s);
+    }
+}
+
 bool gles_upscaler_run_pass(XrSession session, const UpscalerPassParams& params) {
     std::lock_guard<std::mutex> lock(g_gles_mutex);
     auto it = g_gles_sessions.find(session);
@@ -1026,7 +1192,9 @@ bool gles_upscaler_run_pass(XrSession session, const UpscalerPassParams& params)
         return false;
     }
 
+    detect_gles_extensions(s);
     GlStateGuard guard(s);
+    flush_pending_delete_fbos(s);
 
     if (!ensure_gl_base_objects(s)) {
         s.failed = true;
@@ -1051,6 +1219,8 @@ bool gles_upscaler_run_pass(XrSession session, const UpscalerPassParams& params)
     const uint32_t layer_count = std::max(1u, params.array_size);
     const uint32_t array_idx = std::min(params.array_index, layer_count - 1);
     const bool two_pass = (params.mode == UpscalerMode::FSR_1_EASU_RCAS);
+    const bool full_dst_cover = (dst_rx == 0 && dst_ry == 0 &&
+                                 dst_rw == params.dst_width && dst_rh == params.dst_height);
 
     GlesProgramKind pass1_kind = GlesProgramKind::COLOR_BLIT_2D;
     switch (params.mode) {
@@ -1090,6 +1260,10 @@ bool gles_upscaler_run_pass(XrSession session, const UpscalerPassParams& params)
     fn.glDisable(GL_BLEND);
     fn.glDisable(GL_DEPTH_TEST);
     fn.glDisable(GL_CULL_FACE);
+    fn.glDisable(GL_RASTERIZER_DISCARD);
+    fn.glDisable(GL_STENCIL_TEST);
+    fn.glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+    fn.glDisable(GL_SAMPLE_COVERAGE);
     fn.glEnable(GL_SCISSOR_TEST);
     fn.glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     fn.glBindVertexArray(s.vao);
@@ -1136,6 +1310,7 @@ bool gles_upscaler_run_pass(XrSession session, const UpscalerPassParams& params)
     const GLenum src_target = is_array ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
     const GLuint src_tex = static_cast<GLuint>(params.src_image);
     const GLuint dst_tex = static_cast<GLuint>(params.dst_image);
+    const GLenum invalidate_att = GL_COLOR_ATTACHMENT0;
 
     if (two_pass) {
         // Pass 1: EASU into intermediate FBO (identity color grade; color grade runs in Pass 2)
@@ -1144,33 +1319,21 @@ bool gles_upscaler_run_pass(XrSession session, const UpscalerPassParams& params)
         const float id_row2[4] = {0.0f, 0.0f, 1.0f, params.sharpness};
 
         fn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s.inter_fbo);
+        fn.glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, 1, &invalidate_att);
         bind_uniforms_and_draw(fn, *pass1_prog, src_target, src_tex, s.linear_sampler,
                                uv_rect1, tex_size1, id_row0, id_row1, id_row2, flags1,
                                0, 0, dst_rw, dst_rh);
     }
 
-    // Bind destination texture to dst_fbo
-    fn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s.dst_fbo);
-    if (is_array) {
-        fn.glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                                     dst_tex, 0, static_cast<GLint>(array_idx));
-    } else {
-        fn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                                  GL_TEXTURE_2D, dst_tex, 0);
+    const GLuint dst_fbo = get_or_create_dst_fbo(s, dst_tex, is_array, array_idx);
+    if (!dst_fbo) {
+        return false;
     }
 
-    GLenum fb_status = fn.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
-    if (fb_status != GL_FRAMEBUFFER_COMPLETE) {
-        PQB_ERROR(TAG, "Destination FBO incomplete: 0x%x (dst_tex=%u, is_array=%d, layer=%u)",
-                  fb_status, dst_tex, is_array ? 1 : 0, array_idx);
-        // Detach before exiting
-        if (is_array) {
-            fn.glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, 0, 0, 0);
-        } else {
-            fn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                                      GL_TEXTURE_2D, 0, 0);
-        }
-        return false;
+    fn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dst_fbo);
+    // Invalidate GMEM before drawing when overwriting the whole target (never on partial SBS halves)
+    if (full_dst_cover) {
+        fn.glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, 1, &invalidate_att);
     }
 
     if (!two_pass) {
@@ -1204,13 +1367,6 @@ bool gles_upscaler_run_pass(XrSession session, const UpscalerPassParams& params)
         bind_uniforms_and_draw(fn, *pass2_prog, GL_TEXTURE_2D, s.inter_tex, s.linear_sampler,
                                uv_rect2, tex_size2, color_row0, color_row1, color_row2, flags2,
                                dst_rx, dst_ry, dst_rw, dst_rh);
-    }
-
-    // Detach destination swapchain texture so we don't retain a reference
-    if (is_array) {
-        fn.glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, 0, 0, 0);
-    } else {
-        fn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
     }
 
     return true;

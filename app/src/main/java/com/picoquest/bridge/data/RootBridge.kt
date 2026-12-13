@@ -14,6 +14,7 @@ import kotlinx.coroutines.withContext
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
+import java.io.RandomAccessFile
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -63,6 +64,8 @@ object RootBridge {
     private val TIMESTAMP_PREFIX = Regex("^(\\d{2}:\\d{2}:\\d{2}\\.\\d{3}|\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}:\\d{2}\\.\\d{3})\\s+.*")
 
     private val writeMutex = Mutex()
+    private val logMutex = Mutex()
+    private const val MAX_LOCAL_LOG_BYTES = 512L * 1024L
 
     private fun isValidPackageName(name: String): Boolean = ConfigContract.isValidPackageName(name)
 
@@ -89,15 +92,34 @@ object RootBridge {
         }
     }
 
-    private fun readTailDirect(path: String, maxLines: Int): String? {
+    private fun readTailDirect(path: String, maxLines: Int, maxBytes: Long = 65536L): String? {
         return try {
             val f = File(path)
             if (!f.isFile || !f.canRead()) return null
-            val allLines = f.readLines()
-            if (allLines.size <= maxLines) {
-                allLines.joinToString("\n")
+            val chunk = RandomAccessFile(f, "r").use { raf ->
+                val len = raf.length()
+                if (len <= 0L) return ""
+                val start = (len - maxBytes).coerceAtLeast(0L)
+                raf.seek(start)
+                val buf = ByteArray((len - start).toInt())
+                raf.readFully(buf)
+                val text = String(buf, Charsets.UTF_8)
+                if (start > 0L) {
+                    val firstNewline = text.indexOf('\n')
+                    if (firstNewline >= 0 && firstNewline + 1 < text.length) {
+                        text.substring(firstNewline + 1)
+                    } else {
+                        text
+                    }
+                } else {
+                    text
+                }
+            }
+            val lines = chunk.lines()
+            if (lines.size <= maxLines) {
+                lines.joinToString("\n")
             } else {
-                allLines.subList(allLines.size - maxLines, allLines.size).joinToString("\n")
+                lines.subList(lines.size - maxLines, lines.size).joinToString("\n")
             }
         } catch (_: Throwable) {
             null
@@ -196,6 +218,63 @@ object RootBridge {
         }
     }
 
+    private fun runSuScriptViaStdin(script: String, timeoutSeconds: Long = 15L): Boolean {
+        var process: Process? = null
+        return try {
+            val builder = ProcessBuilder("su")
+            val devNull = File("/dev/null")
+            if (devNull.exists()) {
+                builder.redirectOutput(devNull)
+                builder.redirectError(devNull)
+            } else {
+                builder.redirectErrorStream(true)
+            }
+            process = builder.start()
+            val drainThread = if (!devNull.exists()) {
+                Thread {
+                    try {
+                        process.inputStream.use { input ->
+                            val buf = ByteArray(4096)
+                            while (input.read(buf) != -1) {
+                                // discard
+                            }
+                        }
+                    } catch (_: Exception) {
+                    }
+                }.apply {
+                    isDaemon = true
+                    start()
+                }
+            } else {
+                null
+            }
+            process.outputStream.bufferedWriter(Charsets.UTF_8).use { writer ->
+                writer.write(script)
+                if (!script.endsWith('\n')) {
+                    writer.write("\n")
+                }
+                writer.flush()
+            }
+            val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+                drainThread?.join(500)
+                return false
+            }
+            drainThread?.join(1000)
+            process.exitValue() == 0
+        } catch (_: Exception) {
+            false
+        } finally {
+            try {
+                if (process != null && process.isAlive) {
+                    process.destroyForcibly()
+                }
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     @SuppressLint("WorldReadableFiles")
     @Suppress("DEPRECATION")
     private fun getXposedPrefs(context: Context) = try {
@@ -235,13 +314,17 @@ object RootBridge {
         )
     }
 
-    suspend fun isFileLogEnabled(): Boolean = withContext(Dispatchers.IO) {
+    private fun isFileLogEnabledSync(): Boolean {
         safeReadDirect(FILE_LOG_FLAG)?.trim()?.takeIf { it.isNotEmpty() }?.let {
-            return@withContext it != "0"
+            return it != "0"
         }
         val (code, content) = runSu("cat $FILE_LOG_FLAG 2>/dev/null")
-        if (code != 0 || content.isBlank()) return@withContext true
-        content.trim() != "0"
+        if (code != 0 || content.isBlank()) return true
+        return content.trim() != "0"
+    }
+
+    suspend fun isFileLogEnabled(): Boolean = withContext(Dispatchers.IO) {
+        isFileLogEnabledSync()
     }
 
     suspend fun isBridgeEnabled(): Boolean = withContext(Dispatchers.IO) {
@@ -263,21 +346,33 @@ object RootBridge {
                 .commit()
             val disabledVal = if (enabled) "0" else "1"
             val gen = System.currentTimeMillis().toString()
-            val fileCmd = if (enabled) {
-                "rm -f $DISABLE_FLAG $LEGACY_DISABLE_FLAG"
+            val command = if (enabled) {
+                """
+                rm -f $DISABLE_FLAG $LEGACY_DISABLE_FLAG
+                rc=$?
+                settings put global ${ConfigContract.SETTING_DISABLED} $disabledVal >/dev/null 2>&1 || true
+                settings put global ${ConfigContract.SETTING_GENERATION} ${sh(gen)} >/dev/null 2>&1 || true
+                exit ${'$'}rc
+                """.trimIndent()
             } else {
-                "mkdir -p $BASE_DIR $LEGACY_BASE_DIR && chmod 1777 $BASE_DIR 2>/dev/null; " +
-                    "printf '1\\n' > $DISABLE_FLAG.tmp.$$ && chown 0:0 $DISABLE_FLAG.tmp.$$ 2>/dev/null; " +
-                    "chmod 0644 $DISABLE_FLAG.tmp.$$ && mv -f $DISABLE_FLAG.tmp.$$ $DISABLE_FLAG && " +
-                    "printf '1\\n' > $LEGACY_DISABLE_FLAG.tmp.$$ 2>/dev/null && chmod 0644 $LEGACY_DISABLE_FLAG.tmp.$$ 2>/dev/null && " +
-                    "mv -f $LEGACY_DISABLE_FLAG.tmp.$$ $LEGACY_DISABLE_FLAG 2>/dev/null || true; " +
-                    "chcon -R u:object_r:system_file:s0 $BASE_DIR 2>/dev/null || true"
+                """
+                mkdir -p $BASE_DIR $LEGACY_BASE_DIR &&
+                (chmod 1777 $BASE_DIR 2>/dev/null || true) &&
+                printf '1\n' > $DISABLE_FLAG.tmp.$$ &&
+                (chown 0:0 $DISABLE_FLAG.tmp.$$ 2>/dev/null || true) &&
+                chmod 0644 $DISABLE_FLAG.tmp.$$ &&
+                mv -f $DISABLE_FLAG.tmp.$$ $DISABLE_FLAG
+                rc=$?
+                printf '1\n' > $LEGACY_DISABLE_FLAG.tmp.$$ 2>/dev/null &&
+                chmod 0644 $LEGACY_DISABLE_FLAG.tmp.$$ 2>/dev/null &&
+                mv -f $LEGACY_DISABLE_FLAG.tmp.$$ $LEGACY_DISABLE_FLAG 2>/dev/null || true
+                chcon -R u:object_r:system_file:s0 $BASE_DIR 2>/dev/null || true
+                settings put global ${ConfigContract.SETTING_DISABLED} $disabledVal >/dev/null 2>&1 || true
+                settings put global ${ConfigContract.SETTING_GENERATION} ${sh(gen)} >/dev/null 2>&1 || true
+                exit ${'$'}rc
+                """.trimIndent()
             }
-            val command = "$fileCmd; rc=$?; " +
-                "settings put global ${ConfigContract.SETTING_DISABLED} $disabledVal >/dev/null 2>&1 || true; " +
-                "settings put global ${ConfigContract.SETTING_GENERATION} ${sh(gen)} >/dev/null 2>&1 || true; " +
-                "exit ${'$'}rc"
-            runSuSilent(command)
+            runSuScriptViaStdin(command)
         }
         if (ok) {
             appendLocalLog(
@@ -305,19 +400,40 @@ object RootBridge {
     }
 
     suspend fun appendLocalLog(context: Context, level: String, message: String) = withContext(Dispatchers.IO) {
-        if (!isFileLogEnabled()) return@withContext
+        if (!isFileLogEnabledSync()) return@withContext
         val ts = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
         val line = "$ts [$level] [Manager] $message\n"
-        try {
-            val fallback = File(context.getExternalFilesDir(null) ?: context.filesDir, "PicoQuestBridge_log.txt")
-            fallback.appendText(line)
-        } catch (_: Exception) {
+        logMutex.withLock {
+            try {
+                val fallback = File(context.getExternalFilesDir(null) ?: context.filesDir, "PicoQuestBridge_log.txt")
+                if (fallback.exists() && fallback.length() > MAX_LOCAL_LOG_BYTES) {
+                    val rotated = File(fallback.parentFile, "${fallback.name}.old")
+                    rotated.delete()
+                    if (!fallback.renameTo(rotated)) {
+                        fallback.writeText("")
+                    }
+                }
+                fallback.appendText(line)
+            } catch (_: Exception) {
+            }
+            val escaped = sh(line)
+            val script = """
+                mkdir -p $LOGS_DIR /sdcard/Download &&
+                (chmod 1777 $BASE_DIR 2>/dev/null || true) &&
+                (chmod 0777 $LOGS_DIR 2>/dev/null || true)
+                for f in $LIVE_LOG_FILE $PUBLIC_LOG_FILE; do
+                  if [ -f "${'$'}f" ]; then
+                    sz=${'$'}(wc -c < "${'$'}f" 2>/dev/null || echo 0)
+                    if [ "${'$'}sz" -gt $MAX_LOCAL_LOG_BYTES ] 2>/dev/null; then
+                      mv -f "${'$'}f" "${'$'}f.old" 2>/dev/null || : > "${'$'}f"
+                    fi
+                  fi
+                done
+                printf '%s' $escaped >> $LIVE_LOG_FILE &&
+                printf '%s' $escaped >> $PUBLIC_LOG_FILE
+            """.trimIndent()
+            runSuScriptViaStdin(script)
         }
-        val escaped = sh(line)
-        runSuSilent(
-            "mkdir -p $LOGS_DIR /sdcard/Download && chmod 1777 $BASE_DIR 2>/dev/null; chmod 0777 $LOGS_DIR 2>/dev/null; " +
-                "printf '%s' $escaped >> $LIVE_LOG_FILE && printf '%s' $escaped >> $PUBLIC_LOG_FILE"
-        )
     }
 
     suspend fun loadConfigs(context: Context? = null): Map<String, PackageConfig> = withContext(Dispatchers.IO) {
@@ -414,6 +530,15 @@ object RootBridge {
         return null
     }
 
+    private fun collectApkPaths(appInfo: ApplicationInfo): List<String> {
+        val paths = LinkedHashSet<String>()
+        appInfo.sourceDir?.takeIf { it.isNotBlank() }?.let { paths.add(it) }
+        appInfo.splitSourceDirs?.forEach { split ->
+            if (!split.isNullOrBlank()) paths.add(split)
+        }
+        return paths.toList()
+    }
+
     private fun inspectAppNativeLibsFast(appInfo: ApplicationInfo): Pair<List<String>, List<String>> {
         val abis = LinkedHashSet<String>()
         val keyLibs = LinkedHashSet<String>()
@@ -432,14 +557,16 @@ object RootBridge {
             }
         }
 
-        if (keyLibs.isEmpty() && !appInfo.sourceDir.isNullOrBlank()) {
-            runCatching {
-                ZipFile(appInfo.sourceDir).use { zip ->
-                    for (abi in QUEST_PROBE_ABIS) {
-                        for (lib in LAUNCH_DIAG_LIBS) {
-                            if (zip.getEntry("lib/$abi/$lib") != null) {
-                                abis.add(abi)
-                                keyLibs.add(lib)
+        if (keyLibs.isEmpty()) {
+            for (apkPath in collectApkPaths(appInfo)) {
+                runCatching {
+                    ZipFile(apkPath).use { zip ->
+                        for (abi in QUEST_PROBE_ABIS) {
+                            for (lib in LAUNCH_DIAG_LIBS) {
+                                if (zip.getEntry("lib/$abi/$lib") != null) {
+                                    abis.add(abi)
+                                    keyLibs.add(lib)
+                                }
                             }
                         }
                     }
@@ -501,13 +628,17 @@ object RootBridge {
         runSuSilent(cmd)
     }
 
-    fun syncXposedPrefs(context: Context, configs: Map<String, PackageConfig>) {
+    private fun syncXposedPrefsDirect(context: Context, configs: Map<String, PackageConfig>) {
         val sanitized = ConfigContract.sanitizeEnabled(configs)
         val serialized = ConfigContract.encodeCompact(sanitized)
         getXposedPrefs(context).edit()
             .putString(XposedConfigReader.KEY_CONFIGS_JSON, serialized)
             .putStringSet(XposedConfigReader.KEY_ENABLED_PACKAGES, sanitized.keys.toSet())
             .commit()
+    }
+
+    suspend fun syncXposedPrefs(context: Context, configs: Map<String, PackageConfig>) = withContext(Dispatchers.IO) {
+        syncXposedPrefsDirect(context, configs)
     }
 
     suspend fun syncSettingsMirror(
@@ -540,65 +671,85 @@ object RootBridge {
             }
 
             val gen = System.currentTimeMillis().toString()
-            val cmd = "settings put global ${ConfigContract.SETTING_CONFIG} ${sh(compact)} >/dev/null 2>&1 || true; " +
-                "settings put global ${ConfigContract.SETTING_DISABLED} $disabledVal >/dev/null 2>&1 || true; " +
-                "settings put global ${ConfigContract.SETTING_FILE_LOG} $fileLogVal >/dev/null 2>&1 || true; " +
-                "settings put global ${ConfigContract.SETTING_GENERATION} ${sh(gen)} >/dev/null 2>&1 || true"
-            runSuSilent(cmd)
+            val cmd = """
+                settings put global ${ConfigContract.SETTING_CONFIG} ${sh(compact)} >/dev/null 2>&1 || true
+                settings put global ${ConfigContract.SETTING_DISABLED} $disabledVal >/dev/null 2>&1 || true
+                settings put global ${ConfigContract.SETTING_FILE_LOG} $fileLogVal >/dev/null 2>&1 || true
+                settings put global ${ConfigContract.SETTING_GENERATION} ${sh(gen)} >/dev/null 2>&1 || true
+            """.trimIndent()
+            runSuScriptViaStdin(cmd)
         }
     }
 
-    suspend fun saveConfigs(context: Context, configs: Map<String, PackageConfig>): Boolean = withContext(Dispatchers.IO) {
+    suspend fun saveConfigs(
+        context: Context,
+        configs: Map<String, PackageConfig>,
+        fileLogEnabled: Boolean? = null
+    ): Boolean = withContext(Dispatchers.IO) {
         writeMutex.withLock {
             val allSanitized = ConfigContract.sanitizeAll(configs)
             val sanitized = ConfigContract.sanitizeEnabled(allSanitized)
-            val allPretty = ConfigContract.encodePretty(allSanitized)
-            val pretty = ConfigContract.encodePretty(sanitized)
+            val allCompact = ConfigContract.encodeCompact(allSanitized)
             val compact = ConfigContract.encodeCompact(sanitized)
-            if (compact.toByteArray(Charsets.UTF_8).size > ConfigContract.MAX_CONFIG_BYTES) {
+            if (compact.toByteArray(Charsets.UTF_8).size > ConfigContract.MAX_CONFIG_BYTES ||
+                allCompact.toByteArray(Charsets.UTF_8).size > ConfigContract.MAX_CONFIG_BYTES
+            ) {
                 return@withLock false
             }
-
-            safeWriteDirectAtomic(context.filesDir, LOCAL_ALL_CONFIG_NAME, allPretty)
-            syncXposedPrefs(context, sanitized)
-
-            val libDir = context.applicationInfo.nativeLibraryDir ?: ""
-            val escapedAllPretty = sh(allPretty)
-            val escapedPretty = sh(pretty)
-            val escapedLibDir = sh(libDir)
-            val gen = System.currentTimeMillis().toString()
-
-            val overportCmds = StringBuilder()
-            for ((pkg, cfg) in sanitized) {
-                val forcePassthrough = if (cfg.passthroughMode == PassthroughMode.FORCE_ON) 1 else 0
-                val disableSpaceWarp = if (cfg.spaceWarpMode == SpaceWarpMode.NATIVE_PASSTHROUGH) 0 else 1
-                val ovrJson =
-                    """{"version":1,"disable_controller_offset":0,"force_passthrough":$forcePassthrough,"disable_space_warp":$disableSpaceWarp,"verbose_logging":1}"""
-                val targetDir = "/sdcard/Android/data/$pkg/files"
-                overportCmds.append(
-                    "mkdir -p ${sh(targetDir)} && printf '%s' ${sh(ovrJson)} > ${sh("$targetDir/overport.config")} " +
-                        "&& chmod 0644 ${sh("$targetDir/overport.config")}; "
-                )
+            val prettyCandidate = ConfigContract.encodePretty(sanitized)
+            val enabledPayload = if (prettyCandidate.toByteArray(Charsets.UTF_8).size <= ConfigContract.MAX_CONFIG_BYTES) {
+                prettyCandidate
+            } else {
+                compact
             }
 
+            safeWriteDirectAtomic(context.filesDir, LOCAL_ALL_CONFIG_NAME, allCompact)
+            syncXposedPrefsDirect(context, sanitized)
+
+            val libDir = context.applicationInfo.nativeLibraryDir ?: ""
+            val escapedAllCompact = sh(allCompact)
+            val escapedEnabled = sh(enabledPayload)
+            val escapedLibDir = sh(libDir)
+            val gen = System.currentTimeMillis().toString()
+            val verboseLogging = if (fileLogEnabled ?: isFileLogEnabledSync()) 1 else 0
+
+            val overportCmds = StringBuilder()
+            for ((pkg, cfg) in allSanitized) {
+                val targetDir = "/sdcard/Android/data/$pkg/files"
+                val cfgPath = "$targetDir/overport.config"
+                if (cfg.enabled) {
+                    val forcePassthrough = if (cfg.passthroughMode == PassthroughMode.FORCE_ON) 1 else 0
+                    val disableSpaceWarp = if (cfg.spaceWarpMode == SpaceWarpMode.NATIVE_PASSTHROUGH) 0 else 1
+                    val ovrJson =
+                        """{"version":1,"disable_controller_offset":0,"force_passthrough":$forcePassthrough,"disable_space_warp":$disableSpaceWarp,"verbose_logging":$verboseLogging}"""
+                    overportCmds.append(
+                        "mkdir -p ${sh(targetDir)} && printf '%s' ${sh(ovrJson)} > ${sh(cfgPath)} " +
+                            "&& chmod 0644 ${sh(cfgPath)}\n"
+                    )
+                } else {
+                    overportCmds.append("rm -f ${sh(cfgPath)}\n")
+                }
+            }
+
+            // Pipe via stdin to avoid Linux MAX_ARG_STRLEN (128 KiB / E2BIG) on su -c argv.
             val cmd = """
                 mkdir -p $BASE_DIR $LOGS_DIR $LEGACY_BASE_DIR &&
-                chmod 1777 $BASE_DIR 2>/dev/null;
-                chmod 0777 $LOGS_DIR 2>/dev/null;
-                printf '%s' $escapedPretty > $CONFIG_FILE.tmp.$$ &&
-                chown 0:0 $CONFIG_FILE.tmp.$$ 2>/dev/null;
+                (chmod 1777 $BASE_DIR 2>/dev/null || true) &&
+                (chmod 0777 $LOGS_DIR 2>/dev/null || true) &&
+                printf '%s' $escapedEnabled > $CONFIG_FILE.tmp.$$ &&
+                (chown 0:0 $CONFIG_FILE.tmp.$$ 2>/dev/null || true) &&
                 chmod 0644 $CONFIG_FILE.tmp.$$ &&
                 mv -f $CONFIG_FILE.tmp.$$ $CONFIG_FILE
                 rc=$?
-                printf '%s' $escapedAllPretty > $ALL_CONFIG_FILE.tmp.$$ 2>/dev/null &&
-                chown 0:0 $ALL_CONFIG_FILE.tmp.$$ 2>/dev/null;
+                printf '%s' $escapedAllCompact > $ALL_CONFIG_FILE.tmp.$$ 2>/dev/null &&
+                (chown 0:0 $ALL_CONFIG_FILE.tmp.$$ 2>/dev/null || true) &&
                 chmod 0644 $ALL_CONFIG_FILE.tmp.$$ 2>/dev/null &&
                 mv -f $ALL_CONFIG_FILE.tmp.$$ $ALL_CONFIG_FILE 2>/dev/null || true
-                printf '%s' $escapedPretty > $LEGACY_CONFIG_FILE.tmp.$$ 2>/dev/null &&
+                printf '%s' $escapedEnabled > $LEGACY_CONFIG_FILE.tmp.$$ 2>/dev/null &&
                 chmod 0644 $LEGACY_CONFIG_FILE.tmp.$$ 2>/dev/null &&
                 mv -f $LEGACY_CONFIG_FILE.tmp.$$ $LEGACY_CONFIG_FILE 2>/dev/null || true
                 printf '%s' $escapedLibDir > $LIB_DIR_FILE.tmp.$$ 2>/dev/null &&
-                chown 0:0 $LIB_DIR_FILE.tmp.$$ 2>/dev/null;
+                (chown 0:0 $LIB_DIR_FILE.tmp.$$ 2>/dev/null || true) &&
                 chmod 0644 $LIB_DIR_FILE.tmp.$$ 2>/dev/null &&
                 mv -f $LIB_DIR_FILE.tmp.$$ $LIB_DIR_FILE 2>/dev/null || true
                 chcon -R u:object_r:system_file:s0 $BASE_DIR 2>/dev/null || true
@@ -608,7 +759,7 @@ object RootBridge {
                 $overportCmds
                 exit ${'$'}rc
             """.trimIndent()
-            runSuSilent(cmd)
+            runSuScriptViaStdin(cmd)
         }
     }
 
@@ -659,18 +810,20 @@ object RootBridge {
                         }
                     }
 
-                    if (!checkedExtractedDir && !appInfo.sourceDir.isNullOrBlank()) {
-                        runCatching {
-                            ZipFile(appInfo.sourceDir).use { zip ->
-                                for (abi in QUEST_PROBE_ABIS) {
-                                    for (probe in QUEST_PROBE_LIBS) {
-                                        if (zip.getEntry("lib/$abi/$probe") != null) {
-                                            val canonical = if (probe.startsWith("libovrplatformloader")) {
-                                                "libovrplatformloader.so"
-                                            } else {
-                                                probe
+                    if (!checkedExtractedDir || detected.isEmpty()) {
+                        for (apkPath in collectApkPaths(appInfo)) {
+                            runCatching {
+                                ZipFile(apkPath).use { zip ->
+                                    for (abi in QUEST_PROBE_ABIS) {
+                                        for (probe in QUEST_PROBE_LIBS) {
+                                            if (zip.getEntry("lib/$abi/$probe") != null) {
+                                                val canonical = if (probe.startsWith("libovrplatformloader")) {
+                                                    "libovrplatformloader.so"
+                                                } else {
+                                                    probe
+                                                }
+                                                detected.add(canonical)
                                             }
-                                            detected.add(canonical)
                                         }
                                     }
                                 }
@@ -731,7 +884,7 @@ object RootBridge {
         val unique = LinkedHashSet<String>(grouped.size)
         grouped.forEach { unique.add(it) }
 
-        unique.mapIndexed { idx, line ->
+        unique.map { line ->
             val level = when {
                 line.contains("[MISSING_SYMBOL]") -> LogLevel.MISSING_SYMBOL
                 line.contains("[HOOK]") || line.contains("overportOXR") || line.contains("overportOPL") -> LogLevel.HOOK
@@ -796,7 +949,7 @@ object RootBridge {
                 entries["native_live.log"] = nativeLiveLog.toByteArray(Charsets.UTF_8)
             }
 
-            val (_, rawLogcat) = runSu("logcat -d -v threadtime 2>/dev/null", timeoutSeconds = 20L)
+            val (_, rawLogcat) = runSu("logcat -d -t 5000 -v threadtime 2>/dev/null", timeoutSeconds = 20L)
             val filteredLogcat = DiagnosticBundleExporter.filterLogcat(rawLogcat)
             entries["logcat_filtered.txt"] = filteredLogcat.toByteArray(Charsets.UTF_8)
 

@@ -21,11 +21,15 @@ printf '%s\n' "$BOOT_COUNT" > "$BOOT_FILE" 2>/dev/null || true
 chmod 0644 "$BOOT_FILE" 2>/dev/null || true
 if [ "$BOOT_COUNT" -gt "$MAX_BOOT_ATTEMPTS" ]; then
   printf '1\n' > "$BASE/disable" 2>/dev/null || true
+  chown 0:0 "$BASE/disable" 2>/dev/null || true
   chmod 0644 "$BASE/disable" 2>/dev/null || true
+  chcon u:object_r:system_file:s0 "$BASE/disable" 2>/dev/null || true
   printf 'PicoQuestBridge disabled by boot-loop guard after %s unclean boots\n' \
     "$MAX_BOOT_ATTEMPTS" >> "$BASE/logs/boot_guard.log" 2>/dev/null || true
+  chmod 0644 "$BASE/logs/boot_guard.log" 2>/dev/null || true
   printf '0\n' > "$BOOT_FILE" 2>/dev/null || true
   : > "$MODDIR/disable" 2>/dev/null || true
+  chmod 0644 "$MODDIR/disable" 2>/dev/null || true
 fi
 
 chmod 0771 /data/local/tmp 2>/dev/null || true

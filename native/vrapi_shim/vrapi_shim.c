@@ -2,6 +2,8 @@
 #include <GLES3/gl3.h>
 #include <inttypes.h>
 #include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -611,35 +613,85 @@ typedef struct ovrSubmitFrameDescription2_ {
 #define MAX_SWAPCHAINS 32
 #define MAX_PENDING_EVENTS 16
 
+static pthread_mutex_t g_swapchain_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_frame_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_event_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_proj_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_poll_mutex = PTHREAD_MUTEX_INITIALIZER;
+
 static ovrMobile g_mobile = {0};
 static ovrTextureSwapChain g_swapchains[MAX_SWAPCHAINS];
 static int g_layer_refcounts[MAX_SWAPCHAINS];
 static int g_next_layer_id = 0;
 static int g_unpaired_stereo_slot = -1;
 
-static bool g_initialized = false;
-static bool g_is_vulkan = false;
-static bool g_frame_begun = false;
-static int g_last_sensor_frame_index = 0;
-static double g_predicted_display_time_ms = 0.0;
-static ovrTrackingSpace g_tracking_space = VRAPI_TRACKING_SPACE_LOCAL_FLOOR;
-static int g_foveation_level = 0;
-static int g_dynamic_foveation = 0;
-static int g_eat_gamepad_events = 0;
-static uint32_t g_recenter_count = 0;
+static _Atomic bool g_initialized = false;
+static _Atomic bool g_is_vulkan = false;
+static _Atomic bool g_frame_begun = false;
+static _Atomic int g_last_sensor_frame_index = 0;
+static _Atomic double g_predicted_display_time_ms = 0.0;
+static _Atomic int g_tracking_space = VRAPI_TRACKING_SPACE_LOCAL_FLOOR;
+static _Atomic int g_foveation_level = 0;
+static _Atomic int g_dynamic_foveation = 0;
+static _Atomic int g_eat_gamepad_events = 0;
+static _Atomic uint32_t g_recenter_count = 0;
+static _Atomic float g_last_display_refresh_rate = 0.0f;
+
+static _Atomic bool g_stick_mode_255[2] = {false, false};
+static _Atomic bool g_trigger_mode_255[2] = {false, false};
+static _Atomic bool g_grip_mode_255[2] = {false, false};
+
+static ovrMatrix4f g_cached_proj[2];
+static bool g_proj_valid[2] = {false, false};
+static bool g_proj_is_vulkan[2] = {false, false};
 
 static ovrEventType g_event_queue[MAX_PENDING_EVENTS];
 static int g_event_head = 0;
 static int g_event_tail = 0;
+static _Atomic int g_pending_event_count = 0;
 
 static const char* kVrApiVersionString = "1.1.40.0-0-0 Nov  4 2020 16:13:28";
 
+static void invalidate_projection_cache(void) {
+    pthread_mutex_lock(&g_proj_mutex);
+    g_proj_valid[0] = false;
+    g_proj_valid[1] = false;
+    pthread_mutex_unlock(&g_proj_mutex);
+}
+
 static void enqueue_event(ovrEventType ev) {
+    pthread_mutex_lock(&g_event_mutex);
     int next = (g_event_tail + 1) % MAX_PENDING_EVENTS;
     if (next != g_event_head) {
         g_event_queue[g_event_tail] = ev;
         g_event_tail = next;
+        int count = (g_event_tail >= g_event_head)
+            ? (g_event_tail - g_event_head)
+            : (MAX_PENDING_EVENTS - g_event_head + g_event_tail);
+        atomic_store_explicit(&g_pending_event_count, count, memory_order_release);
     }
+    pthread_mutex_unlock(&g_event_mutex);
+}
+
+static bool dequeue_event(ovrEventType* out_ev) {
+    if (atomic_load_explicit(&g_pending_event_count, memory_order_acquire) == 0) {
+        return false;
+    }
+    bool got = false;
+    pthread_mutex_lock(&g_event_mutex);
+    if (g_event_head != g_event_tail) {
+        *out_ev = g_event_queue[g_event_head];
+        g_event_head = (g_event_head + 1) % MAX_PENDING_EVENTS;
+        int count = (g_event_tail >= g_event_head)
+            ? (g_event_tail - g_event_head)
+            : (MAX_PENDING_EVENTS - g_event_head + g_event_tail);
+        atomic_store_explicit(&g_pending_event_count, count, memory_order_release);
+        got = true;
+    } else {
+        atomic_store_explicit(&g_pending_event_count, 0, memory_order_release);
+    }
+    pthread_mutex_unlock(&g_event_mutex);
+    return got;
 }
 
 static double now_seconds(void) {
@@ -649,37 +701,59 @@ static double now_seconds(void) {
 }
 
 static float clampf_range(float v, float lo, float hi) {
+    if (!isfinite(v)) return 0.0f;
     if (v < lo) return lo;
     if (v > hi) return hi;
     return v;
 }
 
-static float normalize_trigger_axis(float raw) {
+static float normalize_trigger_axis(float raw, _Atomic bool* mode_255) {
+    if (!isfinite(raw)) return 0.0f;
     if (raw > 1.5f) {
+        atomic_store_explicit(mode_255, true, memory_order_relaxed);
+    }
+    if (atomic_load_explicit(mode_255, memory_order_relaxed)) {
         return clampf_range(raw / 255.0f, 0.0f, 1.0f);
     }
     return clampf_range(raw, 0.0f, 1.0f);
 }
 
-static float normalize_stick_axis(float raw) {
-    if (raw > 1.5f || raw < -1.5f) {
+static float normalize_stick_axis(float raw, _Atomic bool* mode_255) {
+    if (!isfinite(raw)) return 0.0f;
+    if (raw > 1.5f) {
+        atomic_store_explicit(mode_255, true, memory_order_relaxed);
+    }
+    if (atomic_load_explicit(mode_255, memory_order_relaxed)) {
         return clampf_range((raw - 127.5f) / 127.5f, -1.0f, 1.0f);
     }
     return clampf_range(raw, -1.0f, 1.0f);
 }
 
 static int64_t translate_ovr_texture_format(ovrTextureFormat fmt) {
+    const bool is_vk = atomic_load_explicit(&g_is_vulkan, memory_order_acquire);
     switch (fmt) {
-        case VRAPI_TEXTURE_FORMAT_565: return 0x8D62; /* GL_RGB565 */
-        case VRAPI_TEXTURE_FORMAT_5551: return 0x8057; /* GL_RGB5_A1 */
-        case VRAPI_TEXTURE_FORMAT_4444: return 0x8056; /* GL_RGBA4 */
-        case VRAPI_TEXTURE_FORMAT_8888: return 0x8058; /* GL_RGBA8 */
-        case VRAPI_TEXTURE_FORMAT_8888_sRGB: return 0x8C43; /* GL_SRGB8_ALPHA8 */
-        case VRAPI_TEXTURE_FORMAT_RGBA16F: return 0x881A; /* GL_RGBA16F */
-        case VRAPI_TEXTURE_FORMAT_DEPTH_16: return 0x81A5; /* GL_DEPTH_COMPONENT16 */
-        case VRAPI_TEXTURE_FORMAT_DEPTH_24: return 0x81A6; /* GL_DEPTH_COMPONENT24 */
-        case VRAPI_TEXTURE_FORMAT_DEPTH_24_STENCIL_8: return 0x88F0; /* GL_DEPTH24_STENCIL8 */
-        default: return g_is_vulkan ? 37 /* VK_FORMAT_R8G8B8A8_UNORM */ : 0x8058;
+        case VRAPI_TEXTURE_FORMAT_565:
+            return is_vk ? 4 /* VK_FORMAT_R5G6B5_UNORM_PACK16 */ : 0x8D62 /* GL_RGB565 */;
+        case VRAPI_TEXTURE_FORMAT_5551:
+            return is_vk ? 6 /* VK_FORMAT_R5G5B5A1_UNORM_PACK16 */ : 0x8057 /* GL_RGB5_A1 */;
+        case VRAPI_TEXTURE_FORMAT_4444:
+            return is_vk ? 2 /* VK_FORMAT_R4G4B4A4_UNORM_PACK16 */ : 0x8056 /* GL_RGBA4 */;
+        case VRAPI_TEXTURE_FORMAT_8888:
+            return is_vk ? 37 /* VK_FORMAT_R8G8B8A8_UNORM */ : 0x8058 /* GL_RGBA8 */;
+        case VRAPI_TEXTURE_FORMAT_8888_sRGB:
+            return is_vk ? 43 /* VK_FORMAT_R8G8B8A8_SRGB */ : 0x8C43 /* GL_SRGB8_ALPHA8 */;
+        case VRAPI_TEXTURE_FORMAT_RGBA16F:
+            return is_vk ? 97 /* VK_FORMAT_R16G16B16A16_SFLOAT */ : 0x881A /* GL_RGBA16F */;
+        case VRAPI_TEXTURE_FORMAT_DEPTH_16:
+            return is_vk ? 124 /* VK_FORMAT_D16_UNORM */ : 0x81A5 /* GL_DEPTH_COMPONENT16 */;
+        case VRAPI_TEXTURE_FORMAT_DEPTH_24:
+            return is_vk ? 125 /* VK_FORMAT_X8_D24_UNORM_PACK32 */ : 0x81A6 /* GL_DEPTH_COMPONENT24 */;
+        case VRAPI_TEXTURE_FORMAT_DEPTH_24_STENCIL_8:
+            return is_vk ? 129 /* VK_FORMAT_D24_UNORM_S8_UINT */ : 0x88F0 /* GL_DEPTH24_STENCIL8 */;
+        case VRAPI_TEXTURE_FORMAT_RG16:
+            return is_vk ? 77 /* VK_FORMAT_R16G16_UNORM */ : 0x822C /* GL_RG16 */;
+        default:
+            return is_vk ? 37 /* VK_FORMAT_R8G8B8A8_UNORM */ : 0x8058 /* GL_RGBA8 */;
     }
 }
 
@@ -758,7 +832,7 @@ static inline ovrMatrix4f ovrMatrix4f_CreateProjection(
     const float farZ) {
     const float width = (fabsf(maxX - minX) > 1e-6f) ? (maxX - minX) : 0.2f;
     const float height = (fabsf(maxY - minY) > 1e-6f) ? (maxY - minY) : 0.2f;
-    const float offsetZ = g_is_vulkan ? 0.0f : nearZ;
+    const float offsetZ = atomic_load_explicit(&g_is_vulkan, memory_order_acquire) ? 0.0f : nearZ;
 
     ovrMatrix4f out;
     memset(&out, 0, sizeof(out));
@@ -793,6 +867,18 @@ static inline ovrMatrix4f ovrMatrix4f_CreateProjectionFov(
 }
 
 static ovrMatrix4f build_eye_projection(PxrEyeType eye) {
+    const int eye_idx = (eye == PXR_EYE_RIGHT) ? 1 : 0;
+    const bool is_vk = atomic_load_explicit(&g_is_vulkan, memory_order_acquire);
+
+    pthread_mutex_lock(&g_proj_mutex);
+    if (g_proj_valid[eye_idx] && g_proj_is_vulkan[eye_idx] == is_vk) {
+        ovrMatrix4f cached = g_cached_proj[eye_idx];
+        pthread_mutex_unlock(&g_proj_mutex);
+        return cached;
+    }
+    pthread_mutex_unlock(&g_proj_mutex);
+
+    ovrMatrix4f proj;
     float fovL = 0.0f, fovR = 0.0f, fovU = 0.0f, fovD = 0.0f;
     if (Pxr_GetFov(eye, &fovL, &fovR, &fovU, &fovD) == 0 &&
         fabsf(fovR - fovL) > 0.05f && fabsf(fovU - fovD) > 0.05f) {
@@ -800,12 +886,26 @@ static ovrMatrix4f build_eye_projection(PxrEyeType eye) {
         const float maxX = VRAPI_ZNEAR * tanf(fovR);
         const float minY = VRAPI_ZNEAR * tanf(fovD);
         const float maxY = VRAPI_ZNEAR * tanf(fovU);
-        return ovrMatrix4f_CreateProjection(minX, maxX, minY, maxY, VRAPI_ZNEAR, 0.0f);
+        proj = ovrMatrix4f_CreateProjection(minX, maxX, minY, maxY, VRAPI_ZNEAR, 0.0f);
+    } else {
+        proj = ovrMatrix4f_CreateProjectionFov(95.0f, 95.0f, 0.0f, 0.0f, VRAPI_ZNEAR, 0.0f);
     }
-    return ovrMatrix4f_CreateProjectionFov(95.0f, 95.0f, 0.0f, 0.0f, VRAPI_ZNEAR, 0.0f);
+
+    pthread_mutex_lock(&g_proj_mutex);
+    g_cached_proj[eye_idx] = proj;
+    g_proj_is_vulkan[eye_idx] = is_vk;
+    g_proj_valid[eye_idx] = true;
+    pthread_mutex_unlock(&g_proj_mutex);
+    return proj;
 }
 
-static int alloc_swapchain_slot(void) {
+static bool is_valid_swapchain_locked(const ovrTextureSwapChain* chain) {
+    return chain >= &g_swapchains[0] &&
+           chain < &g_swapchains[MAX_SWAPCHAINS] &&
+           chain->inUse;
+}
+
+static int alloc_swapchain_slot_locked(void) {
     for (int i = 0; i < MAX_SWAPCHAINS; ++i) {
         if (!g_swapchains[i].inUse) {
             memset(&g_swapchains[i], 0, sizeof(g_swapchains[i]));
@@ -823,8 +923,10 @@ extern ovrInitializeStatus vrapi_Initialize(const ovrInitParms* initParms) {
         return VRAPI_INITIALIZE_UNKNOWN_ERROR;
     }
 
-    g_is_vulkan = ((initParms->GraphicsAPI & VRAPI_GRAPHICS_API_TYPE_VULKAN) != 0);
-    Pxr_SetGraphicOption(g_is_vulkan ? PXR_VULKAN : PXR_OPENGL_ES);
+    const bool is_vk = ((initParms->GraphicsAPI & VRAPI_GRAPHICS_API_TYPE_VULKAN) != 0);
+    atomic_store_explicit(&g_is_vulkan, is_vk, memory_order_release);
+    invalidate_projection_cache();
+    Pxr_SetGraphicOption(is_vk ? PXR_VULKAN : PXR_OPENGL_ES);
 
     PxrInitParamData initParamData;
     memset(&initParamData, 0, sizeof(initParamData));
@@ -835,9 +937,13 @@ extern ovrInitializeStatus vrapi_Initialize(const ovrInitParms* initParms) {
 
     Pxr_SetInitializeData(&initParamData);
     int ret = Pxr_Initialize();
-    VRAPI_LOGI("vrapi_Initialize(vulkan=%d) -> %d", g_is_vulkan ? 1 : 0, ret);
+    VRAPI_LOGI("vrapi_Initialize(vulkan=%d) -> %d", is_vk ? 1 : 0, ret);
     if (ret == 0 || Pxr_IsInitialized()) {
-        g_initialized = true;
+        atomic_store_explicit(&g_initialized, true, memory_order_release);
+        float rr = 0.0f;
+        if (Pxr_GetDisplayRefreshRate(&rr) == 0 && rr > 0.0f) {
+            atomic_store_explicit(&g_last_display_refresh_rate, rr, memory_order_release);
+        }
         return VRAPI_INITIALIZE_SUCCESS;
     }
     return VRAPI_INITIALIZE_UNKNOWN_ERROR;
@@ -845,26 +951,43 @@ extern ovrInitializeStatus vrapi_Initialize(const ovrInitParms* initParms) {
 
 extern void vrapi_Shutdown(void) {
     VRAPI_LOGI("vrapi_Shutdown");
+    pthread_mutex_lock(&g_frame_mutex);
     if (g_mobile.active) {
+        if (atomic_load_explicit(&g_frame_begun, memory_order_acquire)) {
+            Pxr_EndFrame();
+            atomic_store_explicit(&g_frame_begun, false, memory_order_release);
+        }
         Pxr_EndXr();
         g_mobile.active = false;
     }
-    if (g_initialized) {
+    pthread_mutex_unlock(&g_frame_mutex);
+
+    if (atomic_exchange_explicit(&g_initialized, false, memory_order_acq_rel)) {
         Pxr_Shutdown();
-        g_initialized = false;
     }
+
+    pthread_mutex_lock(&g_swapchain_mutex);
     memset(g_swapchains, 0, sizeof(g_swapchains));
     memset(g_layer_refcounts, 0, sizeof(g_layer_refcounts));
     g_next_layer_id = 0;
     g_unpaired_stereo_slot = -1;
-    g_frame_begun = false;
+    pthread_mutex_unlock(&g_swapchain_mutex);
+
+    pthread_mutex_lock(&g_event_mutex);
+    g_event_head = 0;
+    g_event_tail = 0;
+    atomic_store_explicit(&g_pending_event_count, 0, memory_order_release);
+    pthread_mutex_unlock(&g_event_mutex);
+
+    invalidate_projection_cache();
 }
 
 extern ovrResult vrapi_CreateSystemVulkan(ovrSystemCreateInfoVulkan* systemInfo) {
     if (!systemInfo) {
         return ovrError_InvalidParameter;
     }
-    g_is_vulkan = true;
+    atomic_store_explicit(&g_is_vulkan, true, memory_order_release);
+    invalidate_projection_cache();
     PxrVulkanBinding binding;
     memset(&binding, 0, sizeof(binding));
     binding.instance = systemInfo->Instance;
@@ -949,8 +1072,11 @@ static ovrTextureSwapChain* create_swapchain_internal(
     if (width <= 0 || height <= 0) {
         return NULL;
     }
-    int slot = alloc_swapchain_slot();
+
+    pthread_mutex_lock(&g_swapchain_mutex);
+    int slot = alloc_swapchain_slot_locked();
     if (slot < 0) {
+        pthread_mutex_unlock(&g_swapchain_mutex);
         return NULL;
     }
 
@@ -973,14 +1099,29 @@ static ovrTextureSwapChain* create_swapchain_internal(
                     g_layer_refcounts[sharedId]++;
                 }
                 g_unpaired_stereo_slot = -1;
+                ovrTextureSwapChain* result = &g_swapchains[slot];
+                pthread_mutex_unlock(&g_swapchain_mutex);
                 VRAPI_LOGI("Paired right-eye swapchain to stereo layerId=%d (len=%u)", sharedId, rightCount);
-                return &g_swapchains[slot];
+                return result;
             }
         }
     }
 
-    int layerId = g_next_layer_id % MAX_SWAPCHAINS;
-    g_next_layer_id++;
+    int layerId = -1;
+    for (int attempt = 0; attempt < MAX_SWAPCHAINS; ++attempt) {
+        int cand = (g_next_layer_id + attempt) % MAX_SWAPCHAINS;
+        if (g_layer_refcounts[cand] == 0) {
+            layerId = cand;
+            g_next_layer_id = (cand + 1) % MAX_SWAPCHAINS;
+            break;
+        }
+    }
+    if (layerId < 0) {
+        g_swapchains[slot].inUse = false;
+        pthread_mutex_unlock(&g_swapchain_mutex);
+        VRAPI_LOGE("No free layerId slots available (MAX_SWAPCHAINS=%d)", MAX_SWAPCHAINS);
+        return NULL;
+    }
 
     PxrLayerParam layerParam;
     memset(&layerParam, 0, sizeof(layerParam));
@@ -1007,9 +1148,10 @@ static ovrTextureSwapChain* create_swapchain_internal(
 
     int ret = Pxr_CreateLayer(&layerParam);
     if (ret != 0) {
+        g_swapchains[slot].inUse = false;
+        pthread_mutex_unlock(&g_swapchain_mutex);
         VRAPI_LOGE("Pxr_CreateLayer(id=%d, %dx%d, fmt=%" PRId64 ") failed -> %d",
                    layerId, width, height, format, ret);
-        g_swapchains[slot].inUse = false;
         return NULL;
     }
 
@@ -1040,9 +1182,12 @@ static ovrTextureSwapChain* create_swapchain_internal(
         g_unpaired_stereo_slot = slot;
     }
 
+    ovrTextureSwapChain* result = &g_swapchains[slot];
+    pthread_mutex_unlock(&g_swapchain_mutex);
+
     VRAPI_LOGI("Created swapchain slot=%d layerId=%d (%dx%d len=%u layout=%d)",
                slot, layerId, width, height, imgCount, (int)layerParam.layerLayout);
-    return &g_swapchains[slot];
+    return result;
 }
 
 extern ovrTextureSwapChain* vrapi_CreateTextureSwapChain4(const ovrSwapChainCreateInfo* createInfo) {
@@ -1102,7 +1247,12 @@ extern ovrTextureSwapChain* vrapi_CreateAndroidSurfaceSwapChain3(int width, int 
 }
 
 extern void vrapi_DestroyTextureSwapChain(ovrTextureSwapChain* chain) {
-    if (!chain || !chain->inUse) return;
+    if (!chain) return;
+    pthread_mutex_lock(&g_swapchain_mutex);
+    if (!is_valid_swapchain_locked(chain)) {
+        pthread_mutex_unlock(&g_swapchain_mutex);
+        return;
+    }
     int lid = chain->layerId;
     if (g_unpaired_stereo_slot >= 0 && &g_swapchains[g_unpaired_stereo_slot] == chain) {
         g_unpaired_stereo_slot = -1;
@@ -1115,26 +1265,48 @@ extern void vrapi_DestroyTextureSwapChain(ovrTextureSwapChain* chain) {
             Pxr_DestroyLayer(lid);
         }
     }
+    pthread_mutex_unlock(&g_swapchain_mutex);
 }
 
 extern int vrapi_GetTextureSwapChainLength(ovrTextureSwapChain* chain) {
-    if (!chain || !chain->inUse) return 0;
-    return (int)chain->length;
+    if (!chain) return 0;
+    pthread_mutex_lock(&g_swapchain_mutex);
+    int len = is_valid_swapchain_locked(chain) ? (int)chain->length : 0;
+    pthread_mutex_unlock(&g_swapchain_mutex);
+    return len;
 }
 
 extern unsigned int vrapi_GetTextureSwapChainHandle(ovrTextureSwapChain* chain, int index) {
-    if (!chain || !chain->inUse || index < 0) return 0u;
+    if (!chain || index < 0) return 0u;
+    pthread_mutex_lock(&g_swapchain_mutex);
+    if (!is_valid_swapchain_locked(chain)) {
+        pthread_mutex_unlock(&g_swapchain_mutex);
+        return 0u;
+    }
+    int lid = chain->layerId;
+    PxrEyeType eye = chain->eye;
+    pthread_mutex_unlock(&g_swapchain_mutex);
+
     uint64_t image = 0;
-    if (Pxr_GetLayerImage(chain->layerId, chain->eye, index, &image) == 0) {
+    if (Pxr_GetLayerImage(lid, eye, index, &image) == 0) {
         return (unsigned int)image;
     }
     return 0u;
 }
 
 extern VkImage vrapi_GetTextureSwapChainBufferVulkan(ovrTextureSwapChain* chain, int index) {
-    if (!chain || !chain->inUse || index < 0) return VK_NULL_HANDLE;
+    if (!chain || index < 0) return VK_NULL_HANDLE;
+    pthread_mutex_lock(&g_swapchain_mutex);
+    if (!is_valid_swapchain_locked(chain)) {
+        pthread_mutex_unlock(&g_swapchain_mutex);
+        return VK_NULL_HANDLE;
+    }
+    int lid = chain->layerId;
+    PxrEyeType eye = chain->eye;
+    pthread_mutex_unlock(&g_swapchain_mutex);
+
     uint64_t image = 0;
-    if (Pxr_GetLayerImage(chain->layerId, chain->eye, index, &image) == 0) {
+    if (Pxr_GetLayerImage(lid, eye, index, &image) == 0) {
         return (VkImage)(uintptr_t)image;
     }
     return VK_NULL_HANDLE;
@@ -1150,12 +1322,21 @@ extern ovrResult vrapi_GetTextureSwapChainBufferFoveationVulkan(
     if (image) *image = VK_NULL_HANDLE;
     if (imageWidth) *imageWidth = 0;
     if (imageHeight) *imageHeight = 0;
-    if (!chain || !chain->inUse || !image || !imageWidth || !imageHeight) {
+    if (!chain || !image || !imageWidth || !imageHeight) {
         return ovrError_InvalidParameter;
     }
+    pthread_mutex_lock(&g_swapchain_mutex);
+    if (!is_valid_swapchain_locked(chain)) {
+        pthread_mutex_unlock(&g_swapchain_mutex);
+        return ovrError_InvalidParameter;
+    }
+    int lid = chain->layerId;
+    PxrEyeType eye = chain->eye;
+    pthread_mutex_unlock(&g_swapchain_mutex);
+
     uint64_t fovImage = 0;
     uint32_t w = 0, h = 0;
-    if (Pxr_GetLayerFoveationImage(chain->layerId, chain->eye, &fovImage, &w, &h) == 0 && fovImage != 0) {
+    if (Pxr_GetLayerFoveationImage(lid, eye, &fovImage, &w, &h) == 0 && fovImage != 0) {
         *image = (VkImage)(uintptr_t)fovImage;
         *imageWidth = w;
         *imageHeight = h;
@@ -1165,8 +1346,11 @@ extern ovrResult vrapi_GetTextureSwapChainBufferFoveationVulkan(
 }
 
 extern jobject vrapi_GetTextureSwapChainAndroidSurface(ovrTextureSwapChain* chain) {
-    if (!chain || !chain->inUse || !chain->isAndroidSurface) return NULL;
-    return chain->androidSurface;
+    if (!chain) return NULL;
+    pthread_mutex_lock(&g_swapchain_mutex);
+    jobject surf = (is_valid_swapchain_locked(chain) && chain->isAndroidSurface) ? chain->androidSurface : NULL;
+    pthread_mutex_unlock(&g_swapchain_mutex);
+    return surf;
 }
 
 extern ovrResult vrapi_SetTextureSwapChainSamplerState(
@@ -1177,16 +1361,24 @@ extern ovrResult vrapi_SetTextureSwapChainSamplerState(
 }
 
 extern ovrMobile* vrapi_EnterVrMode(const ovrModeParms* parms) {
+    pthread_mutex_lock(&g_frame_mutex);
     if (parms) {
         g_mobile.java = parms->Java;
     }
     int ret = Pxr_BeginXr();
     VRAPI_LOGI("vrapi_EnterVrMode -> %d", ret);
     if (ret != 0 && !Pxr_IsRunning()) {
+        pthread_mutex_unlock(&g_frame_mutex);
         return NULL;
     }
     g_mobile.active = true;
-    g_frame_begun = false;
+    atomic_store_explicit(&g_frame_begun, false, memory_order_release);
+    pthread_mutex_unlock(&g_frame_mutex);
+
+    float rr = 0.0f;
+    if (Pxr_GetDisplayRefreshRate(&rr) == 0 && rr > 0.0f) {
+        atomic_store_explicit(&g_last_display_refresh_rate, rr, memory_order_release);
+    }
     enqueue_event(VRAPI_EVENT_VISIBILITY_GAINED);
     enqueue_event(VRAPI_EVENT_FOCUS_GAINED);
     return &g_mobile;
@@ -1194,14 +1386,16 @@ extern ovrMobile* vrapi_EnterVrMode(const ovrModeParms* parms) {
 
 extern void vrapi_LeaveVrMode(ovrMobile* ovr) {
     VRAPI_LOGI("vrapi_LeaveVrMode");
+    pthread_mutex_lock(&g_frame_mutex);
     if (ovr && ovr->active) {
-        if (g_frame_begun) {
+        if (atomic_load_explicit(&g_frame_begun, memory_order_acquire)) {
             Pxr_EndFrame();
-            g_frame_begun = false;
+            atomic_store_explicit(&g_frame_begun, false, memory_order_release);
         }
         Pxr_EndXr();
         ovr->active = false;
     }
+    pthread_mutex_unlock(&g_frame_mutex);
     enqueue_event(VRAPI_EVENT_FOCUS_LOST);
     enqueue_event(VRAPI_EVENT_VISIBILITY_LOST);
 }
@@ -1209,19 +1403,24 @@ extern void vrapi_LeaveVrMode(ovrMobile* ovr) {
 extern ovrResult vrapi_WaitFrame(ovrMobile* ovr, uint64_t frameIndex) {
     (void)ovr;
     (void)frameIndex;
-    Pxr_GetPredictedDisplayTime(&g_predicted_display_time_ms);
+    double ms = 0.0;
+    if (Pxr_GetPredictedDisplayTime(&ms) == 0 && ms > 0.0) {
+        atomic_store_explicit(&g_predicted_display_time_ms, ms, memory_order_release);
+    }
     return ovrSuccess;
 }
 
 extern ovrResult vrapi_BeginFrame(ovrMobile* ovr, uint64_t frameIndex) {
     (void)ovr;
     (void)frameIndex;
-    if (!g_frame_begun) {
+    pthread_mutex_lock(&g_frame_mutex);
+    if (!atomic_load_explicit(&g_frame_begun, memory_order_acquire)) {
         int ret = Pxr_BeginFrame();
         if (ret == 0) {
-            g_frame_begun = true;
+            atomic_store_explicit(&g_frame_begun, true, memory_order_release);
         }
     }
+    pthread_mutex_unlock(&g_frame_mutex);
     return ovrSuccess;
 }
 
@@ -1231,12 +1430,15 @@ extern ovrResult vrapi_SubmitFrame2(ovrMobile* ovr, const ovrSubmitFrameDescript
         return ovrError_InvalidParameter;
     }
 
-    if (!g_frame_begun) {
+    pthread_mutex_lock(&g_frame_mutex);
+    if (!atomic_load_explicit(&g_frame_begun, memory_order_acquire)) {
         Pxr_BeginFrame();
-        g_frame_begun = true;
+        atomic_store_explicit(&g_frame_begun, true, memory_order_release);
     }
 
     int last_ret = 0;
+    static _Atomic uint32_t s_unpaired_warn_count = 0;
+    static _Atomic uint32_t s_null_sc_warn_count = 0;
     for (uint32_t i = 0; i < frameDescription->LayerCount; ++i) {
         const ovrLayerHeader2* hdr = frameDescription->Layers ? frameDescription->Layers[i] : NULL;
         if (!hdr) continue;
@@ -1244,22 +1446,61 @@ extern ovrResult vrapi_SubmitFrame2(ovrMobile* ovr, const ovrSubmitFrameDescript
         if (hdr->Type == VRAPI_LAYER_TYPE_PROJECTION2) {
             const ovrLayerProjection2* proj = (const ovrLayerProjection2*)hdr;
             const ovrTextureSwapChain* sc0 = proj->Textures[0].ColorSwapChain;
-            int layerId = (sc0 && sc0->inUse) ? sc0->layerId : 0;
-            int imageIndex = proj->Textures[0].SwapChainIndex;
-            int nextIdx = 0;
-            if (Pxr_GetLayerNextImageIndex(layerId, &nextIdx) == 0 && imageIndex < 0) {
-                imageIndex = nextIdx;
+            const ovrTextureSwapChain* sc1 = proj->Textures[1].ColorSwapChain;
+
+            int layerId = -1;
+            int imageIndex = 0;
+            bool has_valid_layer = false;
+            bool warn_unpaired = false;
+            int sc0_id = -1;
+            int sc1_id = -1;
+
+            pthread_mutex_lock(&g_swapchain_mutex);
+            const bool sc0_valid = is_valid_swapchain_locked(sc0);
+            const bool sc1_valid = is_valid_swapchain_locked(sc1);
+            if (sc0_valid) {
+                layerId = sc0->layerId;
+                imageIndex = proj->Textures[0].SwapChainIndex;
+                has_valid_layer = true;
+                if (sc1_valid && sc1->layerId != sc0->layerId) {
+                    warn_unpaired = true;
+                    sc0_id = sc0->layerId;
+                    sc1_id = sc1->layerId;
+                }
+            } else if (sc1_valid) {
+                layerId = sc1->layerId;
+                imageIndex = proj->Textures[1].SwapChainIndex;
+                has_valid_layer = true;
+            }
+            pthread_mutex_unlock(&g_swapchain_mutex);
+
+            if (!has_valid_layer) {
+                if (atomic_fetch_add_explicit(&s_null_sc_warn_count, 1, memory_order_relaxed) < 5) {
+                    VRAPI_LOGW("SubmitFrame2: skipping projection layer %u with null/invalid swapchain", i);
+                }
+                continue;
+            }
+            if (warn_unpaired && atomic_fetch_add_explicit(&s_unpaired_warn_count, 1, memory_order_relaxed) < 5) {
+                VRAPI_LOGW("SubmitFrame2: right-eye swapchain layerId=%d differs from left layerId=%d",
+                           sc1_id, sc0_id);
+            }
+
+            if (imageIndex < 0) {
+                int nextIdx = 0;
+                if (Pxr_GetLayerNextImageIndex(layerId, &nextIdx) == 0) {
+                    imageIndex = nextIdx;
+                }
             }
 
             PxrLayerProjection pxrProj;
             memset(&pxrProj, 0, sizeof(pxrProj));
             pxrProj.header.layerId = layerId;
             pxrProj.header.layerFlags = PXR_LAYER_FLAG_USE_EXTERNAL_HEAD_POSE | PXR_LAYER_FLAG_USE_EXTERNAL_IMAGE_INDEX;
-            pxrProj.header.colorScale[0] = (hdr->ColorScale.x > 0.0f) ? hdr->ColorScale.x : 1.0f;
-            pxrProj.header.colorScale[1] = (hdr->ColorScale.y > 0.0f) ? hdr->ColorScale.y : 1.0f;
-            pxrProj.header.colorScale[2] = (hdr->ColorScale.z > 0.0f) ? hdr->ColorScale.z : 1.0f;
-            pxrProj.header.colorScale[3] = (hdr->ColorScale.w > 0.0f) ? hdr->ColorScale.w : 1.0f;
-            pxrProj.header.sensorFrameIndex = g_last_sensor_frame_index;
+            pxrProj.header.colorScale[0] = (isfinite(hdr->ColorScale.x) && hdr->ColorScale.x >= 0.0f) ? hdr->ColorScale.x : 1.0f;
+            pxrProj.header.colorScale[1] = (isfinite(hdr->ColorScale.y) && hdr->ColorScale.y >= 0.0f) ? hdr->ColorScale.y : 1.0f;
+            pxrProj.header.colorScale[2] = (isfinite(hdr->ColorScale.z) && hdr->ColorScale.z >= 0.0f) ? hdr->ColorScale.z : 1.0f;
+            pxrProj.header.colorScale[3] = (isfinite(hdr->ColorScale.w) && hdr->ColorScale.w >= 0.0f) ? hdr->ColorScale.w : 1.0f;
+            pxrProj.header.sensorFrameIndex = atomic_load_explicit(&g_last_sensor_frame_index, memory_order_relaxed);
             pxrProj.header.imageIndex = (imageIndex >= 0) ? imageIndex : 0;
 
             float qw = proj->HeadPose.Pose.Orientation.w;
@@ -1282,7 +1523,8 @@ extern ovrResult vrapi_SubmitFrame2(ovrMobile* ovr, const ovrSubmitFrameDescript
     }
 
     Pxr_EndFrame();
-    g_frame_begun = false;
+    atomic_store_explicit(&g_frame_begun, false, memory_order_release);
+    pthread_mutex_unlock(&g_frame_mutex);
     return (last_ret == 0) ? ovrSuccess : ovrError_InvalidParameter;
 }
 
@@ -1295,17 +1537,55 @@ extern double vrapi_GetPredictedDisplayTime(ovrMobile* ovr, long long frameIndex
     (void)frameIndex;
     double ms = 0.0;
     if (Pxr_GetPredictedDisplayTime(&ms) == 0 && ms > 0.0) {
-        g_predicted_display_time_ms = ms;
+        atomic_store_explicit(&g_predicted_display_time_ms, ms, memory_order_release);
+    } else {
+        ms = atomic_load_explicit(&g_predicted_display_time_ms, memory_order_acquire);
     }
-    return now_seconds() + (g_predicted_display_time_ms * 1e-3);
+    return now_seconds() + (ms * 1e-3);
+}
+
+static double compute_predict_ms(double absTimeInSeconds, double nowSec) {
+    if (!isfinite(absTimeInSeconds) || absTimeInSeconds <= 0.0) return 0.0;
+    double predictMs = (absTimeInSeconds - nowSec) * 1000.0;
+    if (predictMs < 0.0) return 0.0;
+    if (predictMs > 100.0) return 100.0;
+    return predictMs;
+}
+
+static void fill_rigid_body_from_pxr_sensor(ovrRigidBodyPosef* dst, const PxrSensorState* s,
+                                            double timeInSeconds, double predictMs) {
+    dst->Pose.Orientation.x = s->pose.orientation.x;
+    dst->Pose.Orientation.y = s->pose.orientation.y;
+    dst->Pose.Orientation.z = s->pose.orientation.z;
+    dst->Pose.Orientation.w =
+        (s->pose.orientation.x == 0.0f && s->pose.orientation.y == 0.0f &&
+         s->pose.orientation.z == 0.0f && s->pose.orientation.w == 0.0f)
+            ? 1.0f
+            : s->pose.orientation.w;
+    dst->Pose.Position.x = s->pose.position.x;
+    dst->Pose.Position.y = s->pose.position.y;
+    dst->Pose.Position.z = s->pose.position.z;
+
+    dst->AngularVelocity.x = s->angularVelocity.x;
+    dst->AngularVelocity.y = s->angularVelocity.y;
+    dst->AngularVelocity.z = s->angularVelocity.z;
+    dst->LinearVelocity.x = s->linearVelocity.x;
+    dst->LinearVelocity.y = s->linearVelocity.y;
+    dst->LinearVelocity.z = s->linearVelocity.z;
+    dst->AngularAcceleration.x = s->angularAcceleration.x;
+    dst->AngularAcceleration.y = s->angularAcceleration.y;
+    dst->AngularAcceleration.z = s->angularAcceleration.z;
+    dst->LinearAcceleration.x = s->linearAcceleration.x;
+    dst->LinearAcceleration.y = s->linearAcceleration.y;
+    dst->LinearAcceleration.z = s->linearAcceleration.z;
+    dst->TimeInSeconds = timeInSeconds;
+    dst->PredictionInSeconds = predictMs * 1e-3;
 }
 
 extern ovrTracking2 vrapi_GetPredictedTracking2(ovrMobile* ovr, double absTimeInSeconds) {
     (void)ovr;
     double nowSec = now_seconds();
-    double predictMs = (absTimeInSeconds > nowSec) ? ((absTimeInSeconds - nowSec) * 1000.0) : g_predicted_display_time_ms;
-    if (predictMs < 0.0) predictMs = 0.0;
-    if (predictMs > 100.0) predictMs = g_predicted_display_time_ms;
+    double predictMs = compute_predict_ms(absTimeInSeconds, nowSec);
 
     PxrPosef eyePoses[2];
     memset(eyePoses, 0, sizeof(eyePoses));
@@ -1316,11 +1596,11 @@ extern ovrTracking2 vrapi_GetPredictedTracking2(ovrMobile* ovr, double absTimeIn
     memset(&sensorState, 0, sizeof(sensorState));
     sensorState.pose.orientation.w = 1.0f;
 
-    int sensorFrameIndex = g_last_sensor_frame_index;
+    int sensorFrameIndex = atomic_load_explicit(&g_last_sensor_frame_index, memory_order_relaxed);
     int ret = Pxr_GetPredictedMainSensorStateWithEyePose(
         predictMs, &sensorState, &sensorFrameIndex, 2, eyePoses);
     if (ret == 0) {
-        g_last_sensor_frame_index = sensorFrameIndex;
+        atomic_store_explicit(&g_last_sensor_frame_index, sensorFrameIndex, memory_order_relaxed);
     }
 
     ovrTracking2 out;
@@ -1331,32 +1611,9 @@ extern ovrTracking2 vrapi_GetPredictedTracking2(ovrMobile* ovr, double absTimeIn
                  VRAPI_TRACKING_STATUS_POSITION_VALID |
                  VRAPI_TRACKING_STATUS_HMD_CONNECTED;
 
-    out.HeadPose.Pose.Orientation.x = sensorState.pose.orientation.x;
-    out.HeadPose.Pose.Orientation.y = sensorState.pose.orientation.y;
-    out.HeadPose.Pose.Orientation.z = sensorState.pose.orientation.z;
-    out.HeadPose.Pose.Orientation.w =
-        (sensorState.pose.orientation.x == 0.0f && sensorState.pose.orientation.y == 0.0f &&
-         sensorState.pose.orientation.z == 0.0f && sensorState.pose.orientation.w == 0.0f)
-            ? 1.0f
-            : sensorState.pose.orientation.w;
-    out.HeadPose.Pose.Position.x = sensorState.pose.position.x;
-    out.HeadPose.Pose.Position.y = sensorState.pose.position.y;
-    out.HeadPose.Pose.Position.z = sensorState.pose.position.z;
-
-    out.HeadPose.AngularVelocity.x = sensorState.angularVelocity.x;
-    out.HeadPose.AngularVelocity.y = sensorState.angularVelocity.y;
-    out.HeadPose.AngularVelocity.z = sensorState.angularVelocity.z;
-    out.HeadPose.LinearVelocity.x = sensorState.linearVelocity.x;
-    out.HeadPose.LinearVelocity.y = sensorState.linearVelocity.y;
-    out.HeadPose.LinearVelocity.z = sensorState.linearVelocity.z;
-    out.HeadPose.AngularAcceleration.x = sensorState.angularAcceleration.x;
-    out.HeadPose.AngularAcceleration.y = sensorState.angularAcceleration.y;
-    out.HeadPose.AngularAcceleration.z = sensorState.angularAcceleration.z;
-    out.HeadPose.LinearAcceleration.x = sensorState.linearAcceleration.x;
-    out.HeadPose.LinearAcceleration.y = sensorState.linearAcceleration.y;
-    out.HeadPose.LinearAcceleration.z = sensorState.linearAcceleration.z;
-    out.HeadPose.TimeInSeconds = (absTimeInSeconds > 0.0) ? absTimeInSeconds : nowSec;
-    out.HeadPose.PredictionInSeconds = predictMs * 1e-3;
+    fill_rigid_body_from_pxr_sensor(
+        &out.HeadPose, &sensorState,
+        (absTimeInSeconds > 0.0) ? absTimeInSeconds : nowSec, predictMs);
 
     out.Eye[0].ProjectionMatrix = build_eye_projection(PXR_EYE_LEFT);
     out.Eye[1].ProjectionMatrix = build_eye_projection(PXR_EYE_RIGHT);
@@ -1366,11 +1623,30 @@ extern ovrTracking2 vrapi_GetPredictedTracking2(ovrMobile* ovr, double absTimeIn
 }
 
 extern ovrTracking vrapi_GetPredictedTracking(ovrMobile* ovr, double absTimeInSeconds) {
-    ovrTracking2 t2 = vrapi_GetPredictedTracking2(ovr, absTimeInSeconds);
+    (void)ovr;
+    double nowSec = now_seconds();
+    double predictMs = compute_predict_ms(absTimeInSeconds, nowSec);
+
+    PxrSensorState sensorState;
+    memset(&sensorState, 0, sizeof(sensorState));
+    sensorState.pose.orientation.w = 1.0f;
+
+    int sensorFrameIndex = atomic_load_explicit(&g_last_sensor_frame_index, memory_order_relaxed);
+    int ret = Pxr_GetPredictedMainSensorState(predictMs, &sensorState, &sensorFrameIndex);
+    if (ret == 0) {
+        atomic_store_explicit(&g_last_sensor_frame_index, sensorFrameIndex, memory_order_relaxed);
+    }
+
     ovrTracking t;
     memset(&t, 0, sizeof(t));
-    t.Status = t2.Status;
-    t.HeadPose = t2.HeadPose;
+    t.Status = VRAPI_TRACKING_STATUS_ORIENTATION_TRACKED |
+               VRAPI_TRACKING_STATUS_POSITION_TRACKED |
+               VRAPI_TRACKING_STATUS_ORIENTATION_VALID |
+               VRAPI_TRACKING_STATUS_POSITION_VALID |
+               VRAPI_TRACKING_STATUS_HMD_CONNECTED;
+    fill_rigid_body_from_pxr_sensor(
+        &t.HeadPose, &sensorState,
+        (absTimeInSeconds > 0.0) ? absTimeInSeconds : nowSec, predictMs);
     return t;
 }
 
@@ -1464,15 +1740,20 @@ extern ovrResult vrapi_GetCurrentInputState(
     out->Header.ControllerType = ovrControllerType_TrackedRemote;
     out->Header.TimeInSeconds = now_seconds();
 
-    out->IndexTrigger = normalize_trigger_axis(pxrState.triggerValue);
-    out->GripTrigger = normalize_trigger_axis(pxrState.gripValue || pxrState.sideValue
-        ? (pxrState.gripValue > 0.0f ? pxrState.gripValue : (float)pxrState.sideValue)
-        : 0.0f);
-    out->Joystick.x = normalize_stick_axis(pxrState.Joystick.x);
-    out->Joystick.y = normalize_stick_axis(pxrState.Joystick.y);
+    const int handIdx = (deviceID == OVR_DEVICE_ID_LEFT_HAND) ? 0 : 1;
+    if (pxrState.Joystick.x > 1.5f || pxrState.Joystick.y > 1.5f) {
+        atomic_store_explicit(&g_stick_mode_255[handIdx], true, memory_order_relaxed);
+    }
+
+    out->IndexTrigger = normalize_trigger_axis(pxrState.triggerValue, &g_trigger_mode_255[handIdx]);
+    out->GripTrigger = (pxrState.gripValue > 0.0f)
+        ? normalize_trigger_axis(pxrState.gripValue, &g_grip_mode_255[handIdx])
+        : (pxrState.sideValue != 0 ? 1.0f : 0.0f);
+    out->Joystick.x = normalize_stick_axis(pxrState.Joystick.x, &g_stick_mode_255[handIdx]);
+    out->Joystick.y = normalize_stick_axis(pxrState.Joystick.y, &g_stick_mode_255[handIdx]);
     out->JoystickNoDeadZone = out->Joystick;
     out->BatteryPercentRemaining = (uint8_t)clampf_range((float)(pxrState.batteryValue * 20), 20.0f, 100.0f);
-    out->RecenterCount = (uint8_t)(g_recenter_count & 0xFFu);
+    out->RecenterCount = (uint8_t)(atomic_load_explicit(&g_recenter_count, memory_order_relaxed) & 0xFFu);
 
     const bool isLeft = (deviceID == OVR_DEVICE_ID_LEFT_HAND);
     uint32_t buttons = 0;
@@ -1523,9 +1804,7 @@ extern ovrResult vrapi_GetInputTrackingState(
         : PXR_CONTROLLER_RIGHT;
 
     double nowSec = now_seconds();
-    double predictMs = (absTimeInSeconds > nowSec) ? ((absTimeInSeconds - nowSec) * 1000.0) : g_predicted_display_time_ms;
-    if (predictMs < 0.0) predictMs = 0.0;
-    if (predictMs > 100.0) predictMs = g_predicted_display_time_ms;
+    double predictMs = compute_predict_ms(absTimeInSeconds, nowSec);
 
     PxrControllerTracking ctrl;
     memset(&ctrl, 0, sizeof(ctrl));
@@ -1760,13 +2039,13 @@ extern bool vrapi_GetPropertyInt(const ovrJava* java, const ovrProperty propType
     if (!intVal) return false;
     switch (propType) {
         case VRAPI_FOVEATION_LEVEL:
-            *intVal = g_foveation_level;
+            *intVal = atomic_load_explicit(&g_foveation_level, memory_order_relaxed);
             return true;
         case VRAPI_DYNAMIC_FOVEATION_ENABLED:
-            *intVal = g_dynamic_foveation;
+            *intVal = atomic_load_explicit(&g_dynamic_foveation, memory_order_relaxed);
             return true;
         case VRAPI_EAT_NATIVE_GAMEPAD_EVENTS:
-            *intVal = g_eat_gamepad_events;
+            *intVal = atomic_load_explicit(&g_eat_gamepad_events, memory_order_relaxed);
             return true;
         case VRAPI_ACTIVE_INPUT_DEVICE_ID: {
             uint32_t mainHand = PXR_CONTROLLER_RIGHT;
@@ -1790,7 +2069,7 @@ extern void vrapi_SetPropertyInt(const ovrJava* java, const ovrProperty propType
     (void)java;
     switch (propType) {
         case VRAPI_FOVEATION_LEVEL: {
-            g_foveation_level = intVal;
+            atomic_store_explicit(&g_foveation_level, intVal, memory_order_relaxed);
             PxrFoveationLevel lvl = PXR_FOVEATION_LEVEL_NONE;
             if (intVal == 1) lvl = PXR_FOVEATION_LEVEL_LOW;
             else if (intVal == 2) lvl = PXR_FOVEATION_LEVEL_MID;
@@ -1800,10 +2079,10 @@ extern void vrapi_SetPropertyInt(const ovrJava* java, const ovrProperty propType
             break;
         }
         case VRAPI_DYNAMIC_FOVEATION_ENABLED:
-            g_dynamic_foveation = intVal;
+            atomic_store_explicit(&g_dynamic_foveation, intVal, memory_order_relaxed);
             break;
         case VRAPI_EAT_NATIVE_GAMEPAD_EVENTS:
-            g_eat_gamepad_events = intVal;
+            atomic_store_explicit(&g_eat_gamepad_events, intVal, memory_order_relaxed);
             break;
         default:
             break;
@@ -1812,6 +2091,31 @@ extern void vrapi_SetPropertyInt(const ovrJava* java, const ovrProperty propType
 
 extern void vrapi_SetPropertyFloat(const ovrJava* java, const ovrProperty propType, const float floatVal) {
     (void)java; (void)propType; (void)floatVal;
+}
+
+static int query_supported_refresh_rates(float* values, int maxCount) {
+    uint32_t count = 0;
+    float* rates = NULL;
+    if (Pxr_GetDisplayRefreshRatesAvailable(&count, &rates) == 0 && count > 0 && rates != NULL) {
+        int total = (int)count;
+        if (values) {
+            int copy_n = (maxCount < total) ? maxCount : total;
+            for (int i = 0; i < copy_n; ++i) {
+                values[i] = rates[i];
+            }
+            return copy_n;
+        }
+        return total;
+    }
+    const float fallback[2] = {72.0f, 90.0f};
+    if (values) {
+        int copy_n = (maxCount < 2) ? maxCount : 2;
+        for (int i = 0; i < copy_n; ++i) {
+            values[i] = fallback[i];
+        }
+        return copy_n;
+    }
+    return 2;
 }
 
 extern int vrapi_GetSystemPropertyInt(const ovrJava* java, const ovrSystemProperty propType) {
@@ -1849,7 +2153,7 @@ extern int vrapi_GetSystemPropertyInt(const ovrJava* java, const ovrSystemProper
         case VRAPI_SYS_PROP_HAS_POSITION_TRACKING:
             return 1;
         case VRAPI_SYS_PROP_NUM_SUPPORTED_DISPLAY_REFRESH_RATES:
-            return 2;
+            return query_supported_refresh_rates(NULL, 0);
         case VRAPI_SYS_PROP_NUM_SUPPORTED_SWAPCHAIN_FORMATS:
             return 4;
         case VRAPI_SYS_PROP_FOVEATION_AVAILABLE:
@@ -1880,10 +2184,9 @@ extern int vrapi_GetSystemPropertyFloatArray(
     float* values,
     int numArrayValues) {
     (void)java;
+    if (numArrayValues < 0) return 0;
     if (propType == VRAPI_SYS_PROP_SUPPORTED_DISPLAY_REFRESH_RATES) {
-        if (values && numArrayValues >= 1) values[0] = 72.0f;
-        if (values && numArrayValues >= 2) values[1] = 90.0f;
-        return (numArrayValues < 2 && values) ? numArrayValues : 2;
+        return query_supported_refresh_rates(values, numArrayValues);
     }
     return 0;
 }
@@ -1894,14 +2197,15 @@ extern int vrapi_GetSystemPropertyInt64Array(
     int64_t* values,
     int numArrayValues) {
     (void)java;
+    if (numArrayValues < 0) return 0;
     if (propType == VRAPI_SYS_PROP_SUPPORTED_SWAPCHAIN_FORMATS) {
         const int64_t glFmts[4] = {0x8058, 0x8C43, 0x881A, 0x88F0};
         const int64_t vkFmts[4] = {37, 43, 44, 50};
-        const int64_t* src = g_is_vulkan ? vkFmts : glFmts;
-        int n = (numArrayValues < 4 && values) ? numArrayValues : 4;
-        if (values && n > 0) {
-            for (int i = 0; i < n; ++i) values[i] = src[i];
-        }
+        const bool is_vk = atomic_load_explicit(&g_is_vulkan, memory_order_acquire);
+        const int64_t* src = is_vk ? vkFmts : glFmts;
+        if (!values) return 4;
+        int n = (numArrayValues < 4) ? numArrayValues : 4;
+        for (int i = 0; i < n; ++i) values[i] = src[i];
         return n;
     }
     return 0;
@@ -1924,7 +2228,7 @@ extern int vrapi_GetSystemStatusInt(const ovrJava* java, const ovrSystemStatus s
             return vrapi_GetSystemPropertyInt(java, VRAPI_SYS_PROP_DISPLAY_REFRESH_RATE);
         case VRAPI_SYS_STATUS_RECENTER_COUNT:
         case VRAPI_SYS_STATUS_USER_RECENTER_COUNT:
-            return (int)g_recenter_count;
+            return (int)atomic_load_explicit(&g_recenter_count, memory_order_relaxed);
         case VRAPI_SYS_STATUS_FRONT_BUFFER_SRGB:
             return 1;
         default:
@@ -1947,7 +2251,7 @@ extern float vrapi_GetSystemStatusFloat(const ovrJava* java, const ovrSystemStat
 
 extern ovrTrackingSpace vrapi_GetTrackingSpace(ovrMobile* ovr) {
     (void)ovr;
-    return g_tracking_space;
+    return (ovrTrackingSpace)atomic_load_explicit(&g_tracking_space, memory_order_relaxed);
 }
 
 extern ovrResult vrapi_SetTrackingSpace(ovrMobile* ovr, ovrTrackingSpace whichSpace) {
@@ -1971,7 +2275,7 @@ extern ovrResult vrapi_SetTrackingSpace(ovrMobile* ovr, ovrTrackingSpace whichSp
     }
     int ret = Pxr_SetTrackingOrigin(pico_mode);
     if (ret == 0) {
-        g_tracking_space = whichSpace;
+        atomic_store_explicit(&g_tracking_space, (int)whichSpace, memory_order_relaxed);
         return ovrSuccess;
     }
     return ovrError_InvalidParameter;
@@ -1990,50 +2294,85 @@ extern const char* vrapi_GetVersionString(void) {
 extern ovrResult vrapi_PollEvent(ovrEventHeader* event) {
     if (!event) return ovrError_InvalidParameter;
 
-    if (g_event_head != g_event_tail) {
-        event->EventType = g_event_queue[g_event_head];
-        g_event_head = (g_event_head + 1) % MAX_PENDING_EVENTS;
+    ovrEventType queued = VRAPI_EVENT_NONE;
+    if (dequeue_event(&queued)) {
+        event->EventType = queued;
         return ovrSuccess;
     }
 
-    int count = 0;
-    PxrEventDataBuffer* pxrEvents = NULL;
-    if (Pxr_PollEvent(1, &count, &pxrEvents) && count > 0 && pxrEvents != NULL) {
+    pthread_mutex_lock(&g_poll_mutex);
+    for (int iter = 0; iter < 8; ++iter) {
+        int count = 0;
+        PxrEventDataBuffer* pxrEvents = NULL;
+        if (!Pxr_PollEvent(1, &count, &pxrEvents) || count <= 0 || pxrEvents == NULL) {
+            break;
+        }
+        if (pxrEvents->type == PXR_TYPE_EVENT_FRUSTUM_STATE_CHANGED) {
+            invalidate_projection_cache();
+            continue;
+        }
         if (pxrEvents->type == PXR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
             const PxrEventDataSessionStateChanged* sc = (const PxrEventDataSessionStateChanged*)pxrEvents;
             if (sc->state == PXR_SESSION_STATE_FOCUSED) {
+                pthread_mutex_unlock(&g_poll_mutex);
                 event->EventType = VRAPI_EVENT_FOCUS_GAINED;
                 return ovrSuccess;
             } else if (sc->state == PXR_SESSION_STATE_VISIBLE) {
+                pthread_mutex_unlock(&g_poll_mutex);
                 event->EventType = VRAPI_EVENT_VISIBILITY_GAINED;
                 return ovrSuccess;
             } else if (sc->state == PXR_SESSION_STATE_STOPPING) {
+                pthread_mutex_unlock(&g_poll_mutex);
                 event->EventType = VRAPI_EVENT_FOCUS_LOST;
+                return ovrSuccess;
+            } else if (sc->state == PXR_SESSION_STATE_SYNCHRONIZED ||
+                       sc->state == PXR_SESSION_STATE_IDLE ||
+                       sc->state == PXR_SESSION_STATE_LOSS_PENDING) {
+                pthread_mutex_unlock(&g_poll_mutex);
+                event->EventType = VRAPI_EVENT_VISIBILITY_LOST;
                 return ovrSuccess;
             }
         } else if (pxrEvents->type == PXR_TYPE_EVENT_DATA_REFRESH_RATE_CHANGED) {
             const PxrEventDataRefreshRateChanged* rc = (const PxrEventDataRefreshRateChanged*)pxrEvents;
             ovrEventDisplayRefreshRateChange* out = (ovrEventDisplayRefreshRateChange*)event;
+            float prevRate = atomic_load_explicit(&g_last_display_refresh_rate, memory_order_acquire);
+            if (prevRate <= 0.0f || fabsf(prevRate - rc->refrashRate) < 0.01f) {
+                prevRate = (fabsf(rc->refrashRate - 72.0f) > 0.5f) ? 72.0f : 90.0f;
+            }
+            atomic_store_explicit(&g_last_display_refresh_rate, rc->refrashRate, memory_order_release);
+            pthread_mutex_unlock(&g_poll_mutex);
             out->EventHeader.EventType = VRAPI_EVENT_DISPLAY_REFRESH_RATE_CHANGE;
-            out->fromDisplayRefreshRate = rc->refrashRate;
+            out->fromDisplayRefreshRate = prevRate;
             out->toDisplayRefreshRate = rc->refrashRate;
             return ovrSuccess;
         }
     }
+    pthread_mutex_unlock(&g_poll_mutex);
 
     event->EventType = VRAPI_EVENT_NONE;
     return ovrSuccess_EventUnavailable;
 }
 
+static int map_vrapi_clock_level(int32_t level) {
+    if (level <= 0) return PXR_PERF_SETTINGS_LEVEL_POWER_SAVINGS;
+    if (level == 1) return PXR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW;
+    if (level == 2) return PXR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH;
+    return PXR_PERF_SETTINGS_LEVEL_BOOST;
+}
+
 extern ovrResult vrapi_SetClockLevels(ovrMobile* ovr, const int32_t cpuLevel, const int32_t gpuLevel) {
     (void)ovr;
-    int a = Pxr_SetPerformanceLevels(PXR_PERF_SETTINGS_CPU, cpuLevel);
-    int b = Pxr_SetPerformanceLevels(PXR_PERF_SETTINGS_GPU, gpuLevel);
-    return (a == 0 && b == 0) ? ovrSuccess : ovrSuccess;
+    int a = Pxr_SetPerformanceLevels(PXR_PERF_SETTINGS_CPU, map_vrapi_clock_level(cpuLevel));
+    int b = Pxr_SetPerformanceLevels(PXR_PERF_SETTINGS_GPU, map_vrapi_clock_level(gpuLevel));
+    return (a == 0 && b == 0) ? ovrSuccess : ovrError_InvalidParameter;
 }
 
 extern ovrResult vrapi_SetDisplayRefreshRate(ovrMobile* ovr, const float refreshRate) {
     (void)ovr;
+    float current = 0.0f;
+    if (Pxr_GetDisplayRefreshRate(&current) == 0 && current > 0.0f) {
+        atomic_store_explicit(&g_last_display_refresh_rate, current, memory_order_release);
+    }
     int ret = Pxr_SetDisplayRefreshRate(refreshRate);
     return (ret == 0) ? ovrSuccess : ovrError_InvalidParameter;
 }

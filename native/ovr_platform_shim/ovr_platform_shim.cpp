@@ -4,6 +4,9 @@
 
 #include "logger.hpp"
 
+#include <cstring>
+#include <memory>
+
 using namespace pqb::ovr_platform;
 using namespace pqb::ovr_platform::internal;
 
@@ -67,11 +70,9 @@ void set_package_context(const std::string& package_name, const std::string& app
 }
 
 void* get_verified_proc(const char* symbol_name, void* original_proc) {
-    if (!symbol_name) return original_proc;
-    {
-        std::lock_guard<std::mutex> lock(g_orig_mutex);
-        g_orig_procs[symbol_name] = original_proc;
-    }
+    if (!symbol_name || !original_proc) return original_proc;
+    if (std::strncmp(symbol_name, "ovr_Entitlement_", 16) == 0) return original_proc;
+
     struct Entry { const char* name; void* replacement; };
     static const Entry kEntries[] = {
         {"ovr_CloudStorage_Save", reinterpret_cast<void*>(&ovr_CloudStorage_Save)},
@@ -122,9 +123,18 @@ void* get_verified_proc(const char* symbol_name, void* original_proc) {
         {"ovr_Error_GetCode", reinterpret_cast<void*>(&ovr_Error_GetCode)},
         {"ovr_Error_GetHttpCode", reinterpret_cast<void*>(&ovr_Error_GetHttpCode)},
     };
-    if (std::strncmp(symbol_name, "ovr_Entitlement_", 16) == 0) return original_proc;
     for (const Entry& entry : kEntries) {
-        if (std::strcmp(symbol_name, entry.name) == 0) return entry.replacement;
+        if (std::strcmp(symbol_name, entry.name) == 0) {
+            if (original_proc != entry.replacement) {
+                std::lock_guard<std::mutex> lock(g_orig_mutex);
+                g_orig_procs[entry.name] = original_proc;
+                if (std::strcmp(entry.name, "ovr_PopMessage") == 0) {
+                    g_orig_pop_message.store(reinterpret_cast<void* (*)()>(original_proc),
+                                             std::memory_order_release);
+                }
+            }
+            return entry.replacement;
+        }
     }
     return original_proc;
 }
@@ -135,43 +145,40 @@ extern "C" {
 
 uint64_t ovr_CloudStorage_Save(const char* bucket, const char* key, const void* data,
                               unsigned int data_size, long long counter, const char* extra_data) {
-    const std::string safe_bucket = safe_key(bucket, "default");
-    const std::string safe_name = safe_key(key, "default");
+    const std::string orig_bucket = (bucket && bucket[0] != '\0') ? bucket : "default";
+    const std::string orig_key = (key && key[0] != '\0') ? key : "default";
     OvrMessage* message = new_message(kMessageCloudStorageSave);
     const std::string root = store_root();
     const std::string payload(data ? static_cast<const char*>(data) : "", data ? data_size : 0);
     const bool stored = !root.empty() && store_value(
-        root, kCloudCategory, metadata_key(safe_bucket, safe_name),
-        encode_blob(counter, extra_data ? extra_data : "", payload));
+        root, kCloudCategory, metadata_key(orig_bucket, orig_key),
+        encode_blob(orig_bucket, orig_key, counter, extra_data ? extra_data : "", payload));
     if (stored) {
-        finish_update(message, safe_bucket, safe_name, CloudStorageUpdateStatus::Ok);
+        finish_update(message, orig_bucket, orig_key, CloudStorageUpdateStatus::Ok);
     } else {
         message->has_error = true;
         message->error.code = 100;
         message->error.message = "Local offline store unavailable";
-        finish_update(message, safe_bucket, safe_name, CloudStorageUpdateStatus::Unknown);
+        finish_update(message, orig_bucket, orig_key, CloudStorageUpdateStatus::Unknown);
     }
     enqueue(message);
     return message->request_id;
 }
 
 uint64_t ovr_CloudStorage_Load(const char* bucket, const char* key) {
-    const std::string safe_bucket = safe_key(bucket, "default");
-    const std::string safe_name = safe_key(key, "default");
+    const std::string orig_bucket = (bucket && bucket[0] != '\0') ? bucket : "default";
+    const std::string orig_key = (key && key[0] != '\0') ? key : "default";
     OvrMessage* message = new_message(kMessageCloudStorageLoad);
     std::string blob;
     const std::string root = store_root();
-    CloudStorageMetadata meta;
-    CloudStorageData data;
-    if (!root.empty() && load_value(root, kCloudCategory, metadata_key(safe_bucket, safe_name), blob) &&
-        decode_blob(blob, meta, data)) {
-        data.bucket = safe_bucket;
-        data.key = safe_name;
-        meta.bucket = safe_bucket;
-        meta.key = safe_name;
-        meta.version_handle = safe_bucket + "/" + safe_name;
-        message->cloud_data = data;
-        message->cloud_metadata = meta;
+    auto& load_payload = ensure_payload<CloudStorageLoadPayload>(message);
+    if (!root.empty() && load_value(root, kCloudCategory, metadata_key(orig_bucket, orig_key), blob) &&
+        decode_blob(blob, load_payload.meta, load_payload.data)) {
+        if (load_payload.meta.bucket.empty()) load_payload.meta.bucket = orig_bucket;
+        if (load_payload.meta.key.empty()) load_payload.meta.key = orig_key;
+        load_payload.data.bucket = load_payload.meta.bucket;
+        load_payload.data.key = load_payload.meta.key;
+        load_payload.meta.version_handle = load_payload.meta.bucket + "/" + load_payload.meta.key;
     } else {
         message->has_error = true;
         message->error.code = 100;
@@ -182,19 +189,28 @@ uint64_t ovr_CloudStorage_Load(const char* bucket, const char* key) {
 }
 
 uint64_t ovr_CloudStorage_LoadMetadata(const char* bucket, const char* key) {
-    const std::string safe_bucket = safe_key(bucket, "default");
-    const std::string safe_name = safe_key(key, "default");
+    const std::string orig_bucket = (bucket && bucket[0] != '\0') ? bucket : "default";
+    const std::string orig_key = (key && key[0] != '\0') ? key : "default";
     OvrMessage* message = new_message(kMessageCloudStorageLoadMetadata);
-    std::string blob;
     const std::string root = store_root();
-    CloudStorageMetadata meta;
-    CloudStorageData data;
-    if (!root.empty() && load_value(root, kCloudCategory, metadata_key(safe_bucket, safe_name), blob) &&
-        decode_blob(blob, meta, data)) {
-        meta.bucket = safe_bucket;
-        meta.key = safe_name;
-        meta.version_handle = safe_bucket + "/" + safe_name;
-        message->cloud_metadata = meta;
+    const std::string store_key = metadata_key(orig_bucket, orig_key);
+    auto& meta = ensure_payload<CloudStorageMetadata>(message);
+    std::string prefix;
+    uint64_t total_size = 0;
+    size_t data_offset = 0;
+    uint32_t needed_bytes = 0;
+    bool loaded = false;
+    if (!root.empty() && load_value_prefix(root, kCloudCategory, store_key, 4096u, prefix, total_size)) {
+        loaded = decode_blob_header(prefix, total_size, meta, data_offset, &needed_bytes);
+        if (!loaded && needed_bytes > 4096u &&
+            load_value_prefix(root, kCloudCategory, store_key, needed_bytes, prefix, total_size)) {
+            loaded = decode_blob_header(prefix, total_size, meta, data_offset);
+        }
+    }
+    if (loaded) {
+        if (meta.bucket.empty()) meta.bucket = orig_bucket;
+        if (meta.key.empty()) meta.key = orig_key;
+        meta.version_handle = meta.bucket + "/" + meta.key;
     } else {
         message->has_error = true;
         message->error.code = 100;
@@ -205,20 +221,24 @@ uint64_t ovr_CloudStorage_LoadMetadata(const char* bucket, const char* key) {
 }
 
 uint64_t ovr_CloudStorage_LoadBucketMetadata(const char* bucket) {
-    const std::string safe_bucket = safe_key(bucket, "default");
+    const std::string orig_bucket = (bucket && bucket[0] != '\0') ? bucket : "default";
     OvrMessage* message = new_message(kMessageCloudStorageLoadBucketMetadata);
+    auto& array = ensure_payload<CloudStorageMetadataArray>(message);
     const std::string root = store_root();
     for (const std::string& stored : list_keys(root, kCloudCategory)) {
-        const size_t sep = stored.find("__");
-        if (sep == std::string::npos || stored.substr(0, sep) != safe_bucket) continue;
-        std::string blob;
+        std::string prefix;
+        uint64_t total_size = 0;
         CloudStorageMetadata meta;
-        CloudStorageData data;
-        if (load_value(root, kCloudCategory, stored, blob) && decode_blob(blob, meta, data)) {
-            meta.bucket = safe_bucket;
-            meta.key = stored.substr(sep + 2);
-            meta.version_handle = safe_bucket + "/" + meta.key;
-            message->cloud_metadata_array.entries.push_back(meta);
+        size_t data_offset = 0;
+        uint32_t needed_bytes = 0;
+        if (!load_value_prefix(root, kCloudCategory, stored, 4096u, prefix, total_size)) continue;
+        bool ok = decode_blob_header(prefix, total_size, meta, data_offset, &needed_bytes);
+        if (!ok && needed_bytes > 4096u &&
+            load_value_prefix(root, kCloudCategory, stored, needed_bytes, prefix, total_size)) {
+            ok = decode_blob_header(prefix, total_size, meta, data_offset);
+        }
+        if (ok && meta.bucket == orig_bucket) {
+            array.entries.push_back(std::move(meta));
         }
     }
     enqueue(message);
@@ -226,18 +246,18 @@ uint64_t ovr_CloudStorage_LoadBucketMetadata(const char* bucket) {
 }
 
 uint64_t ovr_CloudStorage_Delete(const char* bucket, const char* key) {
-    const std::string safe_bucket = safe_key(bucket, "default");
-    const std::string safe_name = safe_key(key, "default");
+    const std::string orig_bucket = (bucket && bucket[0] != '\0') ? bucket : "default";
+    const std::string orig_key = (key && key[0] != '\0') ? key : "default";
     OvrMessage* message = new_message(kMessageCloudStorageDelete);
     const std::string root = store_root();
     const bool deleted = !root.empty() &&
-        delete_value(root, kCloudCategory, metadata_key(safe_bucket, safe_name));
+        delete_value(root, kCloudCategory, metadata_key(orig_bucket, orig_key));
     if (!deleted) {
         message->has_error = true;
         message->error.code = 100;
         message->error.message = "Key not found in local offline store";
     }
-    finish_update(message, safe_bucket, safe_name,
+    finish_update(message, orig_bucket, orig_key,
                   deleted ? CloudStorageUpdateStatus::Ok : CloudStorageUpdateStatus::Unknown);
     enqueue(message);
     return message->request_id;
@@ -245,45 +265,65 @@ uint64_t ovr_CloudStorage_Delete(const char* bucket, const char* key) {
 
 uint64_t ovr_Achievements_Unlock(const char* name) {
     OvrMessage* message = new_message(kMessageAchievementsUnlock);
+    const std::string orig_name = (name && name[0] != '\0') ? name : "achievement";
     const std::string achievement = safe_key(name, "achievement");
     const std::string root = store_root();
+    std::string existing;
+    const bool existed = !root.empty() && load_value(root, kAchievementCategory, achievement, existing);
     const bool stored = !root.empty() &&
-        store_value(root, kAchievementCategory, achievement, "1");
-    message->achievement_update.name = achievement;
-    message->achievement_update.just_unlocked = stored;
+        (existed || store_value(root, kAchievementCategory, achievement, "1"));
+    auto& upd = ensure_payload<AchievementUpdate>(message);
+    upd.name = orig_name;
+    if (stored) {
+        upd.just_unlocked = !existed;
+    } else {
+        upd.just_unlocked = false;
+        message->has_error = true;
+        message->error.code = 100;
+        message->error.message = "Local offline store unavailable";
+    }
     enqueue(message);
     return message->request_id;
 }
 
 void* ovr_PopMessage() {
-    {
+    if (g_queue_count.load(std::memory_order_acquire) != 0) {
         std::lock_guard<std::mutex> lock(g_queue_mutex);
         if (!g_queue.empty()) {
             void* message = g_queue.front();
             g_queue.pop_front();
+            g_queue_count.store(g_queue.size(), std::memory_order_release);
             return message;
         }
     }
-    auto orig = original<void* (*)()>("ovr_PopMessage");
+    using PopFn = void* (*)();
+    PopFn orig = g_orig_pop_message.load(std::memory_order_acquire);
+    if (!orig) {
+        orig = original<PopFn>("ovr_PopMessage");
+        if (orig) g_orig_pop_message.store(orig, std::memory_order_release);
+    }
     return orig ? orig() : nullptr;
 }
 
 void ovr_FreeMessage(void* message) {
-    if (message && is_owned_message(message)) {
+    if (message) {
+        OvrMessage* to_delete = nullptr;
         {
             std::lock_guard<std::mutex> lock(g_handle_mutex);
-            for (auto it = g_payload_owner.begin(); it != g_payload_owner.end();) {
-                if (it->second == message) {
-                    g_owned_payloads.erase(it->first);
-                    it = g_payload_owner.erase(it);
-                } else {
-                    ++it;
+            const auto msg_it = g_owned_messages.find(message);
+            if (msg_it != g_owned_messages.end()) {
+                g_owned_messages.erase(msg_it);
+                to_delete = static_cast<OvrMessage*>(message);
+                for (const void* payload_ptr : to_delete->owned_payloads) {
+                    g_payload_owner.erase(payload_ptr);
                 }
+                to_delete->owned_payloads.clear();
             }
-            g_owned_messages.erase(message);
         }
-        delete static_cast<OvrMessage*>(message);
-        return;
+        if (to_delete) {
+            delete to_delete;
+            return;
+        }
     }
     auto orig = original<void (*)(void*)>("ovr_FreeMessage");
     if (orig) orig(message);
@@ -325,7 +365,7 @@ const char* ovr_Message_GetString(void* message) {
 void* ovr_Message_GetCloudStorageData(void* message) {
     if (message && is_owned_message(message)) {
         auto* owned = static_cast<OvrMessage*>(message);
-        return own_payload(owned, owned->cloud_data);
+        return own_payload(owned, ensure_payload<CloudStorageLoadPayload>(owned).data);
     }
     auto orig = original<void* (*)(void*)>("ovr_Message_GetCloudStorageData");
     return orig ? orig(message) : nullptr;
@@ -334,7 +374,10 @@ void* ovr_Message_GetCloudStorageData(void* message) {
 void* ovr_Message_GetCloudStorageMetadata(void* message) {
     if (message && is_owned_message(message)) {
         auto* owned = static_cast<OvrMessage*>(message);
-        return own_payload(owned, owned->cloud_metadata);
+        if (auto* load = std::get_if<CloudStorageLoadPayload>(&owned->payload)) {
+            return own_payload(owned, load->meta);
+        }
+        return own_payload(owned, ensure_payload<CloudStorageMetadata>(owned));
     }
     auto orig = original<void* (*)(void*)>("ovr_Message_GetCloudStorageMetadata");
     return orig ? orig(message) : nullptr;
@@ -343,7 +386,7 @@ void* ovr_Message_GetCloudStorageMetadata(void* message) {
 void* ovr_Message_GetCloudStorageMetadataArray(void* message) {
     if (message && is_owned_message(message)) {
         auto* owned = static_cast<OvrMessage*>(message);
-        return own_payload(owned, owned->cloud_metadata_array);
+        return own_payload(owned, ensure_payload<CloudStorageMetadataArray>(owned));
     }
     auto orig = original<void* (*)(void*)>("ovr_Message_GetCloudStorageMetadataArray");
     return orig ? orig(message) : nullptr;
@@ -352,7 +395,7 @@ void* ovr_Message_GetCloudStorageMetadataArray(void* message) {
 void* ovr_Message_GetCloudStorageUpdateResponse(void* message) {
     if (message && is_owned_message(message)) {
         auto* owned = static_cast<OvrMessage*>(message);
-        return own_payload(owned, owned->cloud_update);
+        return own_payload(owned, ensure_payload<CloudStorageUpdateResponse>(owned));
     }
     auto orig = original<void* (*)(void*)>("ovr_Message_GetCloudStorageUpdateResponse");
     return orig ? orig(message) : nullptr;
@@ -361,7 +404,9 @@ void* ovr_Message_GetCloudStorageUpdateResponse(void* message) {
 void* ovr_Message_GetCloudStorageConflictMetadata(void* message) {
     if (message && is_owned_message(message)) {
         auto* owned = static_cast<OvrMessage*>(message);
-        return own_payload(owned, owned->conflict_metadata);
+        auto& holder = ensure_payload<std::unique_ptr<CloudStorageConflictMetadata>>(owned);
+        if (!holder) holder = std::make_unique<CloudStorageConflictMetadata>();
+        return own_payload(owned, *holder);
     }
     auto orig = original<void* (*)(void*)>("ovr_Message_GetCloudStorageConflictMetadata");
     return orig ? orig(message) : nullptr;
@@ -370,7 +415,7 @@ void* ovr_Message_GetCloudStorageConflictMetadata(void* message) {
 void* ovr_Message_GetAchievementUpdate(void* message) {
     if (message && is_owned_message(message)) {
         auto* owned = static_cast<OvrMessage*>(message);
-        return own_payload(owned, owned->achievement_update);
+        return own_payload(owned, ensure_payload<AchievementUpdate>(owned));
     }
     auto orig = original<void* (*)(void*)>("ovr_Message_GetAchievementUpdate");
     return orig ? orig(message) : nullptr;
@@ -451,7 +496,8 @@ const char* ovr_CloudStorageMetadata_GetVersionHandle(void* handle) {
 void* ovr_CloudStorageMetadataArray_GetElement(void* handle, size_t index) {
     if (handle && is_owned_payload(handle)) {
         auto* array = static_cast<CloudStorageMetadataArray*>(handle);
-        return index < array->entries.size() ? &array->entries[index] : nullptr;
+        if (index >= array->entries.size()) return nullptr;
+        return own_subpayload(handle, &array->entries[index]);
     }
     auto orig = original<void* (*)(void*, size_t)>("ovr_CloudStorageMetadataArray_GetElement");
     return orig ? orig(handle, index) : nullptr;
@@ -463,12 +509,16 @@ size_t ovr_CloudStorageMetadataArray_GetSize(void* handle) {
     return orig ? orig(handle) : 0;
 }
 
-const char* ovr_CloudStorageMetadataArray_GetNextUrl(void*) {
-    return nullptr;
+const char* ovr_CloudStorageMetadataArray_GetNextUrl(void* handle) {
+    if (handle && is_owned_payload(handle)) return nullptr;
+    auto orig = original<const char* (*)(void*)>("ovr_CloudStorageMetadataArray_GetNextUrl");
+    return orig ? orig(handle) : nullptr;
 }
 
-bool ovr_CloudStorageMetadataArray_HasNextPage(void*) {
-    return false;
+bool ovr_CloudStorageMetadataArray_HasNextPage(void* handle) {
+    if (handle && is_owned_payload(handle)) return false;
+    auto orig = original<bool (*)(void*)>("ovr_CloudStorageMetadataArray_HasNextPage");
+    return orig ? orig(handle) : false;
 }
 
 const char* ovr_CloudStorageUpdateResponse_GetBucket(void* handle) {
@@ -496,13 +546,19 @@ const char* ovr_CloudStorageUpdateResponse_GetVersionHandle(void* handle) {
 }
 
 void* ovr_CloudStorageConflictMetadata_GetLocal(void* handle) {
-    if (handle && is_owned_payload(handle)) return &static_cast<CloudStorageConflictMetadata*>(handle)->local;
+    if (handle && is_owned_payload(handle)) {
+        auto* conflict = static_cast<CloudStorageConflictMetadata*>(handle);
+        return own_subpayload(handle, &conflict->local);
+    }
     auto orig = original<void* (*)(void*)>("ovr_CloudStorageConflictMetadata_GetLocal");
     return orig ? orig(handle) : nullptr;
 }
 
 void* ovr_CloudStorageConflictMetadata_GetRemote(void* handle) {
-    if (handle && is_owned_payload(handle)) return &static_cast<CloudStorageConflictMetadata*>(handle)->remote;
+    if (handle && is_owned_payload(handle)) {
+        auto* conflict = static_cast<CloudStorageConflictMetadata*>(handle);
+        return own_subpayload(handle, &conflict->remote);
+    }
     auto orig = original<void* (*)(void*)>("ovr_CloudStorageConflictMetadata_GetRemote");
     return orig ? orig(handle) : nullptr;
 }

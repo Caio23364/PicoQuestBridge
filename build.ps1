@@ -2,7 +2,8 @@ param(
     [string]$GradleVersion = "9.2.0",
     [switch]$SkipNative,
     [switch]$SkipApk,
-    [switch]$NoBump
+    [switch]$NoBump,
+    [switch]$Offline
 )
 
 $ErrorActionPreference = "Stop"
@@ -11,7 +12,22 @@ $Sdk = if ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT }
        elseif ($env:ANDROID_HOME) { $env:ANDROID_HOME }
        else { Join-Path $env:LOCALAPPDATA "Android\Sdk" }
 $Ndk = if ($env:ANDROID_NDK_HOME) { $env:ANDROID_NDK_HOME } else { Get-ChildItem (Join-Path $Sdk "ndk") -Directory | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName }
-$Cmake = Join-Path $Sdk "cmake\3.22.1\bin\cmake.exe"
+$CmakeRoot = Join-Path $Sdk "cmake"
+$Cmake = $null
+if (Test-Path $CmakeRoot) {
+    $Cmake = Get-ChildItem $CmakeRoot -Directory |
+        Sort-Object {
+            $v = $null
+            if ([version]::TryParse(($_.Name -replace '[^0-9.].*$', ''), [ref]$v)) { $v } else { [version]"0.0" }
+        } -Descending |
+        ForEach-Object { Join-Path $_.FullName "bin\cmake.exe" } |
+        Where-Object { Test-Path $_ } |
+        Select-Object -First 1
+}
+if (-not $Cmake) {
+    $cmakeCmd = Get-Command cmake.exe -ErrorAction SilentlyContinue
+    if ($cmakeCmd) { $Cmake = $cmakeCmd.Source }
+}
 $Readelf = Join-Path $Ndk "toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-readelf.exe"
 
 $NativeBuild = Join-Path $Root "native\build"
@@ -21,7 +37,7 @@ $VersionFile = Join-Path $Root "build.version"
 if (Test-Path $VersionFile) {
     $Version = (Get-Content $VersionFile -Raw).Trim()
 } else {
-    $Version = "0.0.9"
+    $Version = "0.0.27"
 }
 $parts = $Version.Split('.')
 if ($parts.Length -eq 3) {
@@ -31,7 +47,7 @@ if ($parts.Length -eq 3) {
     }
     $VersionCode = [int]$parts[0] * 10000 + [int]$parts[1] * 100 + [int]$parts[2]
 } else {
-    $VersionCode = 10
+    $VersionCode = 27
 }
 if (-not $NoBump) {
     [System.IO.File]::WriteAllText($VersionFile, $Version, (New-Object System.Text.UTF8Encoding($false)))
@@ -77,6 +93,9 @@ function Find-OvrportLibs {
 }
 
 if (-not $SkipNative) {
+    if (-not $Cmake -or -not (Test-Path $Cmake)) {
+        throw "cmake.exe not found under $CmakeRoot or PATH"
+    }
     Write-Host "=== [1/4] Building native libraries (arm64-v8a) ==="
     $env:ANDROID_NDK_HOME = $Ndk
     & $Cmake -S (Join-Path $Root "native") -B $NativeBuild -G Ninja `
@@ -143,10 +162,23 @@ if (-not $SkipApk) {
     $gradleBat = if (Test-Path $localGradlew) { $localGradlew } else {
         Get-ChildItem (Join-Path $env:USERPROFILE ".gradle\wrapper\dists\gradle-$GradleVersion-*") -Recurse -Filter "gradle.bat" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
     }
-    if (-not $gradleBat) { throw "gradle $GradleVersion not found in ~/.gradle/wrapper/dists" }
+    if (-not $gradleBat) {
+        $gradleCmd = Get-Command gradle.bat -ErrorAction SilentlyContinue
+        if (-not $gradleCmd) { $gradleCmd = Get-Command gradle -ErrorAction SilentlyContinue }
+        if ($gradleCmd) { $gradleBat = $gradleCmd.Source }
+    }
+    if (-not $gradleBat) { throw "gradle $GradleVersion not found in ~/.gradle/wrapper/dists or PATH" }
     Push-Location $Root
     try {
-        & $gradleBat assembleRelease --offline --console=plain
+        $gradleArgs = @("assembleRelease", "--console=plain")
+        if ($Offline) {
+            $gradleArgs += "--offline"
+        }
+        & $gradleBat @gradleArgs
+        if ($LASTEXITCODE -ne 0 -and -not $Offline) {
+            Write-Warning "Online Gradle build failed; retrying with --offline..."
+            & $gradleBat assembleRelease --offline --console=plain
+        }
         if ($LASTEXITCODE -ne 0) { throw "gradle assembleRelease failed" }
     } finally {
         Pop-Location

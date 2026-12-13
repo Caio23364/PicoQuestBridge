@@ -230,19 +230,24 @@ object MetaServiceBinders {
                         })
                         true
                     }
-                    in 1..60 -> { // All remaining Bundle-returning OVRService methods
-                        writeBundleReply(reply, okBundle())
-                        true
+                    else -> {
+                        Log.d(TAG, "[Xposed][MetaSvc] ($gamePkg) OVRService unhandled tx=$code")
+                        super.onTransact(code, data, reply, flags)
                     }
-                    else -> super.onTransact(code, data, reply, flags)
                 }
             } catch (t: Throwable) {
-                Log.w(TAG, "[Xposed][MetaSvc] ($gamePkg) OVRService tx=$code fallback: ${t.message}")
-                if (reply != null && reply.dataPosition() == 0) {
+                Log.w(TAG, "[Xposed][MetaSvc] ($gamePkg) OVRService tx=$code error: ${t.message}")
+                if (code in KNOWN_BUNDLE_TXS && reply != null && reply.dataPosition() == 0) {
                     writeBundleReply(reply, okBundle())
+                    true
+                } else {
+                    false
                 }
-                true
             }
+        }
+
+        private companion object {
+            val KNOWN_BUNDLE_TXS = setOf(5, 6, 7, 9, 11, 15, 37, 38, 39, 40, 44, 45, 49, 50, 55)
         }
     }
 

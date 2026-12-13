@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <fcntl.h>
 #include <mutex>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -20,7 +21,16 @@ std::string g_pkg_name;
 
 void init_logger_fd(int companion_fd, const std::string& package_name) {
     std::lock_guard<std::mutex> lock(g_log_mutex);
+    if (g_companion_fd >= 0 && g_companion_fd != companion_fd) {
+        close(g_companion_fd);
+    }
     g_companion_fd = companion_fd;
+    if (g_companion_fd >= 0) {
+        int flags = fcntl(g_companion_fd, F_GETFL, 0);
+        if (flags >= 0) {
+            fcntl(g_companion_fd, F_SETFL, flags | O_NONBLOCK);
+        }
+    }
     g_pkg_name = package_name;
 }
 
@@ -75,7 +85,7 @@ void log_msg(LogLevel level, const char* tag, const char* fmt, ...) {
         size_t to_send = static_cast<size_t>(len) < sizeof(line_buf) ? static_cast<size_t>(len) : sizeof(line_buf) - 1;
         ssize_t written = -1;
         do {
-            written = send(g_companion_fd, line_buf, to_send, MSG_NOSIGNAL);
+            written = send(g_companion_fd, line_buf, to_send, MSG_NOSIGNAL | MSG_DONTWAIT);
         } while (written < 0 && errno == EINTR);
 
         if (written < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {

@@ -1,16 +1,20 @@
 #include "ovr_platform_store.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string_view>
 
 namespace pqb::ovr_platform {
 namespace {
 
 constexpr size_t kMaxValueBytes = 4u * 1024u * 1024u;
+std::mutex g_store_mutex;
+std::atomic<uint64_t> g_tmp_counter{0};
 
 std::filesystem::path value_path(const std::string& root, const std::string& category,
                                  const std::string& key) {
@@ -32,12 +36,14 @@ bool store_value(const std::string& root, const std::string& category,
                  const std::string& key, const std::string& value) {
     if (root.empty() || !valid_store_component(category) || !valid_store_component(key) ||
         value.size() > kMaxValueBytes) return false;
+    std::lock_guard<std::mutex> lock(g_store_mutex);
     std::error_code ec;
     const auto dir = std::filesystem::path(root) / category;
     std::filesystem::create_directories(dir, ec);
     if (ec) return false;
     const auto path = value_path(root, category, key);
-    const auto temporary = path.string() + ".tmp";
+    const uint64_t seq = g_tmp_counter.fetch_add(1, std::memory_order_relaxed);
+    const auto temporary = path.string() + ".tmp." + std::to_string(seq);
     {
         std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
         if (!out) return false;
@@ -53,17 +59,16 @@ bool store_value(const std::string& root, const std::string& category,
     }
     std::filesystem::rename(temporary, path, ec);
     if (ec) {
-        std::filesystem::remove(path, ec);
-        ec.clear();
-        std::filesystem::rename(temporary, path, ec);
+        std::filesystem::remove(temporary, ec);
+        return false;
     }
-    if (ec) std::filesystem::remove(temporary, ec);
-    return !ec;
+    return true;
 }
 
 bool load_value(const std::string& root, const std::string& category,
                 const std::string& key, std::string& value) {
     if (root.empty() || !valid_store_component(category) || !valid_store_component(key)) return false;
+    std::lock_guard<std::mutex> lock(g_store_mutex);
     std::ifstream in(value_path(root, category, key), std::ios::binary);
     if (!in) return false;
     uint64_t size = 0;
@@ -76,9 +81,35 @@ bool load_value(const std::string& root, const std::string& category,
     return true;
 }
 
+bool load_value_prefix(const std::string& root, const std::string& category,
+                       const std::string& key, size_t max_bytes,
+                       std::string& value_prefix, uint64_t& total_size) {
+    if (root.empty() || !valid_store_component(category) || !valid_store_component(key)) return false;
+    std::lock_guard<std::mutex> lock(g_store_mutex);
+    const auto path = value_path(root, category, key);
+    std::error_code ec;
+    const uint64_t file_size = std::filesystem::file_size(path, ec);
+    if (ec || file_size < sizeof(uint64_t)) return false;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    uint64_t size = 0;
+    in.read(reinterpret_cast<char*>(&size), sizeof(size));
+    if (!in || size > kMaxValueBytes || file_size != sizeof(uint64_t) + size) return false;
+    const size_t to_read = static_cast<size_t>(std::min<uint64_t>(size, max_bytes));
+    std::string prefix(to_read, '\0');
+    if (to_read > 0) {
+        in.read(prefix.data(), static_cast<std::streamsize>(to_read));
+        if (!in) return false;
+    }
+    value_prefix = std::move(prefix);
+    total_size = size;
+    return true;
+}
+
 bool delete_value(const std::string& root, const std::string& category,
                   const std::string& key) {
     if (root.empty() || !valid_store_component(category) || !valid_store_component(key)) return false;
+    std::lock_guard<std::mutex> lock(g_store_mutex);
     std::error_code ec;
     return std::filesystem::remove(value_path(root, category, key), ec) && !ec;
 }
@@ -86,6 +117,7 @@ bool delete_value(const std::string& root, const std::string& category,
 std::vector<std::string> list_keys(const std::string& root, const std::string& category) {
     std::vector<std::string> keys;
     if (root.empty() || !valid_store_component(category)) return keys;
+    std::lock_guard<std::mutex> lock(g_store_mutex);
     std::error_code ec;
     const auto dir = std::filesystem::path(root) / category;
     if (!std::filesystem::is_directory(dir, ec)) return keys;

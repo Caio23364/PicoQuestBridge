@@ -28,6 +28,7 @@ import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 import java.io.File
 import java.lang.reflect.Array as ReflectArray
+import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -42,8 +43,8 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
         private const val SELF_PACKAGE = "com.picoquest.bridge"
         private const val MARKER_INJECTED_VR = "pqb.injected_vr"
         private const val MARKER_INJECTED_GEN = "pqb.injected_gen"
+        private const val MARKER_ADDED_SUPPORTED_DEVICES = "pqb.added_supported_devices"
         private const val EXTRA_PUSHED_PKG = "pqb_pushed_pkg"
-        private const val HORIZON_PACKAGE = "com.oculus.horizon"
         private const val HELPER_DEX_PATH = "/system/framework/pico_quest_helpers.dex"
         private const val DRIVER_LOADER_CLASS = "com.pico.xr.openxr_runtime.DriverLoader"
 
@@ -59,12 +60,22 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
         private val lastRoute = ConcurrentHashMap<String, String>()
         private val touchedPackages = ConcurrentHashMap.newKeySet<String>()
         private val dexInjectedPackages = ConcurrentHashMap.newKeySet<String>()
-        private val GETTER_CACHE = ConcurrentHashMap<Class<*>, Optional<Method>>()
+        private val PACKAGE_ACCESSOR_CACHE = ConcurrentHashMap<Class<*>, ClassPackageAccessors>()
+        private val METHOD_CACHE = ConcurrentHashMap<Class<*>, ConcurrentHashMap<String, Optional<Method>>>()
+        private val FIELD_CACHE = ConcurrentHashMap<Class<*>, ConcurrentHashMap<String, Optional<Field>>>()
         private val TIME_FORMATTER = object : ThreadLocal<SimpleDateFormat>() {
             override fun initialValue(): SimpleDateFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
         }
 
         @Volatile private var lastGenerationKey: String = ""
+
+        private class ClassPackageAccessors(
+            val getPackageNameMethod: Method?,
+            val stringFields: List<Field>,
+            val componentNameField: Field?,
+            val activityInfoField: Field?,
+            val appInfoField: Field?
+        )
     }
 
     private val launchStack = LaunchPackageStack()
@@ -96,6 +107,7 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
         }
 
         if (pkg in PICO_SHELL_PACKAGES) {
+            XposedConfigReader.prefetchAsync()
             if (pkg == "android") {
                 hookSystemServerPackageManager(lpparam.classLoader)
                 hookActivityStartControllerExt(lpparam.classLoader)
@@ -110,14 +122,14 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
 
         if (XposedConfigReader.isModuleDisabled()) {
             log("INFO", pkg, "Global bridge DISABLED - no hooks applied")
-            scheduleInactiveToast(pkg, lpparam.classLoader, "PicoQuestBridge desativado globalmente")
+            scheduleInactiveToast(pkg, lpparam.classLoader, "PicoQuestBridge is globally disabled")
             return
         }
 
         val config = XposedConfigReader.loadForPackage(pkg)
         if (config == null || !config.enabled) {
             log("INFO", pkg, "Vector/Xposed inactive for $pkg (missing or disabled config)")
-            scheduleInactiveToast(pkg, lpparam.classLoader, "PicoQuestBridge inativo para este app")
+            scheduleInactiveToast(pkg, lpparam.classLoader, "PicoQuestBridge is inactive for this app")
             return
         }
 
@@ -132,8 +144,9 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
         hookUnrealForceQuit(pkg, lpparam.classLoader)
         if (config.simulateMetaServices) {
             MetaServicesSimulator.install(pkg, lpparam.classLoader, config.spoofProfile) { ai ->
-                injectVrMetadata(ai, XposedConfigReader.currentGenerationKey())
-                forcePicoVrFlags(null, ai)
+                if (injectVrMetadata(ai, XposedConfigReader.currentGenerationKey())) {
+                    forcePicoVrFlags(null, ai)
+                }
             }
         } else {
             hookPackageManager(pkg, lpparam.classLoader)
@@ -215,45 +228,107 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
         }?.takeIf { it.isNotBlank() }
     }
 
-    private fun extractPackageFromObject(obj: Any): String? {
-        val cls = obj.javaClass
-        val cachedMethod = GETTER_CACHE.computeIfAbsent(cls) { c ->
-            try {
-                val m = c.getMethod("getPackageName")
-                if (m.returnType == String::class.java) Optional.of(m) else Optional.empty()
-            } catch (_: Throwable) {
-                Optional.empty()
+    private fun findMethodCached(cls: Class<*>, name: String, vararg paramTypes: Class<*>): Method? {
+        val classMap = METHOD_CACHE.computeIfAbsent(cls) { ConcurrentHashMap() }
+        val key = if (paramTypes.isEmpty()) {
+            name
+        } else {
+            buildString {
+                append(name)
+                for (pt in paramTypes) append('#').append(pt.name)
             }
         }
-        if (cachedMethod.isPresent) {
+        return classMap.computeIfAbsent(key) {
+            var c: Class<*>? = cls
+            var found: Method? = null
+            while (c != null && found == null) {
+                found = c.declaredMethods.firstOrNull { m ->
+                    m.name == name && m.parameterTypes.contentEquals(paramTypes)
+                }
+                c = c.superclass
+            }
+            found?.apply { isAccessible = true }
+            Optional.ofNullable(found)
+        }.orElse(null)
+    }
+
+    private fun findFieldCached(cls: Class<*>, name: String): Field? {
+        val classMap = FIELD_CACHE.computeIfAbsent(cls) { ConcurrentHashMap() }
+        return classMap.computeIfAbsent(name) {
+            var c: Class<*>? = cls
+            var found: Field? = null
+            while (c != null && found == null) {
+                found = c.declaredFields.firstOrNull { it.name == name }
+                c = c.superclass
+            }
+            found?.apply { isAccessible = true }
+            Optional.ofNullable(found)
+        }.orElse(null)
+    }
+
+    private fun callMethodCached0(obj: Any, name: String): Any? {
+        val m = findMethodCached(obj.javaClass, name) ?: return null
+        return m.invoke(obj)
+    }
+
+    private fun callMethodCachedInt1(obj: Any, name: String, arg: Int): Boolean {
+        val m = findMethodCached(obj.javaClass, name, Int::class.javaPrimitiveType!!) ?: return false
+        m.invoke(obj, arg)
+        return true
+    }
+
+    private fun extractPackageFromObject(obj: Any): String? {
+        val cls = obj.javaClass
+        val accessors = PACKAGE_ACCESSOR_CACHE.computeIfAbsent(cls) { c ->
+            val getter = findMethodCached(c, "getPackageName")?.takeIf { it.returnType == String::class.java }
+            val strFields = buildList {
+                findFieldCached(c, "mPackageName")?.takeIf { it.type == String::class.java }?.let(::add)
+                findFieldCached(c, "packageName")?.takeIf { it.type == String::class.java }?.let(::add)
+            }
+            ClassPackageAccessors(
+                getPackageNameMethod = getter,
+                stringFields = strFields,
+                componentNameField = findFieldCached(c, "mComponentName"),
+                activityInfoField = findFieldCached(c, "info"),
+                appInfoField = findFieldCached(c, "appInfo")
+            )
+        }
+
+        accessors.getPackageNameMethod?.let { m ->
             try {
-                val res = cachedMethod.get().invoke(obj) as? String
+                val res = m.invoke(obj) as? String
                 if (!res.isNullOrBlank()) return res
             } catch (_: Throwable) {
             }
         }
-        for (field in listOf("mPackageName", "packageName")) {
+        for (field in accessors.stringFields) {
             try {
-                val value = XposedHelpers.getObjectField(obj, field) as? String
+                val value = field.get(obj) as? String
                 if (!value.isNullOrBlank()) return value
             } catch (_: Throwable) {
             }
         }
-        try {
-            val cn = XposedHelpers.getObjectField(obj, "mComponentName") as? ComponentName
-            if (!cn?.packageName.isNullOrBlank()) return cn?.packageName
-        } catch (_: Throwable) {
+        accessors.componentNameField?.let { f ->
+            try {
+                val cn = f.get(obj) as? ComponentName
+                if (!cn?.packageName.isNullOrBlank()) return cn?.packageName
+            } catch (_: Throwable) {
+            }
         }
-        try {
-            val info = XposedHelpers.getObjectField(obj, "info") as? ActivityInfo
-            val pkg = info?.packageName ?: info?.applicationInfo?.packageName
-            if (!pkg.isNullOrBlank()) return pkg
-        } catch (_: Throwable) {
+        accessors.activityInfoField?.let { f ->
+            try {
+                val info = f.get(obj) as? ActivityInfo
+                val pkg = info?.packageName ?: info?.applicationInfo?.packageName
+                if (!pkg.isNullOrBlank()) return pkg
+            } catch (_: Throwable) {
+            }
         }
-        try {
-            val appInfo = XposedHelpers.getObjectField(obj, "appInfo") as? ApplicationInfo
-            if (!appInfo?.packageName.isNullOrBlank()) return appInfo?.packageName
-        } catch (_: Throwable) {
+        accessors.appInfoField?.let { f ->
+            try {
+                val appInfo = f.get(obj) as? ApplicationInfo
+                if (!appInfo?.packageName.isNullOrBlank()) return appInfo?.packageName
+            } catch (_: Throwable) {
+            }
         }
         return null
     }
@@ -264,25 +339,21 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
     private fun forcePicoVrFlags(actInfo: ActivityInfo?, appInfo: ApplicationInfo?, enable: Boolean = true) {
         if (actInfo != null) {
             try {
-                val ext = XposedHelpers.callMethod(actInfo, "getExt")
+                val ext = callMethodCached0(actInfo, "getExt")
                 if (ext != null) {
                     if (enable) {
-                        try {
-                            XposedHelpers.callMethod(ext, "setVrActivity", 1)
-                        } catch (_: Throwable) {
-                            try {
-                                val cur = XposedHelpers.getIntField(ext, "vrActivityFlag")
-                                XposedHelpers.setIntField(ext, "vrActivityFlag", cur or 1)
-                            } catch (_: Throwable) {
+                        if (!callMethodCachedInt1(ext, "setVrActivity", 1)) {
+                            findFieldCached(ext.javaClass, "vrActivityFlag")?.let { f ->
+                                val cur = f.getInt(ext)
+                                f.setInt(ext, cur or 1)
                             }
                         }
                     } else {
                         // ExtActivityInfoImpl.setVrActivity(int) uses bitwise OR (vrActivityFlag |= flag),
                         // so setVrActivity(0) is a no-op. Clear FLAG_VR_ACTIVITY (bit 0) directly.
-                        try {
-                            val cur = XposedHelpers.getIntField(ext, "vrActivityFlag")
-                            XposedHelpers.setIntField(ext, "vrActivityFlag", cur and 1.inv())
-                        } catch (_: Throwable) {
+                        findFieldCached(ext.javaClass, "vrActivityFlag")?.let { f ->
+                            val cur = f.getInt(ext)
+                            f.setInt(ext, cur and 1.inv())
                         }
                     }
                 }
@@ -292,44 +363,32 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
         val targetAppInfo = appInfo ?: actInfo?.applicationInfo
         if (targetAppInfo != null) {
             try {
-                val smt = XposedHelpers.callMethod(targetAppInfo, "getSmtEx")
+                val smt = callMethodCached0(targetAppInfo, "getSmtEx")
                 if (smt != null) {
-                    try {
-                        XposedHelpers.setBooleanField(smt, "isVrApp", enable)
-                    } catch (_: Throwable) {
-                    }
+                    findFieldCached(smt.javaClass, "isVrApp")?.setBoolean(smt, enable)
                 }
             } catch (_: Throwable) {
             }
             try {
-                val ext = XposedHelpers.callMethod(targetAppInfo, "getExt")
+                val ext = callMethodCached0(targetAppInfo, "getExt")
                 if (ext != null) {
                     if (enable) {
-                        try {
-                            XposedHelpers.callMethod(ext, "setVrAppFlag", 1)
-                        } catch (_: Throwable) {
-                            try {
-                                val cur = XposedHelpers.getIntField(ext, "mVrAppFlag")
-                                XposedHelpers.setIntField(ext, "mVrAppFlag", cur or 1)
-                            } catch (_: Throwable) {
+                        if (!callMethodCachedInt1(ext, "setVrAppFlag", 1)) {
+                            findFieldCached(ext.javaClass, "mVrAppFlag")?.let { f ->
+                                val cur = f.getInt(ext)
+                                f.setInt(ext, cur or 1)
                             }
                         }
                     } else {
                         // ExtApplicationInfoImpl.setVrAppFlag(int) uses bitwise OR (mVrAppFlag |= flag).
                         // Clear FLAG_VR_APP (1) and FLAG_APPLICATION_HAVE_VR_FLAG (4) directly,
                         // and reset mDisplayId back to -1 so PICO OS routes it to a 2D virtual display.
-                        try {
-                            val cur = XposedHelpers.getIntField(ext, "mVrAppFlag")
-                            XposedHelpers.setIntField(ext, "mVrAppFlag", cur and 5.inv())
-                        } catch (_: Throwable) {
+                        findFieldCached(ext.javaClass, "mVrAppFlag")?.let { f ->
+                            val cur = f.getInt(ext)
+                            f.setInt(ext, cur and 5.inv())
                         }
-                        try {
-                            XposedHelpers.callMethod(ext, "setDisplayId", -1)
-                        } catch (_: Throwable) {
-                            try {
-                                XposedHelpers.setIntField(ext, "mDisplayId", -1)
-                            } catch (_: Throwable) {
-                            }
+                        if (!callMethodCachedInt1(ext, "setDisplayId", -1)) {
+                            findFieldCached(ext.javaClass, "mDisplayId")?.setInt(ext, -1)
                         }
                     }
                 }
@@ -346,13 +405,20 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
         bundle.putInt("enable_cpt", 1)
         bundle.putString("com.pvr.hmd.trackingmode", "6dof")
         bundle.putString("com.pvr.controller.trackingmode", "6dof")
-        bundle.putString("com.oculus.supportedDevices", "all")
+        if (!bundle.containsKey("com.oculus.supportedDevices")) {
+            bundle.putString("com.oculus.supportedDevices", "all")
+            bundle.putBoolean(MARKER_ADDED_SUPPORTED_DEVICES, true)
+        }
         bundle.remove("pico.vr.position")
         bundle.remove("pico.vr.position.overlay")
         bundle.remove("pvr.2dtovr.mode")
     }
 
     private fun removeVrMetadataKeys(bundle: Bundle) {
+        if (bundle.getBoolean(MARKER_ADDED_SUPPORTED_DEVICES, false)) {
+            bundle.remove("com.oculus.supportedDevices")
+        }
+        bundle.remove(MARKER_ADDED_SUPPORTED_DEVICES)
         bundle.remove(MARKER_INJECTED_VR)
         bundle.remove(MARKER_INJECTED_GEN)
         bundle.remove("pvr.app.type")
@@ -361,7 +427,9 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
         bundle.remove("enable_cpt")
         bundle.remove("com.pvr.hmd.trackingmode")
         bundle.remove("com.pvr.controller.trackingmode")
-        bundle.remove("com.oculus.supportedDevices")
+        bundle.remove("com.oculus.vr.focusaware")
+        bundle.remove("com.yvr.intent.category.VR")
+        bundle.remove("android.max_aspect")
     }
 
     private fun revertVrMetadataIfTouched(actInfo: ActivityInfo?, appInfo: ApplicationInfo?, source: String) {
@@ -386,6 +454,7 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
             targetApp.metaData = cleaned
         }
         forcePicoVrFlags(actInfo, targetApp, enable = false)
+        touchedPackages.remove(targetPkg)
         if (injectedLogged.add("revert/$source/$targetPkg")) {
             log("INFO", source, "Reverted VR metadata/flags for disabled pkg=$targetPkg")
         }
@@ -401,15 +470,24 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
             return
         }
         val orig = actInfo.metaData
-        if (orig == null || !orig.getBoolean(MARKER_INJECTED_VR, false) || orig.getString(MARKER_INJECTED_GEN) != snap.generationKey) {
+        val actNeedsUpdate = orig == null ||
+            !orig.getBoolean(MARKER_INJECTED_VR, false) ||
+            orig.getString(MARKER_INJECTED_GEN) != snap.generationKey
+        if (actNeedsUpdate) {
             val bundle = if (orig != null) Bundle(orig) else Bundle()
             putVrMetadataKeys(bundle)
             bundle.putString(MARKER_INJECTED_GEN, snap.generationKey)
             actInfo.metaData = bundle
         }
         touchedPackages.add(targetPkg)
-        injectVrMetadata(actInfo.applicationInfo, snap.generationKey)
-        forcePicoVrFlags(actInfo, actInfo.applicationInfo, enable = true)
+        val appUpdated = injectVrMetadata(actInfo.applicationInfo, snap.generationKey)
+        if (actNeedsUpdate || appUpdated) {
+            forcePicoVrFlags(
+                if (actNeedsUpdate) actInfo else null,
+                if (actNeedsUpdate || appUpdated) actInfo.applicationInfo else null,
+                enable = true
+            )
+        }
         if (injectedLogged.add("$source/$targetPkg")) {
             log("INFO", source, "Injected pvr.app.type=vr into $targetPkg")
         }
@@ -424,8 +502,9 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
             revertVrMetadataIfTouched(null, appInfo, source)
             return
         }
-        injectVrMetadata(appInfo, snap.generationKey)
-        forcePicoVrFlags(null, appInfo, enable = true)
+        if (injectVrMetadata(appInfo, snap.generationKey)) {
+            forcePicoVrFlags(null, appInfo, enable = true)
+        }
         if (injectedLogged.add("$source/$targetPkg")) {
             log("INFO", source, "Injected pvr.app.type=vr into $targetPkg")
         }
@@ -447,7 +526,7 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
             }
             else -> {
                 try {
-                    val list = XposedHelpers.callMethod(result, "getList") as? List<*>
+                    val list = callMethodCached0(result, "getList") as? List<*>
                     if (list != null) {
                         for (item in list) {
                             if (item is ResolveInfo) applyOrRevertVrForResolveInfo(item, source)
@@ -460,13 +539,12 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
     }
 
     private fun hookSystemServerPackageManager(cl: ClassLoader) {
-        val candidates = listOf(
-            "com.android.server.pm.PackageManagerService",
-            "com.android.server.pm.ComputerEngine"
-        )
-        for (clsName in candidates) {
-            val pmsCls = findClassQuietly(clsName, cl) ?: continue
-            installHook("system_server", clsName) {
+        // On Android 12+, PackageManagerService delegates to ComputerEngine. Hooking ComputerEngine
+        // when present avoids running every PMS hook twice per query.
+        val engineCls = findClassQuietly("com.android.server.pm.ComputerEngine", cl)
+        val pmsCls = engineCls ?: findClassQuietly("com.android.server.pm.PackageManagerService", cl) ?: return
+        val clsName = pmsCls.name
+        installHook("system_server", clsName) {
                 for (mName in listOf("getApplicationInfo", "getApplicationInfoAsUser")) {
                     XposedBridge.hookAllMethods(pmsCls, mName, object : XC_MethodHook() {
                         override fun afterHookedMethod(param: MethodHookParam) {
@@ -517,7 +595,6 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
                     } catch (_: Throwable) {
                     }
                 }
-            }
         }
     }
 
@@ -530,20 +607,25 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
                         try {
                             val startActivity = param.args.getOrNull(0) ?: return
                             val targetPkg = extractPackageName(startActivity) ?: return
-                            val actInfo = runCatching {
-                                XposedHelpers.getObjectField(startActivity, "info") as? ActivityInfo
-                            }.getOrNull()
-                            val appInfo = runCatching {
-                                XposedHelpers.getObjectField(startActivity, "appInfo") as? ApplicationInfo
-                            }.getOrNull()
+                            val actInfo = findFieldCached(startActivity.javaClass, "info")
+                                ?.get(startActivity) as? ActivityInfo
+                            val appInfo = findFieldCached(startActivity.javaClass, "appInfo")
+                                ?.get(startActivity) as? ApplicationInfo
                             if (!isPackageActive(targetPkg)) {
+                                val wasTouched = targetPkg in touchedPackages ||
+                                    actInfo?.metaData?.getBoolean(MARKER_INJECTED_VR, false) == true ||
+                                    appInfo?.metaData?.getBoolean(MARKER_INJECTED_VR, false) == true
                                 revertVrMetadataIfTouched(actInfo, appInfo, "system_server")
-                                if (targetPkg in touchedPackages) {
+                                if (wasTouched) {
                                     val candidateTask = param.args.getOrNull(1)
                                     if (candidateTask != null) {
                                         val stackDisplay = runCatching {
-                                            val stack = XposedHelpers.callMethod(candidateTask, "getStack")
-                                            if (stack != null) XposedHelpers.getIntField(stack, "mDisplayId") else -1
+                                            val stack = callMethodCached0(candidateTask, "getStack")
+                                            if (stack != null) {
+                                                findFieldCached(stack.javaClass, "mDisplayId")?.getInt(stack) ?: -1
+                                            } else {
+                                                -1
+                                            }
                                         }.getOrDefault(-1)
                                         if (stackDisplay == 0) {
                                             param.args[1] = null
@@ -552,17 +634,19 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
                                     val options = param.args.getOrNull(2)
                                     if (options != null) {
                                         runCatching {
-                                            val launchDisp = XposedHelpers.callMethod(options, "getLaunchDisplayId") as? Int
+                                            val launchDisp = callMethodCached0(options, "getLaunchDisplayId") as? Int
                                             if (launchDisp == 0) {
-                                                XposedHelpers.callMethod(options, "setLaunchDisplayId", -1)
+                                                callMethodCachedInt1(options, "setLaunchDisplayId", -1)
                                             }
                                         }
                                     }
                                     val lp = param.args.getOrNull(3)
                                     if (lp != null) {
                                         runCatching {
-                                            if (XposedHelpers.getIntField(lp, "mPreferredDisplayId") == 0) {
-                                                XposedHelpers.setIntField(lp, "mPreferredDisplayId", -1)
+                                            findFieldCached(lp.javaClass, "mPreferredDisplayId")?.let { f ->
+                                                if (f.getInt(lp) == 0) {
+                                                    f.setInt(lp, -1)
+                                                }
                                             }
                                         }
                                     }
@@ -574,15 +658,16 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
                             val launchParams = param.args.getOrNull(3)
                             if (launchParams != null) {
                                 try {
-                                    XposedHelpers.setIntField(launchParams, "mPreferredDisplayId", 0)
+                                    findFieldCached(launchParams.javaClass, "mPreferredDisplayId")
+                                        ?.setInt(launchParams, 0)
                                 } catch (_: Throwable) {
                                 }
                             }
                             if (appInfo != null) {
                                 try {
-                                    val ext = XposedHelpers.callMethod(appInfo, "getExt")
+                                    val ext = callMethodCached0(appInfo, "getExt")
                                     if (ext != null) {
-                                        XposedHelpers.callMethod(ext, "setDisplayId", 0)
+                                        callMethodCachedInt1(ext, "setDisplayId", 0)
                                     }
                                 } catch (_: Throwable) {
                                 }
@@ -600,7 +685,8 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         try {
                             val wpc = param.args.getOrNull(0) ?: return
-                            val appInfo = XposedHelpers.getObjectField(wpc, "mInfo") as? ApplicationInfo ?: return
+                            val appInfo = findFieldCached(wpc.javaClass, "mInfo")
+                                ?.get(wpc) as? ApplicationInfo ?: return
                             applyOrRevertVrForAppInfo(appInfo, "system_server")
                         } catch (_: Throwable) {
                         }
@@ -619,12 +705,10 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
                         try {
                             val startActivity = param.args.getOrNull(0) ?: return
                             val targetPkg = extractPackageName(startActivity) ?: return
-                            val actInfo = runCatching {
-                                XposedHelpers.getObjectField(startActivity, "info") as? ActivityInfo
-                            }.getOrNull()
-                            val appInfo = runCatching {
-                                XposedHelpers.getObjectField(startActivity, "appInfo") as? ApplicationInfo
-                            }.getOrNull()
+                            val actInfo = findFieldCached(startActivity.javaClass, "info")
+                                ?.get(startActivity) as? ActivityInfo
+                            val appInfo = findFieldCached(startActivity.javaClass, "appInfo")
+                                ?.get(startActivity) as? ApplicationInfo
                             if (!isPackageActive(targetPkg)) {
                                 revertVrMetadataIfTouched(actInfo, appInfo, "system_server")
                                 return
@@ -1100,20 +1184,19 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
         }
     }
 
-    private fun injectVrMetadata(appInfo: ApplicationInfo?, generationKey: String = "") {
-        if (appInfo == null) return
+    private fun injectVrMetadata(appInfo: ApplicationInfo?, generationKey: String = ""): Boolean {
+        if (appInfo == null) return false
         val orig = appInfo.metaData
         if (orig != null && orig.getBoolean(MARKER_INJECTED_VR, false) &&
             generationKey.isNotEmpty() && orig.getString(MARKER_INJECTED_GEN) == generationKey
         ) {
-            return
+            return false
         }
         val bundle = if (orig != null) Bundle(orig) else Bundle()
         putVrMetadataKeys(bundle)
         if (generationKey.isNotEmpty()) {
             bundle.putString(MARKER_INJECTED_GEN, generationKey)
         }
-        bundle.putString("com.oculus.supportedDevices", "all")
         bundle.putBoolean("com.oculus.vr.focusaware", true)
         bundle.putString("com.yvr.intent.category.VR", "vr_only")
         bundle.putFloat("android.max_aspect", 2.1f)
@@ -1122,20 +1205,7 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
         if (!targetPkg.isNullOrBlank() && targetPkg != SELF_PACKAGE) {
             touchedPackages.add(targetPkg)
         }
-    }
-
-    private fun spoofHorizonApplicationInfo(): ApplicationInfo = ApplicationInfo().apply {
-        packageName = HORIZON_PACKAGE
-        name = HORIZON_PACKAGE
-        className = HORIZON_PACKAGE
-        sourceDir = "/data/app/$HORIZON_PACKAGE/base.apk"
-        publicSourceDir = sourceDir
-        nativeLibraryDir = "/data/app/$HORIZON_PACKAGE/lib/arm64"
-        dataDir = "/data/user/0/$HORIZON_PACKAGE"
-        uid = 1000
-        enabled = true
-        flags = ApplicationInfo.FLAG_INSTALLED or ApplicationInfo.FLAG_SYSTEM
-        targetSdkVersion = 32
+        return true
     }
 
     @Suppress("DEPRECATION")
@@ -1149,12 +1219,9 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
                         val requestedPkg = param.args.firstOrNull() as? String ?: return
                         if (requestedPkg == pkg) {
                             val ai = param.result as? ApplicationInfo
-                            injectVrMetadata(ai)
-                            forcePicoVrFlags(null, ai)
-                        } else if (requestedPkg == HORIZON_PACKAGE && param.throwable != null) {
-                            param.throwable = null
-                            param.result = spoofHorizonApplicationInfo()
-                            log("HOOK", pkg, "Spoofed ApplicationInfo for $HORIZON_PACKAGE")
+                            if (injectVrMetadata(ai, XposedConfigReader.currentGenerationKey())) {
+                                forcePicoVrFlags(null, ai)
+                            }
                         }
                     } catch (_: Throwable) {
                     }
@@ -1167,17 +1234,10 @@ class PicoQuestXposedEntry : IXposedHookLoadPackage {
                         val requestedPkg = param.args.firstOrNull() as? String ?: return
                         if (requestedPkg == pkg) {
                             val pi = param.result as? PackageInfo
-                            injectVrMetadata(pi?.applicationInfo)
-                            forcePicoVrFlags(null, pi?.applicationInfo)
-                        } else if (requestedPkg == HORIZON_PACKAGE && param.throwable != null) {
-                            param.throwable = null
-                            param.result = PackageInfo().apply {
-                                packageName = HORIZON_PACKAGE
-                                versionName = "64.0.0.0"
-                                versionCode = 64
-                                applicationInfo = spoofHorizonApplicationInfo()
+                            val ai = pi?.applicationInfo
+                            if (injectVrMetadata(ai, XposedConfigReader.currentGenerationKey())) {
+                                forcePicoVrFlags(null, ai)
                             }
-                            log("HOOK", pkg, "Spoofed PackageInfo for $HORIZON_PACKAGE")
                         }
                     } catch (_: Throwable) {
                     }

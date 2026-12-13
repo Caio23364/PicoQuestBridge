@@ -99,11 +99,16 @@ object DiagnosticBundleExporter {
                     if (entryName.isEmpty()) continue
 
                     val payload = if (maxEntryBytes > 0 && rawBytes.size > maxEntryBytes) {
-                        val header = "[truncated to last $maxEntryBytes bytes]\n".toByteArray(Charsets.UTF_8)
-                        val tailStart = rawBytes.size - maxEntryBytes
-                        val combined = ByteArray(header.size + maxEntryBytes)
+                        var tailStart = rawBytes.size - maxEntryBytes
+                        // Advance past any UTF-8 continuation bytes (10xxxxxx) to avoid splitting a codepoint.
+                        while (tailStart < rawBytes.size && (rawBytes[tailStart].toInt() and 0xC0) == 0x80) {
+                            tailStart++
+                        }
+                        val tailLen = rawBytes.size - tailStart
+                        val header = "[truncated to last $tailLen bytes]\n".toByteArray(Charsets.UTF_8)
+                        val combined = ByteArray(header.size + tailLen)
                         System.arraycopy(header, 0, combined, 0, header.size)
-                        System.arraycopy(rawBytes, tailStart, combined, header.size, maxEntryBytes)
+                        System.arraycopy(rawBytes, tailStart, combined, header.size, tailLen)
                         combined
                     } else {
                         rawBytes

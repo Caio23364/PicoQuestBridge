@@ -30,6 +30,8 @@ struct SanitizedFrameStorage {
     std::vector<XrCompositionLayerProjection> proj_copies;
     std::vector<std::vector<XrCompositionLayerProjectionView>> view_copies;
     std::vector<std::vector<uint8_t>> aux_next_nodes;
+    size_t view_copies_used = 0;
+    size_t aux_next_used = 0;
 };
 
 // Updates composition, color space, and space warp configuration.

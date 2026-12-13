@@ -20,7 +20,9 @@ namespace pqb {
 namespace {
 
 constexpr const char* TAG = "VkUpscaler";
-constexpr uint32_t kRingSize = 3;
+constexpr uint32_t kRingSize = 6;
+constexpr uint32_t kMaxDescSetsPerSlot = 16;
+constexpr uint32_t kMaxViewsPerBatch = kMaxDescSetsPerSlot / 2;
 
 struct UpscalerPushConstants {
     float src_uv_rect[4];   // u0, v0, u_scale, v_scale
@@ -39,10 +41,9 @@ enum class PipelineKind : size_t {
     FSR_EASU_2D = 2,
     FSR_EASU_ARRAY = 3,
     FSR_RCAS_2D = 4,
-    FSR_RCAS_ARRAY = 5,
-    COLOR_BLIT_2D = 6,
-    COLOR_BLIT_ARRAY = 7,
-    COUNT = 8
+    COLOR_BLIT_2D = 5,
+    COLOR_BLIT_ARRAY = 6,
+    COUNT = 7
 };
 
 constexpr size_t kPipelineCount = static_cast<size_t>(PipelineKind::COUNT);
@@ -115,12 +116,6 @@ struct FormatPipelineCache {
     std::array<VkPipeline, kPipelineCount> pipelines{};
 };
 
-struct RingSlot {
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    VkFence fence = VK_NULL_HANDLE;
-    VkDescriptorSet desc_sets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-};
-
 struct IntermediateTarget {
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -129,6 +124,14 @@ struct IntermediateTarget {
     VkFormat format = VK_FORMAT_UNDEFINED;
     uint32_t width = 0;
     uint32_t height = 0;
+};
+
+struct RingSlot {
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    bool fence_in_flight = false;
+    std::array<VkDescriptorSet, kMaxDescSetsPerSlot> desc_sets{};
+    IntermediateTarget intermediate{};
 };
 
 struct VkProcs {
@@ -158,6 +161,8 @@ struct VkProcs {
     PFN_vkDestroyShaderModule vkDestroyShaderModule = nullptr;
     PFN_vkCreatePipelineLayout vkCreatePipelineLayout = nullptr;
     PFN_vkDestroyPipelineLayout vkDestroyPipelineLayout = nullptr;
+    PFN_vkCreatePipelineCache vkCreatePipelineCache = nullptr;
+    PFN_vkDestroyPipelineCache vkDestroyPipelineCache = nullptr;
     PFN_vkCreateGraphicsPipelines vkCreateGraphicsPipelines = nullptr;
     PFN_vkDestroyPipeline vkDestroyPipeline = nullptr;
     PFN_vkCreateCommandPool vkCreateCommandPool = nullptr;
@@ -200,6 +205,7 @@ struct VkUpscalerSession {
     VkDescriptorSetLayout desc_set_layout = VK_NULL_HANDLE;
     VkDescriptorPool desc_pool = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+    VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
 
     VkShaderModule vert_shader = VK_NULL_HANDLE;
@@ -208,8 +214,6 @@ struct VkUpscalerSession {
     std::array<RingSlot, kRingSize> ring{};
     uint32_t ring_index = 0;
 
-    IntermediateTarget intermediate{};
-
     std::unordered_map<int32_t, FormatPipelineCache> format_caches;
     std::unordered_map<ImageViewKey, VkImageView, ImageViewKeyHash> view_cache;
     std::unordered_map<FramebufferKey, VkFramebuffer, FramebufferKeyHash> fb_cache;
@@ -217,6 +221,9 @@ struct VkUpscalerSession {
 
 std::mutex g_vk_mutex;
 std::unordered_map<XrSession, std::unique_ptr<VkUpscalerSession>> g_vk_sessions;
+
+std::mutex g_queue_map_mutex;
+std::unordered_map<uint64_t, std::mutex> g_queue_mutexes;
 
 bool load_vk_procs(VkUpscalerSession& s) {
     void* vk_lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_NOLOAD);
@@ -277,6 +284,8 @@ bool load_vk_procs(VkUpscalerSession& s) {
            load("vkDestroyShaderModule", s.fn.vkDestroyShaderModule) &&
            load("vkCreatePipelineLayout", s.fn.vkCreatePipelineLayout) &&
            load("vkDestroyPipelineLayout", s.fn.vkDestroyPipelineLayout) &&
+           load("vkCreatePipelineCache", s.fn.vkCreatePipelineCache) &&
+           load("vkDestroyPipelineCache", s.fn.vkDestroyPipelineCache) &&
            load("vkCreateGraphicsPipelines", s.fn.vkCreateGraphicsPipelines) &&
            load("vkDestroyPipeline", s.fn.vkDestroyPipeline) &&
            load("vkCreateCommandPool", s.fn.vkCreateCommandPool) &&
@@ -328,9 +337,8 @@ VkShaderModule create_shader_module(const VkUpscalerSession& s,
     return mod;
 }
 
-void destroy_intermediate(VkUpscalerSession& s) {
+void destroy_intermediate(const VkUpscalerSession& s, IntermediateTarget& inter) {
     if (!s.device) return;
-    auto& inter = s.intermediate;
     if (inter.framebuffer && s.fn.vkDestroyFramebuffer) {
         s.fn.vkDestroyFramebuffer(s.device, inter.framebuffer, nullptr);
         inter.framebuffer = VK_NULL_HANDLE;
@@ -356,12 +364,15 @@ void wait_all_ring_fences(VkUpscalerSession& s) {
     VkFence fences[kRingSize]{};
     uint32_t count = 0;
     for (uint32_t i = 0; i < kRingSize; ++i) {
-        if (s.ring[i].fence != VK_NULL_HANDLE) {
+        if (s.ring[i].fence != VK_NULL_HANDLE && s.ring[i].fence_in_flight) {
             fences[count++] = s.ring[i].fence;
         }
     }
     if (count > 0 && s.fn.vkWaitForFences) {
         s.fn.vkWaitForFences(s.device, count, fences, VK_TRUE, UINT64_MAX);
+        for (uint32_t i = 0; i < kRingSize; ++i) {
+            s.ring[i].fence_in_flight = false;
+        }
     }
 }
 
@@ -372,7 +383,9 @@ void destroy_session_resources(VkUpscalerSession& s) {
         s.fn.vkDeviceWaitIdle(s.device);
     }
 
-    destroy_intermediate(s);
+    for (auto& slot : s.ring) {
+        destroy_intermediate(s, slot.intermediate);
+    }
 
     for (auto& [k, fb] : s.fb_cache) {
         if (fb && s.fn.vkDestroyFramebuffer) {
@@ -419,14 +432,18 @@ void destroy_session_resources(VkUpscalerSession& s) {
             s.fn.vkDestroyFence(s.device, slot.fence, nullptr);
             slot.fence = VK_NULL_HANDLE;
         }
+        slot.fence_in_flight = false;
         slot.cmd = VK_NULL_HANDLE;
-        slot.desc_sets[0] = VK_NULL_HANDLE;
-        slot.desc_sets[1] = VK_NULL_HANDLE;
+        slot.desc_sets.fill(VK_NULL_HANDLE);
     }
 
     if (s.cmd_pool && s.fn.vkDestroyCommandPool) {
         s.fn.vkDestroyCommandPool(s.device, s.cmd_pool, nullptr);
         s.cmd_pool = VK_NULL_HANDLE;
+    }
+    if (s.pipeline_cache && s.fn.vkDestroyPipelineCache) {
+        s.fn.vkDestroyPipelineCache(s.device, s.pipeline_cache, nullptr);
+        s.pipeline_cache = VK_NULL_HANDLE;
     }
     if (s.pipeline_layout && s.fn.vkDestroyPipelineLayout) {
         s.fn.vkDestroyPipelineLayout(s.device, s.pipeline_layout, nullptr);
@@ -587,7 +604,7 @@ VkPipeline get_or_create_pipeline(VkUpscalerSession& s, FormatPipelineCache& cac
     gp.subpass = 0;
 
     VkPipeline pipe = VK_NULL_HANDLE;
-    if (s.fn.vkCreateGraphicsPipelines(s.device, VK_NULL_HANDLE, 1, &gp, nullptr, &pipe) !=
+    if (s.fn.vkCreateGraphicsPipelines(s.device, s.pipeline_cache, 1, &gp, nullptr, &pipe) !=
         VK_SUCCESS) {
         PQB_ERROR(TAG, "Failed to create graphics pipeline kind=%zu", idx);
         return VK_NULL_HANDLE;
@@ -652,17 +669,17 @@ VkFramebuffer get_or_create_framebuffer(VkUpscalerSession& s, VkRenderPass rp, V
     return fb;
 }
 
-bool ensure_intermediate_target(VkUpscalerSession& s, VkFormat format, uint32_t width,
-                                uint32_t height, VkRenderPass rp_dont_care) {
-    if (s.intermediate.image != VK_NULL_HANDLE &&
-        s.intermediate.format == format &&
-        s.intermediate.width == width &&
-        s.intermediate.height == height) {
+bool ensure_intermediate_target(const VkUpscalerSession& s, IntermediateTarget& inter,
+                                VkFormat format, uint32_t width, uint32_t height,
+                                VkRenderPass rp_dont_care) {
+    if (inter.image != VK_NULL_HANDLE &&
+        inter.format == format &&
+        inter.width == width &&
+        inter.height == height) {
         return true;
     }
 
-    wait_all_ring_fences(s);
-    destroy_intermediate(s);
+    destroy_intermediate(s, inter);
 
     VkImageCreateInfo img_ci{};
     img_ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -677,21 +694,21 @@ bool ensure_intermediate_target(VkUpscalerSession& s, VkFormat format, uint32_t 
     img_ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     img_ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
-    if (s.fn.vkCreateImage(s.device, &img_ci, nullptr, &s.intermediate.image) != VK_SUCCESS) {
+    if (s.fn.vkCreateImage(s.device, &img_ci, nullptr, &inter.image) != VK_SUCCESS) {
         PQB_ERROR(TAG, "Failed to create intermediate VkImage (%ux%u, fmt=%d)",
                   width, height, static_cast<int>(format));
         return false;
     }
 
     VkMemoryRequirements mem_req{};
-    s.fn.vkGetImageMemoryRequirements(s.device, s.intermediate.image, &mem_req);
+    s.fn.vkGetImageMemoryRequirements(s.device, inter.image, &mem_req);
     uint32_t mem_idx = find_memory_type(s, mem_req.memoryTypeBits,
                                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (mem_idx == UINT32_MAX) {
         mem_idx = find_memory_type(s, mem_req.memoryTypeBits, 0);
     }
     if (mem_idx == UINT32_MAX) {
-        destroy_intermediate(s);
+        destroy_intermediate(s, inter);
         return false;
     }
 
@@ -699,21 +716,20 @@ bool ensure_intermediate_target(VkUpscalerSession& s, VkFormat format, uint32_t 
     alloc_ci.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     alloc_ci.allocationSize = mem_req.size;
     alloc_ci.memoryTypeIndex = mem_idx;
-    if (s.fn.vkAllocateMemory(s.device, &alloc_ci, nullptr, &s.intermediate.memory) != VK_SUCCESS ||
-        s.fn.vkBindImageMemory(s.device, s.intermediate.image, s.intermediate.memory, 0) !=
-            VK_SUCCESS) {
-        destroy_intermediate(s);
+    if (s.fn.vkAllocateMemory(s.device, &alloc_ci, nullptr, &inter.memory) != VK_SUCCESS ||
+        s.fn.vkBindImageMemory(s.device, inter.image, inter.memory, 0) != VK_SUCCESS) {
+        destroy_intermediate(s, inter);
         return false;
     }
 
     VkImageViewCreateInfo iv_ci{};
     iv_ci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    iv_ci.image = s.intermediate.image;
+    iv_ci.image = inter.image;
     iv_ci.viewType = VK_IMAGE_VIEW_TYPE_2D;
     iv_ci.format = format;
     iv_ci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (s.fn.vkCreateImageView(s.device, &iv_ci, nullptr, &s.intermediate.view) != VK_SUCCESS) {
-        destroy_intermediate(s);
+    if (s.fn.vkCreateImageView(s.device, &iv_ci, nullptr, &inter.view) != VK_SUCCESS) {
+        destroy_intermediate(s, inter);
         return false;
     }
 
@@ -721,19 +737,18 @@ bool ensure_intermediate_target(VkUpscalerSession& s, VkFormat format, uint32_t 
     fb_ci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
     fb_ci.renderPass = rp_dont_care;
     fb_ci.attachmentCount = 1;
-    fb_ci.pAttachments = &s.intermediate.view;
+    fb_ci.pAttachments = &inter.view;
     fb_ci.width = width;
     fb_ci.height = height;
     fb_ci.layers = 1;
-    if (s.fn.vkCreateFramebuffer(s.device, &fb_ci, nullptr, &s.intermediate.framebuffer) !=
-        VK_SUCCESS) {
-        destroy_intermediate(s);
+    if (s.fn.vkCreateFramebuffer(s.device, &fb_ci, nullptr, &inter.framebuffer) != VK_SUCCESS) {
+        destroy_intermediate(s, inter);
         return false;
     }
 
-    s.intermediate.format = format;
-    s.intermediate.width = width;
-    s.intermediate.height = height;
+    inter.format = format;
+    inter.width = width;
+    inter.height = height;
     return true;
 }
 
@@ -778,12 +793,20 @@ void cmd_draw_fullscreen_pass(const VkUpscalerSession& s, VkCommandBuffer cmd, V
                               VkFramebuffer fb, uint32_t fb_w, uint32_t fb_h, VkPipeline pipeline,
                               VkDescriptorSet desc_set, const UpscalerPushConstants& pc,
                               int32_t vp_x, int32_t vp_y, uint32_t vp_w, uint32_t vp_h) {
+    const int32_t ra_x = std::clamp(vp_x, 0, static_cast<int32_t>(fb_w));
+    const int32_t ra_y = std::clamp(vp_y, 0, static_cast<int32_t>(fb_h));
+    const uint32_t ra_w = std::min(vp_w, fb_w - static_cast<uint32_t>(ra_x));
+    const uint32_t ra_h = std::min(vp_h, fb_h - static_cast<uint32_t>(ra_y));
+    if (ra_w == 0 || ra_h == 0) {
+        return;
+    }
+
     VkRenderPassBeginInfo rp_bi{};
     rp_bi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     rp_bi.renderPass = rp;
     rp_bi.framebuffer = fb;
-    rp_bi.renderArea.offset = {0, 0};
-    rp_bi.renderArea.extent = {fb_w, fb_h};
+    rp_bi.renderArea.offset = {ra_x, ra_y};
+    rp_bi.renderArea.extent = {ra_w, ra_h};
 
     s.fn.vkCmdBeginRenderPass(cmd, &rp_bi, VK_SUBPASS_CONTENTS_INLINE);
     s.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
@@ -803,8 +826,8 @@ void cmd_draw_fullscreen_pass(const VkUpscalerSession& s, VkCommandBuffer cmd, V
     s.fn.vkCmdSetViewport(cmd, 0, 1, &vp);
 
     VkRect2D sc{};
-    sc.offset = {std::max(0, vp_x), std::max(0, vp_y)};
-    sc.extent = {vp_w, vp_h};
+    sc.offset = {ra_x, ra_y};
+    sc.extent = {ra_w, ra_h};
     s.fn.vkCmdSetScissor(cmd, 0, 1, &sc);
 
     s.fn.vkCmdDraw(cmd, 3, 1, 0, 0);
@@ -911,14 +934,14 @@ bool vk_upscaler_init(XrSession session, const XrGraphicsBindingVulkanKHR* bindi
         return false;
     }
 
-    // Descriptor pool: 2 descriptor sets per ring slot (up to 2 passes per call)
+    // Descriptor pool: kMaxDescSetsPerSlot descriptor sets per ring slot
     VkDescriptorPoolSize pool_size{};
     pool_size.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    pool_size.descriptorCount = kRingSize * 2;
+    pool_size.descriptorCount = kRingSize * kMaxDescSetsPerSlot;
 
     VkDescriptorPoolCreateInfo dp_ci{};
     dp_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dp_ci.maxSets = kRingSize * 2;
+    dp_ci.maxSets = kRingSize * kMaxDescSetsPerSlot;
     dp_ci.poolSizeCount = 1;
     dp_ci.pPoolSizes = &pool_size;
     if (state->fn.vkCreateDescriptorPool(state->device, &dp_ci, nullptr, &state->desc_pool) !=
@@ -945,7 +968,15 @@ bool vk_upscaler_init(XrSession session, const XrGraphicsBindingVulkanKHR* bindi
         return false;
     }
 
-    // Create SPIR-V shader modules
+    // Reusable pipeline cache to avoid redundant shader compilation stalls across formats
+    VkPipelineCacheCreateInfo pc_ci{};
+    pc_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    if (state->fn.vkCreatePipelineCache(state->device, &pc_ci, nullptr,
+                                        &state->pipeline_cache) != VK_SUCCESS) {
+        state->pipeline_cache = VK_NULL_HANDLE;
+    }
+
+    // Create SPIR-V shader modules (FSR_RCAS_2D only; RCAS always samples 2D intermediate)
     state->vert_shader = create_shader_module(
         *state, pqb::shaders::kFullscreenTriVertSpv, sizeof(pqb::shaders::kFullscreenTriVertSpv));
     state->frag_shaders[static_cast<size_t>(PipelineKind::SGSR_2D)] = create_shader_module(
@@ -958,8 +989,6 @@ bool vk_upscaler_init(XrSession session, const XrGraphicsBindingVulkanKHR* bindi
         *state, pqb::shaders::kFsr1EasuFragArraySpv, sizeof(pqb::shaders::kFsr1EasuFragArraySpv));
     state->frag_shaders[static_cast<size_t>(PipelineKind::FSR_RCAS_2D)] = create_shader_module(
         *state, pqb::shaders::kFsr1RcasFrag2dSpv, sizeof(pqb::shaders::kFsr1RcasFrag2dSpv));
-    state->frag_shaders[static_cast<size_t>(PipelineKind::FSR_RCAS_ARRAY)] = create_shader_module(
-        *state, pqb::shaders::kFsr1RcasFragArraySpv, sizeof(pqb::shaders::kFsr1RcasFragArraySpv));
     state->frag_shaders[static_cast<size_t>(PipelineKind::COLOR_BLIT_2D)] = create_shader_module(
         *state, pqb::shaders::kColorBlitFrag2dSpv, sizeof(pqb::shaders::kColorBlitFrag2dSpv));
     state->frag_shaders[static_cast<size_t>(PipelineKind::COLOR_BLIT_ARRAY)] = create_shader_module(
@@ -978,7 +1007,7 @@ bool vk_upscaler_init(XrSession session, const XrGraphicsBindingVulkanKHR* bindi
         return false;
     }
 
-    // Command pool + ring of 3 command buffers, 3 signaled fences, and 2 descriptor sets per slot
+    // Command pool + ring of kRingSize command buffers, signaled fences, and per-slot descriptor sets
     VkCommandPoolCreateInfo cp_ci{};
     cp_ci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     cp_ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -1000,15 +1029,16 @@ bool vk_upscaler_init(XrSession session, const XrGraphicsBindingVulkanKHR* bindi
         return false;
     }
 
-    std::array<VkDescriptorSetLayout, kRingSize * 2> layouts{};
+    constexpr uint32_t kTotalDescSets = kRingSize * kMaxDescSetsPerSlot;
+    std::array<VkDescriptorSetLayout, kTotalDescSets> layouts{};
     layouts.fill(state->desc_set_layout);
-    VkDescriptorSet desc_sets[kRingSize * 2]{};
+    std::array<VkDescriptorSet, kTotalDescSets> desc_sets{};
     VkDescriptorSetAllocateInfo ds_ai{};
     ds_ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     ds_ai.descriptorPool = state->desc_pool;
-    ds_ai.descriptorSetCount = kRingSize * 2;
+    ds_ai.descriptorSetCount = kTotalDescSets;
     ds_ai.pSetLayouts = layouts.data();
-    if (state->fn.vkAllocateDescriptorSets(state->device, &ds_ai, desc_sets) != VK_SUCCESS) {
+    if (state->fn.vkAllocateDescriptorSets(state->device, &ds_ai, desc_sets.data()) != VK_SUCCESS) {
         destroy_session_resources(*state);
         return false;
     }
@@ -1019,8 +1049,10 @@ bool vk_upscaler_init(XrSession session, const XrGraphicsBindingVulkanKHR* bindi
 
     for (uint32_t i = 0; i < kRingSize; ++i) {
         state->ring[i].cmd = cmds[i];
-        state->ring[i].desc_sets[0] = desc_sets[i * 2];
-        state->ring[i].desc_sets[1] = desc_sets[i * 2 + 1];
+        state->ring[i].fence_in_flight = false;
+        for (uint32_t d = 0; d < kMaxDescSetsPerSlot; ++d) {
+            state->ring[i].desc_sets[d] = desc_sets[i * kMaxDescSetsPerSlot + d];
+        }
         if (state->fn.vkCreateFence(state->device, &fence_ci, nullptr, &state->ring[i].fence) !=
             VK_SUCCESS) {
             destroy_session_resources(*state);
@@ -1030,9 +1062,9 @@ bool vk_upscaler_init(XrSession session, const XrGraphicsBindingVulkanKHR* bindi
 
     state->initialized = true;
     g_vk_sessions.emplace(session, std::move(state));
-    PQB_INFO(TAG, "Vulkan upscaler initialized for session 0x%llx (queueFamily=%u, queueIndex=%u)",
+    PQB_INFO(TAG, "Vulkan upscaler initialized for session 0x%llx (queueFamily=%u, queueIndex=%u, ring=%u)",
              static_cast<unsigned long long>(session), binding->queueFamilyIndex,
-             binding->queueIndex);
+             binding->queueIndex, kRingSize);
     return true;
 }
 
@@ -1054,236 +1086,391 @@ bool vk_upscaler_is_ready(XrSession session) {
     return it != g_vk_sessions.end() && it->second->initialized && !it->second->failed;
 }
 
-bool vk_upscaler_run_pass(XrSession session, const UpscalerPassParams& params) {
+std::mutex& vk_get_queue_mutex(uint64_t vk_queue) {
+    std::lock_guard<std::mutex> lock(g_queue_map_mutex);
+    return g_queue_mutexes[vk_queue];
+}
+
+void vk_upscaler_evict_images(XrSession session, const uint64_t* images, uint32_t count) {
+    if (session == XR_NULL_HANDLE || images == nullptr || count == 0) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(g_vk_mutex);
+    auto it = g_vk_sessions.find(session);
+    if (it == g_vk_sessions.end() || !it->second->device) {
+        return;
+    }
+
+    VkUpscalerSession& s = *it->second;
+    // Wait for in-flight upscaler submits before destroying views/framebuffers.
+    wait_all_ring_fences(s);
+
+    auto matches_any = [images, count](uint64_t img) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (images[i] != 0 && images[i] == img) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    for (auto vit = s.view_cache.begin(); vit != s.view_cache.end();) {
+        if (matches_any(vit->first.image)) {
+            const uint64_t view_u64 = vk_handle_to_u64(vit->second);
+            for (auto fit = s.fb_cache.begin(); fit != s.fb_cache.end();) {
+                if (fit->first.image_view == view_u64) {
+                    if (fit->second && s.fn.vkDestroyFramebuffer) {
+                        s.fn.vkDestroyFramebuffer(s.device, fit->second, nullptr);
+                    }
+                    fit = s.fb_cache.erase(fit);
+                } else {
+                    ++fit;
+                }
+            }
+            if (vit->second && s.fn.vkDestroyImageView) {
+                s.fn.vkDestroyImageView(s.device, vit->second, nullptr);
+            }
+            vit = s.view_cache.erase(vit);
+        } else {
+            ++vit;
+        }
+    }
+}
+
+bool vk_upscaler_run_passes(XrSession session, const UpscalerPassParams* passes, uint32_t count) {
+    if (passes == nullptr || count == 0) {
+        return false;
+    }
+
     std::lock_guard<std::mutex> lock(g_vk_mutex);
     auto it = g_vk_sessions.find(session);
     if (it == g_vk_sessions.end() || !it->second->initialized || it->second->failed) {
         return false;
     }
 
-    if (params.src_image == 0 || params.dst_image == 0 ||
-        params.src_width == 0 || params.src_height == 0 ||
-        params.dst_width == 0 || params.dst_height == 0) {
-        return false;
-    }
-
     VkUpscalerSession& s = *it->second;
-    const VkFormat vk_format = static_cast<VkFormat>(params.format);
-    if (vk_format == VK_FORMAT_UNDEFINED) {
-        return false;
-    }
 
-    const int32_t src_rx = params.src_rect_x;
-    const int32_t src_ry = params.src_rect_y;
-    const int32_t src_rw = params.src_rect_w > 0 ? params.src_rect_w
-                                                 : static_cast<int32_t>(params.src_width);
-    const int32_t src_rh = params.src_rect_h > 0 ? params.src_rect_h
-                                                 : static_cast<int32_t>(params.src_height);
+    struct ResolvedPass {
+        const UpscalerPassParams* params = nullptr;
+        VkFormat vk_format = VK_FORMAT_UNDEFINED;
+        int32_t src_rx = 0;
+        int32_t src_ry = 0;
+        int32_t src_rw = 0;
+        int32_t src_rh = 0;
+        int32_t dst_rx = 0;
+        int32_t dst_ry = 0;
+        uint32_t dst_rw = 0;
+        uint32_t dst_rh = 0;
+        uint32_t layer_count = 1;
+        uint32_t array_idx = 0;
+        bool two_pass = false;
+        FormatPipelineCache* fmt_cache = nullptr;
+        VkRenderPass dst_rp = VK_NULL_HANDLE;
+        VkPipeline pass1_pipe = VK_NULL_HANDLE;
+        VkPipeline pass2_pipe = VK_NULL_HANDLE;
+        VkImageView src_view = VK_NULL_HANDLE;
+        VkFramebuffer dst_fb = VK_NULL_HANDLE;
+    };
 
-    const int32_t dst_rx = params.dst_rect_x;
-    const int32_t dst_ry = params.dst_rect_y;
-    const uint32_t dst_rw = params.dst_rect_w > 0 ? static_cast<uint32_t>(params.dst_rect_w)
-                                                  : params.dst_width;
-    const uint32_t dst_rh = params.dst_rect_h > 0 ? static_cast<uint32_t>(params.dst_rect_h)
-                                                  : params.dst_height;
+    struct SrcTransition {
+        VkImage image = VK_NULL_HANDLE;
+        uint32_t layer_count = 1;
+    };
 
-    const bool is_array = params.array_size > 1;
-    const uint32_t layer_count = std::max(1u, params.array_size);
-    const uint32_t array_idx = std::min(params.array_index, layer_count - 1);
+    for (uint32_t base = 0; base < count; base += kMaxViewsPerBatch) {
+        const uint32_t batch_count = std::min(kMaxViewsPerBatch, count - base);
+        ResolvedPass resolved[kMaxViewsPerBatch]{};
+        SrcTransition unique_srcs[kMaxViewsPerBatch]{};
+        uint32_t unique_src_count = 0;
 
-    const bool full_dst_cover = (dst_rx == 0 && dst_ry == 0 &&
-                                 dst_rw == params.dst_width && dst_rh == params.dst_height);
+        bool any_two_pass = false;
+        VkFormat inter_fmt = VK_FORMAT_UNDEFINED;
+        uint32_t inter_w = 0;
+        uint32_t inter_h = 0;
+        VkRenderPass inter_rp = VK_NULL_HANDLE;
 
-    FormatPipelineCache* fmt_cache = get_or_create_format_cache(s, vk_format);
-    if (!fmt_cache) {
-        return false;
-    }
+        for (uint32_t i = 0; i < batch_count; ++i) {
+            const UpscalerPassParams& p = passes[base + i];
+            if (p.src_image == 0 || p.dst_image == 0 ||
+                p.src_width == 0 || p.src_height == 0 ||
+                p.dst_width == 0 || p.dst_height == 0) {
+                return false;
+            }
+            const VkFormat vk_format = static_cast<VkFormat>(p.format);
+            if (vk_format == VK_FORMAT_UNDEFINED) {
+                return false;
+            }
 
-    const VkRenderPass dst_rp = full_dst_cover ? fmt_cache->rp_dont_care : fmt_cache->rp_load;
+            ResolvedPass& rp_info = resolved[i];
+            rp_info.params = &p;
+            rp_info.vk_format = vk_format;
+            rp_info.src_rx = p.src_rect_x;
+            rp_info.src_ry = p.src_rect_y;
+            rp_info.src_rw = p.src_rect_w > 0 ? p.src_rect_w : static_cast<int32_t>(p.src_width);
+            rp_info.src_rh = p.src_rect_h > 0 ? p.src_rect_h : static_cast<int32_t>(p.src_height);
+            rp_info.dst_rx = p.dst_rect_x;
+            rp_info.dst_ry = p.dst_rect_y;
+            rp_info.dst_rw = p.dst_rect_w > 0 ? static_cast<uint32_t>(p.dst_rect_w) : p.dst_width;
+            rp_info.dst_rh = p.dst_rect_h > 0 ? static_cast<uint32_t>(p.dst_rect_h) : p.dst_height;
 
-    // Resolve pipelines
-    const bool two_pass = (params.mode == UpscalerMode::FSR_1_EASU_RCAS);
-    PipelineKind pass1_kind = PipelineKind::COLOR_BLIT_2D;
-    switch (params.mode) {
-        case UpscalerMode::SGSR_V1:
-            pass1_kind = is_array ? PipelineKind::SGSR_ARRAY : PipelineKind::SGSR_2D;
-            break;
-        case UpscalerMode::FSR_1_EASU_ONLY:
-        case UpscalerMode::FSR_1_EASU_RCAS:
-            pass1_kind = is_array ? PipelineKind::FSR_EASU_ARRAY : PipelineKind::FSR_EASU_2D;
-            break;
-        case UpscalerMode::OFF:
-        default:
-            pass1_kind = is_array ? PipelineKind::COLOR_BLIT_ARRAY : PipelineKind::COLOR_BLIT_2D;
-            break;
-    }
+            const bool is_array = p.array_size > 1;
+            rp_info.layer_count = std::max(1u, p.array_size);
+            rp_info.array_idx = std::min(p.array_index, rp_info.layer_count - 1);
 
-    VkPipeline pass1_pipe = get_or_create_pipeline(s, *fmt_cache, pass1_kind);
-    if (!pass1_pipe) {
-        return false;
-    }
+            const bool full_dst_cover =
+                (rp_info.dst_rx == 0 && rp_info.dst_ry == 0 &&
+                 rp_info.dst_rw == p.dst_width && rp_info.dst_rh == p.dst_height);
 
-    VkPipeline pass2_pipe = VK_NULL_HANDLE;
-    if (two_pass) {
-        pass2_pipe = get_or_create_pipeline(s, *fmt_cache, PipelineKind::FSR_RCAS_2D);
-        if (!pass2_pipe) {
+            rp_info.fmt_cache = get_or_create_format_cache(s, vk_format);
+            if (!rp_info.fmt_cache) {
+                return false;
+            }
+            rp_info.dst_rp =
+                full_dst_cover ? rp_info.fmt_cache->rp_dont_care : rp_info.fmt_cache->rp_load;
+
+            rp_info.two_pass = (p.mode == UpscalerMode::FSR_1_EASU_RCAS);
+            PipelineKind pass1_kind = PipelineKind::COLOR_BLIT_2D;
+            switch (p.mode) {
+                case UpscalerMode::SGSR_V1:
+                    pass1_kind = is_array ? PipelineKind::SGSR_ARRAY : PipelineKind::SGSR_2D;
+                    break;
+                case UpscalerMode::FSR_1_EASU_ONLY:
+                case UpscalerMode::FSR_1_EASU_RCAS:
+                    pass1_kind = is_array ? PipelineKind::FSR_EASU_ARRAY : PipelineKind::FSR_EASU_2D;
+                    break;
+                case UpscalerMode::OFF:
+                default:
+                    pass1_kind =
+                        is_array ? PipelineKind::COLOR_BLIT_ARRAY : PipelineKind::COLOR_BLIT_2D;
+                    break;
+            }
+
+            rp_info.pass1_pipe = get_or_create_pipeline(s, *rp_info.fmt_cache, pass1_kind);
+            if (!rp_info.pass1_pipe) {
+                return false;
+            }
+
+            if (rp_info.two_pass) {
+                rp_info.pass2_pipe =
+                    get_or_create_pipeline(s, *rp_info.fmt_cache, PipelineKind::FSR_RCAS_2D);
+                if (!rp_info.pass2_pipe) {
+                    return false;
+                }
+                any_two_pass = true;
+                inter_fmt = vk_format;
+                inter_w = std::max(inter_w, p.dst_width);
+                inter_h = std::max(inter_h, p.dst_height);
+                inter_rp = rp_info.fmt_cache->rp_dont_care;
+            }
+
+            rp_info.src_view = get_or_create_image_view(
+                s, p.src_image, vk_format,
+                is_array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
+                0, rp_info.layer_count);
+            VkImageView dst_view = get_or_create_image_view(
+                s, p.dst_image, vk_format, VK_IMAGE_VIEW_TYPE_2D, rp_info.array_idx, 1);
+            if (!rp_info.src_view || !dst_view) {
+                return false;
+            }
+            rp_info.dst_fb = get_or_create_framebuffer(
+                s, rp_info.dst_rp, dst_view, p.dst_width, p.dst_height);
+            if (!rp_info.dst_fb) {
+                return false;
+            }
+
+            const VkImage src_vk_img = u64_to_vk_image(p.src_image);
+            bool found_src = false;
+            for (uint32_t u = 0; u < unique_src_count; ++u) {
+                if (unique_srcs[u].image == src_vk_img) {
+                    unique_srcs[u].layer_count =
+                        std::max(unique_srcs[u].layer_count, rp_info.layer_count);
+                    found_src = true;
+                    break;
+                }
+            }
+            if (!found_src) {
+                unique_srcs[unique_src_count++] = {src_vk_img, rp_info.layer_count};
+            }
+        }
+
+        // Acquire next ring slot and wait ONLY on its own fence (never hold queue mutex across wait)
+        RingSlot& slot = s.ring[s.ring_index];
+        if (slot.fence_in_flight) {
+            if (s.fn.vkWaitForFences(s.device, 1, &slot.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+                PQB_ERROR(TAG, "vkWaitForFences failed on ring slot %u", s.ring_index);
+                return false;
+            }
+            slot.fence_in_flight = false;
+        }
+
+        if (any_two_pass) {
+            if (!ensure_intermediate_target(s, slot.intermediate, inter_fmt, inter_w, inter_h,
+                                            inter_rp)) {
+                return false;
+            }
+        }
+
+        // Update descriptors while this ring slot is guaranteed idle
+        for (uint32_t i = 0; i < batch_count; ++i) {
+            update_sampled_image_descriptor(s, slot.desc_sets[i * 2], resolved[i].src_view);
+            if (resolved[i].two_pass) {
+                update_sampled_image_descriptor(s, slot.desc_sets[i * 2 + 1],
+                                                slot.intermediate.view);
+            }
+        }
+
+        if (s.fn.vkResetCommandBuffer(slot.cmd, 0) != VK_SUCCESS) {
             return false;
         }
-        if (!ensure_intermediate_target(s, vk_format, params.dst_width, params.dst_height,
-                                        fmt_cache->rp_dont_care)) {
+
+        VkCommandBufferBeginInfo begin_ci{};
+        begin_ci.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        begin_ci.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (s.fn.vkBeginCommandBuffer(slot.cmd, &begin_ci) != VK_SUCCESS) {
             return false;
         }
+
+        // Transition each unique src_image once: COLOR_ATTACHMENT_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL
+        for (uint32_t u = 0; u < unique_src_count; ++u) {
+            cmd_transition_image(s, slot.cmd, unique_srcs[u].image, unique_srcs[u].layer_count,
+                                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                 VK_ACCESS_SHADER_READ_BIT,
+                                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        }
+
+        bool inter_read_pending = false;
+        for (uint32_t i = 0; i < batch_count; ++i) {
+            const ResolvedPass& r = resolved[i];
+            const UpscalerPassParams& p = *r.params;
+            const float inv_src_w = 1.0f / static_cast<float>(p.src_width);
+            const float inv_src_h = 1.0f / static_cast<float>(p.src_height);
+
+            UpscalerPushConstants pc1{};
+            pc1.src_uv_rect[0] = static_cast<float>(r.src_rx) * inv_src_w;
+            pc1.src_uv_rect[1] = static_cast<float>(r.src_ry) * inv_src_h;
+            pc1.src_uv_rect[2] = static_cast<float>(r.src_rw) * inv_src_w;
+            pc1.src_uv_rect[3] = static_cast<float>(r.src_rh) * inv_src_h;
+            pc1.src_tex_size[0] = static_cast<float>(p.src_width);
+            pc1.src_tex_size[1] = static_cast<float>(p.src_height);
+            pc1.src_tex_size[2] = inv_src_w;
+            pc1.src_tex_size[3] = inv_src_h;
+            pc1.flags[0] = static_cast<float>(r.array_idx);
+            pc1.flags[1] = p.flip_y ? 1.0f : 0.0f;
+            pc1.flags[2] = static_cast<float>(r.dst_rw);
+            pc1.flags[3] = static_cast<float>(r.dst_rh);
+
+            if (!r.two_pass) {
+                fill_params_color(pc1, p);
+                cmd_draw_fullscreen_pass(s, slot.cmd, r.dst_rp, r.dst_fb,
+                                         p.dst_width, p.dst_height,
+                                         r.pass1_pipe, slot.desc_sets[i * 2], pc1,
+                                         r.dst_rx, r.dst_ry, r.dst_rw, r.dst_rh);
+            } else {
+                // Explicit WAR barrier if an earlier view in this batch read slot.intermediate
+                if (inter_read_pending) {
+                    cmd_transition_image(s, slot.cmd, slot.intermediate.image, 1,
+                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                         VK_ACCESS_SHADER_READ_BIT,
+                                         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+                }
+
+                // Pass 1: EASU into slot.intermediate (identity color grade; color grade runs in Pass 2)
+                fill_identity_color(pc1, p.sharpness);
+                cmd_draw_fullscreen_pass(s, slot.cmd, r.fmt_cache->rp_dont_care,
+                                         slot.intermediate.framebuffer,
+                                         slot.intermediate.width, slot.intermediate.height,
+                                         r.pass1_pipe, slot.desc_sets[i * 2], pc1,
+                                         0, 0, r.dst_rw, r.dst_rh);
+
+                // Transition slot.intermediate: COLOR_ATTACHMENT_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL
+                cmd_transition_image(s, slot.cmd, slot.intermediate.image, 1,
+                                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                     VK_ACCESS_SHADER_READ_BIT,
+                                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+
+                // Pass 2: RCAS + color grading into dst_image
+                const float inv_inter_w = 1.0f / static_cast<float>(slot.intermediate.width);
+                const float inv_inter_h = 1.0f / static_cast<float>(slot.intermediate.height);
+
+                UpscalerPushConstants pc2{};
+                pc2.src_uv_rect[0] = 0.0f;
+                pc2.src_uv_rect[1] = 0.0f;
+                pc2.src_uv_rect[2] = static_cast<float>(r.dst_rw) * inv_inter_w;
+                pc2.src_uv_rect[3] = static_cast<float>(r.dst_rh) * inv_inter_h;
+                pc2.src_tex_size[0] = static_cast<float>(slot.intermediate.width);
+                pc2.src_tex_size[1] = static_cast<float>(slot.intermediate.height);
+                pc2.src_tex_size[2] = inv_inter_w;
+                pc2.src_tex_size[3] = inv_inter_h;
+                fill_params_color(pc2, p);
+                pc2.flags[0] = 0.0f;
+                pc2.flags[1] = 0.0f; // flip_y already applied in Pass 1
+                pc2.flags[2] = static_cast<float>(r.dst_rw);
+                pc2.flags[3] = static_cast<float>(r.dst_rh);
+
+                cmd_draw_fullscreen_pass(s, slot.cmd, r.dst_rp, r.dst_fb,
+                                         p.dst_width, p.dst_height,
+                                         r.pass2_pipe, slot.desc_sets[i * 2 + 1], pc2,
+                                         r.dst_rx, r.dst_ry, r.dst_rw, r.dst_rh);
+                inter_read_pending = true;
+            }
+        }
+
+        // Restore each unique src_image layout once: SHADER_READ_ONLY_OPTIMAL -> COLOR_ATTACHMENT_OPTIMAL
+        for (uint32_t u = 0; u < unique_src_count; ++u) {
+            cmd_transition_image(s, slot.cmd, unique_srcs[u].image, unique_srcs[u].layer_count,
+                                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                 VK_ACCESS_SHADER_READ_BIT,
+                                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+        }
+
+        if (s.fn.vkEndCommandBuffer(slot.cmd) != VK_SUCCESS) {
+            PQB_ERROR(TAG, "vkEndCommandBuffer failed");
+            return false;
+        }
+
+        if (s.fn.vkResetFences(s.device, 1, &slot.fence) != VK_SUCCESS) {
+            PQB_ERROR(TAG, "vkResetFences failed");
+            return false;
+        }
+
+        VkSubmitInfo submit_ci{};
+        submit_ci.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submit_ci.commandBufferCount = 1;
+        submit_ci.pCommandBuffers = &slot.cmd;
+
+        VkResult sub_res = VK_ERROR_UNKNOWN;
+        {
+            std::lock_guard<std::mutex> qlock(vk_get_queue_mutex(vk_handle_to_u64(s.queue)));
+            sub_res = s.fn.vkQueueSubmit(s.queue, 1, &submit_ci, slot.fence);
+        }
+        if (sub_res != VK_SUCCESS) {
+            PQB_ERROR(TAG, "vkQueueSubmit failed (err=%d)", static_cast<int>(sub_res));
+            s.failed = true;
+            return false;
+        }
+
+        slot.fence_in_flight = true;
+        s.ring_index = (s.ring_index + 1) % kRingSize;
     }
 
-    // Create/fetch cached image views and destination framebuffer
-    VkImageView src_view = get_or_create_image_view(
-        s, params.src_image, vk_format,
-        is_array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
-        0, layer_count);
-    VkImageView dst_view = get_or_create_image_view(
-        s, params.dst_image, vk_format, VK_IMAGE_VIEW_TYPE_2D, array_idx, 1);
-    if (!src_view || !dst_view) {
-        return false;
-    }
-
-    VkFramebuffer dst_fb = get_or_create_framebuffer(s, dst_rp, dst_view,
-                                                     params.dst_width, params.dst_height);
-    if (!dst_fb) {
-        return false;
-    }
-
-    // Acquire next ring slot and wait ONLY on its reused fence
-    RingSlot& slot = s.ring[s.ring_index];
-    if (s.fn.vkWaitForFences(s.device, 1, &slot.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
-        PQB_ERROR(TAG, "vkWaitForFences failed on ring slot %u", s.ring_index);
-        return false;
-    }
-
-    // Update descriptors while this ring slot is guaranteed idle
-    update_sampled_image_descriptor(s, slot.desc_sets[0], src_view);
-    if (two_pass) {
-        update_sampled_image_descriptor(s, slot.desc_sets[1], s.intermediate.view);
-    }
-
-    if (s.fn.vkResetCommandBuffer(slot.cmd, 0) != VK_SUCCESS) {
-        return false;
-    }
-
-    VkCommandBufferBeginInfo begin_ci{};
-    begin_ci.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    begin_ci.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (s.fn.vkBeginCommandBuffer(slot.cmd, &begin_ci) != VK_SUCCESS) {
-        return false;
-    }
-
-    const VkImage src_vk_img = u64_to_vk_image(params.src_image);
-
-    // Transition src_image: COLOR_ATTACHMENT_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL
-    cmd_transition_image(s, slot.cmd, src_vk_img, layer_count,
-                         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                         VK_ACCESS_SHADER_READ_BIT,
-                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-
-    const float inv_src_w = 1.0f / static_cast<float>(params.src_width);
-    const float inv_src_h = 1.0f / static_cast<float>(params.src_height);
-
-    UpscalerPushConstants pc1{};
-    pc1.src_uv_rect[0] = static_cast<float>(src_rx) * inv_src_w;
-    pc1.src_uv_rect[1] = static_cast<float>(src_ry) * inv_src_h;
-    pc1.src_uv_rect[2] = static_cast<float>(src_rw) * inv_src_w;
-    pc1.src_uv_rect[3] = static_cast<float>(src_rh) * inv_src_h;
-    pc1.src_tex_size[0] = static_cast<float>(params.src_width);
-    pc1.src_tex_size[1] = static_cast<float>(params.src_height);
-    pc1.src_tex_size[2] = inv_src_w;
-    pc1.src_tex_size[3] = inv_src_h;
-    pc1.flags[0] = static_cast<float>(array_idx);
-    pc1.flags[1] = params.flip_y ? 1.0f : 0.0f;
-    pc1.flags[2] = static_cast<float>(dst_rw);
-    pc1.flags[3] = static_cast<float>(dst_rh);
-
-    if (!two_pass) {
-        fill_params_color(pc1, params);
-        cmd_draw_fullscreen_pass(s, slot.cmd, dst_rp, dst_fb,
-                                 params.dst_width, params.dst_height,
-                                 pass1_pipe, slot.desc_sets[0], pc1,
-                                 dst_rx, dst_ry, dst_rw, dst_rh);
-    } else {
-        // Pass 1: EASU into intermediate image (identity color grade; color grade runs in Pass 2)
-        fill_identity_color(pc1, params.sharpness);
-        cmd_draw_fullscreen_pass(s, slot.cmd, fmt_cache->rp_dont_care, s.intermediate.framebuffer,
-                                 s.intermediate.width, s.intermediate.height,
-                                 pass1_pipe, slot.desc_sets[0], pc1,
-                                 0, 0, dst_rw, dst_rh);
-
-        // Transition intermediate: COLOR_ATTACHMENT_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL
-        cmd_transition_image(s, slot.cmd, s.intermediate.image, 1,
-                             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                             VK_ACCESS_SHADER_READ_BIT,
-                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-
-        // Pass 2: RCAS + color grading into dst_image
-        const float inv_inter_w = 1.0f / static_cast<float>(s.intermediate.width);
-        const float inv_inter_h = 1.0f / static_cast<float>(s.intermediate.height);
-
-        UpscalerPushConstants pc2{};
-        pc2.src_uv_rect[0] = 0.0f;
-        pc2.src_uv_rect[1] = 0.0f;
-        pc2.src_uv_rect[2] = static_cast<float>(dst_rw) * inv_inter_w;
-        pc2.src_uv_rect[3] = static_cast<float>(dst_rh) * inv_inter_h;
-        pc2.src_tex_size[0] = static_cast<float>(s.intermediate.width);
-        pc2.src_tex_size[1] = static_cast<float>(s.intermediate.height);
-        pc2.src_tex_size[2] = inv_inter_w;
-        pc2.src_tex_size[3] = inv_inter_h;
-        fill_params_color(pc2, params);
-        pc2.flags[0] = 0.0f;
-        pc2.flags[1] = 0.0f; // flip_y already applied in Pass 1
-        pc2.flags[2] = static_cast<float>(dst_rw);
-        pc2.flags[3] = static_cast<float>(dst_rh);
-
-        cmd_draw_fullscreen_pass(s, slot.cmd, dst_rp, dst_fb,
-                                 params.dst_width, params.dst_height,
-                                 pass2_pipe, slot.desc_sets[1], pc2,
-                                 dst_rx, dst_ry, dst_rw, dst_rh);
-    }
-
-    // Restore src_image layout: SHADER_READ_ONLY_OPTIMAL -> COLOR_ATTACHMENT_OPTIMAL
-    cmd_transition_image(s, slot.cmd, src_vk_img, layer_count,
-                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                         VK_ACCESS_SHADER_READ_BIT,
-                         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-
-    if (s.fn.vkEndCommandBuffer(slot.cmd) != VK_SUCCESS) {
-        PQB_ERROR(TAG, "vkEndCommandBuffer failed");
-        return false;
-    }
-
-    if (s.fn.vkResetFences(s.device, 1, &slot.fence) != VK_SUCCESS) {
-        PQB_ERROR(TAG, "vkResetFences failed");
-        return false;
-    }
-
-    VkSubmitInfo submit_ci{};
-    submit_ci.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submit_ci.commandBufferCount = 1;
-    submit_ci.pCommandBuffers = &slot.cmd;
-
-    if (s.fn.vkQueueSubmit(s.queue, 1, &submit_ci, slot.fence) != VK_SUCCESS) {
-        PQB_ERROR(TAG, "vkQueueSubmit failed");
-        s.failed = true;
-        return false;
-    }
-
-    s.ring_index = (s.ring_index + 1) % kRingSize;
     return true;
+}
+
+bool vk_upscaler_run_pass(XrSession session, const UpscalerPassParams& params) {
+    return vk_upscaler_run_passes(session, &params, 1);
 }
 
 } // namespace pqb

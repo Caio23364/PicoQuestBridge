@@ -1,4 +1,6 @@
 #version 450
+precision mediump int;
+precision highp float;
 
 // AMD FidelityFX Super Resolution 1.0 — RCAS (Robust Contrast Adaptive Sharpening).
 // 5-tap contrast-adaptive sharpening with noise suppression, followed by 3x3 color
@@ -27,9 +29,9 @@ layout(location = 0) in vec2 vUv;
 layout(location = 0) out vec4 oColor;
 
 // AMD FSR 1.0 RCAS maximum negative lobe limit (0.25 - 1/16).
-const float kRcasLimit = 0.1875;
+const mediump float kRcasLimit = 0.1875;
 
-vec4 sampleSrcClamped(vec2 uv, vec2 uvMin, vec2 uvMax) {
+mediump vec4 sampleSrcClamped(vec2 uv, vec2 uvMin, vec2 uvMax) {
     vec2 cUv = clamp(uv, uvMin, uvMax);
 #if USE_ARRAY == 1
     return texture(uSrcTex, vec3(cUv, pc.flags.x));
@@ -38,29 +40,29 @@ vec4 sampleSrcClamped(vec2 uv, vec2 uvMin, vec2 uvMax) {
 #endif
 }
 
-float calcLuma(vec3 rgb) {
+mediump float calcLuma(mediump vec3 rgb) {
     return 0.5 * rgb.g + 0.25 * (rgb.r + rgb.b);
 }
 
-vec3 applyColorGrade(vec3 c) {
-    vec3 m = vec3(
+mediump vec3 applyColorGrade(mediump vec3 c) {
+    mediump vec3 m = vec3(
         dot(pc.color_row0.xyz, c),
         dot(pc.color_row1.xyz, c),
         dot(pc.color_row2.xyz, c)
     );
     m = max(m, vec3(0.0));
 
-    float gamma = pc.color_row0.w;
+    mediump float gamma = pc.color_row0.w;
     if (abs(gamma - 1.0) > 1e-4 && gamma > 0.0) {
-        m = pow(m, vec3(gamma));
+        m = pow(max(m, vec3(1e-6)), vec3(gamma));
     }
 
-    float contrast = pc.color_row1.w;
+    mediump float contrast = pc.color_row1.w;
     if (abs(contrast - 1.0) > 1e-4) {
-        m = (m - 0.5) * contrast + 0.5;
+        m = max((m - 0.5) * contrast + 0.5, vec3(0.0));
     }
 
-    return clamp(m, vec3(0.0), vec3(1.0));
+    return m;
 }
 
 void main() {
@@ -82,42 +84,42 @@ void main() {
     //       b
     //     d e f
     //       h
-    vec4 sE = sampleSrcClamped(srcUv, uvMin, uvMax);
-    vec3 cB = sampleSrcClamped(srcUv + vec2( 0.0, -1.0) * texelSize, uvMin, uvMax).rgb;
-    vec3 cD = sampleSrcClamped(srcUv + vec2(-1.0,  0.0) * texelSize, uvMin, uvMax).rgb;
-    vec3 cE = sE.rgb;
-    vec3 cF = sampleSrcClamped(srcUv + vec2( 1.0,  0.0) * texelSize, uvMin, uvMax).rgb;
-    vec3 cH = sampleSrcClamped(srcUv + vec2( 0.0,  1.0) * texelSize, uvMin, uvMax).rgb;
+    mediump vec4 sE = sampleSrcClamped(srcUv, uvMin, uvMax);
+    mediump vec3 cB = sampleSrcClamped(srcUv + vec2( 0.0, -1.0) * texelSize, uvMin, uvMax).rgb;
+    mediump vec3 cD = sampleSrcClamped(srcUv + vec2(-1.0,  0.0) * texelSize, uvMin, uvMax).rgb;
+    mediump vec3 cE = sE.rgb;
+    mediump vec3 cF = sampleSrcClamped(srcUv + vec2( 1.0,  0.0) * texelSize, uvMin, uvMax).rgb;
+    mediump vec3 cH = sampleSrcClamped(srcUv + vec2( 0.0,  1.0) * texelSize, uvMin, uvMax).rgb;
 
-    float bL = calcLuma(cB);
-    float dL = calcLuma(cD);
-    float eL = calcLuma(cE);
-    float fL = calcLuma(cF);
-    float hL = calcLuma(cH);
+    mediump float bL = calcLuma(cB);
+    mediump float dL = calcLuma(cD);
+    mediump float eL = calcLuma(cE);
+    mediump float fL = calcLuma(cF);
+    mediump float hL = calcLuma(cH);
 
     // Local noise detection suppresses sharpening on high-frequency grain.
-    float nz = 0.25 * (bL + dL + fL + hL) - eL;
-    float lumaRange = max(max(max(bL, dL), max(eL, fL)), hL)
-                    - min(min(min(bL, dL), min(eL, fL)), hL);
+    mediump float nz = 0.25 * (bL + dL + fL + hL) - eL;
+    mediump float lumaRange = max(max(max(bL, dL), max(eL, fL)), hL)
+                            - min(min(min(bL, dL), min(eL, fL)), hL);
     nz = clamp(abs(nz) / max(lumaRange, 1e-5), 0.0, 1.0);
     nz = -0.5 * nz + 1.0;
 
-    // Min and max of the 4 cardinal neighbors per channel.
-    vec3 mn4 = min(min(cB, cD), min(cF, cH));
-    vec3 mx4 = max(max(cB, cD), max(cF, cH));
+    // Min and max of the 5-tap cross (including center 'e') per channel.
+    mediump vec3 mn4 = min(min(min(cB, cD), min(cF, cH)), cE);
+    mediump vec3 mx4 = max(max(max(cB, cD), max(cF, cH)), cE);
 
     // Compute maximum sharpening lobe without clipping [0, 1].
-    vec3 hitMin = min(mn4, cE) / max(4.0 * mx4, vec3(1e-5));
-    vec3 hitMax = (1.0 - max(mx4, cE)) / min(4.0 * mn4 - 4.0, vec3(-1e-5));
-    vec3 lobeRGB = max(-hitMin, hitMax);
+    mediump vec3 hitMin = mn4 / max(4.0 * mx4, vec3(1e-5));
+    mediump vec3 hitMax = (1.0 - mx4) / min(4.0 * mn4 - 4.0, vec3(-1e-5));
+    mediump vec3 lobeRGB = max(-hitMin, hitMax);
 
-    float sharpness = clamp(pc.color_row2.w, 0.0, 1.0);
-    float lobe = max(-kRcasLimit, min(max(max(lobeRGB.r, lobeRGB.g), lobeRGB.b), 0.0)) * sharpness;
+    mediump float sharpness = clamp(pc.color_row2.w, 0.0, 1.0);
+    mediump float lobe = max(-kRcasLimit, min(max(max(lobeRGB.r, lobeRGB.g), lobeRGB.b), 0.0)) * sharpness;
     lobe *= nz;
 
-    // Resolve sharpened color.
-    float rcpL = 1.0 / (4.0 * lobe + 1.0);
-    vec3 sharpened = clamp((lobe * (cB + cD + cF + cH) + cE) * rcpL, vec3(0.0), vec3(1.0));
+    // Resolve sharpened color while preserving HDR headroom > 1.0.
+    mediump float rcpL = 1.0 / (4.0 * lobe + 1.0);
+    mediump vec3 sharpened = max((lobe * (cB + cD + cF + cH) + cE) * rcpL, vec3(0.0));
 
     oColor = vec4(applyColorGrade(sharpened), sE.a);
 }

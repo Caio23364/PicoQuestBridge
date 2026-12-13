@@ -44,7 +44,22 @@ MODDIR=${0%/*}
       INST_VC=$(dumpsys package com.picoquest.bridge 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/' | tr -dc '0-9')
     fi
     if [ -z "$INST_VC" ] || { [ -n "$MOD_VC" ] && [ "$INST_VC" -lt "$MOD_VC" ] 2>/dev/null; }; then
-      pm install -r "$MODDIR/PicoQuestBridge.apk" >/dev/null 2>&1 || true
+      APK="$MODDIR/PicoQuestBridge.apk"
+      SIZE=$(stat -c%s "$APK" 2>/dev/null || wc -c < "$APK" 2>/dev/null | tr -dc '0-9')
+      INSTALLED=0
+      if [ -n "$SIZE" ] && [ "$SIZE" -gt 0 ] 2>/dev/null; then
+        if pm install -r -S "$SIZE" < "$APK" >/dev/null 2>&1; then
+          INSTALLED=1
+        fi
+      fi
+      if [ "$INSTALLED" -ne 1 ]; then
+        TMP_APK="/data/local/tmp/pqb_install.apk"
+        if cp "$APK" "$TMP_APK" 2>/dev/null; then
+          chmod 0644 "$TMP_APK" 2>/dev/null || true
+          pm install -r "$TMP_APK" >/dev/null 2>&1 || true
+          rm -f "$TMP_APK" 2>/dev/null || true
+        fi
+      fi
     fi
   fi
 ) &

@@ -1,7 +1,6 @@
 package com.picoquest.bridge.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -12,6 +11,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -21,6 +21,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import com.picoquest.bridge.data.AppEntry
 import com.picoquest.bridge.data.ColorSpaceMode
@@ -121,8 +122,7 @@ internal fun GameConfigSheetContent(
             .fillMaxWidth()
             .padding(horizontal = 16.dp)
             .padding(bottom = 20.dp)
-            .verticalScroll(rememberScrollState())
-            .animateContentSize(animationSpec = tween(180)),
+            .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Text(text = app.appName, style = MaterialTheme.typography.titleLarge)
@@ -321,107 +321,39 @@ internal fun GameConfigSheetContent(
 
         HorizontalDivider()
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text("Controller Pose Offsets", style = MaterialTheme.typography.titleSmall)
-            TextButton(
-                onClick = {
-                    config = config.copy(
-                        controllerPitchOffsetDeg = 0f,
-                        controllerYawOffsetDeg = 0f,
-                        controllerRollOffsetDeg = 0f,
-                        controllerPosXOffsetM = 0f,
-                        controllerPosYOffsetM = 0f,
-                        controllerPosZOffsetM = 0f
-                    )
-                },
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                modifier = Modifier.testTag("reset_pose_offsets_button")
-            ) {
-                Text("Reset Offsets", style = MaterialTheme.typography.labelSmall)
-            }
-        }
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            POSE_PRESETS.forEach { preset ->
-                val selected = abs(config.controllerPitchOffsetDeg - preset.pitchDeg) <= 0.5f &&
-                    abs(config.controllerYawOffsetDeg - preset.yawDeg) <= 0.5f &&
-                    abs(config.controllerRollOffsetDeg - preset.rollDeg) <= 0.5f &&
-                    abs(config.controllerPosXOffsetM - preset.posXM) <= 0.002f &&
-                    abs(config.controllerPosYOffsetM - preset.posYM) <= 0.002f &&
-                    abs(config.controllerPosZOffsetM - preset.posZM) <= 0.002f
-                FilterChip(
-                    selected = selected,
-                    onClick = {
-                        config = config.copy(
-                            controllerPitchOffsetDeg = preset.pitchDeg,
-                            controllerYawOffsetDeg = preset.yawDeg,
-                            controllerRollOffsetDeg = preset.rollDeg,
-                            controllerPosXOffsetM = preset.posXM,
-                            controllerPosYOffsetM = preset.posYM,
-                            controllerPosZOffsetM = preset.posZM
-                        )
-                    },
-                    label = { Text(preset.label, style = MaterialTheme.typography.labelSmall) },
-                    modifier = Modifier.height(28.dp)
+        PoseOffsetsSection(
+            pitchDeg = config.controllerPitchOffsetDeg,
+            yawDeg = config.controllerYawOffsetDeg,
+            rollDeg = config.controllerRollOffsetDeg,
+            posXM = config.controllerPosXOffsetM,
+            posYM = config.controllerPosYOffsetM,
+            posZM = config.controllerPosZOffsetM,
+            onPitchChange = { config = config.copy(controllerPitchOffsetDeg = it) },
+            onYawChange = { config = config.copy(controllerYawOffsetDeg = it) },
+            onRollChange = { config = config.copy(controllerRollOffsetDeg = it) },
+            onPosXChange = { config = config.copy(controllerPosXOffsetM = it) },
+            onPosYChange = { config = config.copy(controllerPosYOffsetM = it) },
+            onPosZChange = { config = config.copy(controllerPosZOffsetM = it) },
+            onApplyPreset = { preset ->
+                config = config.copy(
+                    controllerPitchOffsetDeg = preset.pitchDeg,
+                    controllerYawOffsetDeg = preset.yawDeg,
+                    controllerRollOffsetDeg = preset.rollDeg,
+                    controllerPosXOffsetM = preset.posXM,
+                    controllerPosYOffsetM = preset.posYM,
+                    controllerPosZOffsetM = preset.posZM
+                )
+            },
+            onReset = {
+                config = config.copy(
+                    controllerPitchOffsetDeg = 0f,
+                    controllerYawOffsetDeg = 0f,
+                    controllerRollOffsetDeg = 0f,
+                    controllerPosXOffsetM = 0f,
+                    controllerPosYOffsetM = 0f,
+                    controllerPosZOffsetM = 0f
                 )
             }
-        }
-
-        Text("Pitch Rotation: ${config.controllerPitchOffsetDeg.roundToInt()}°", style = MaterialTheme.typography.bodySmall)
-        Slider(
-            value = config.controllerPitchOffsetDeg,
-            onValueChange = { config = config.copy(controllerPitchOffsetDeg = it) },
-            valueRange = -45f..45f
-        )
-
-        Text("Yaw Rotation: ${config.controllerYawOffsetDeg.roundToInt()}°", style = MaterialTheme.typography.bodySmall)
-        Slider(
-            value = config.controllerYawOffsetDeg,
-            onValueChange = { config = config.copy(controllerYawOffsetDeg = it) },
-            valueRange = -45f..45f
-        )
-
-        Text("Roll Rotation: ${config.controllerRollOffsetDeg.roundToInt()}° (mirrored L)", style = MaterialTheme.typography.bodySmall)
-        Slider(
-            value = config.controllerRollOffsetDeg,
-            onValueChange = { config = config.copy(controllerRollOffsetDeg = it) },
-            valueRange = -45f..45f
-        )
-
-        Text("X Position: ${(config.controllerPosXOffsetM * 100f).roundToInt()} cm (mirrored L)", style = MaterialTheme.typography.bodySmall)
-        Slider(
-            value = config.controllerPosXOffsetM,
-            onValueChange = { config = config.copy(controllerPosXOffsetM = it) },
-            valueRange = -0.10f..0.10f
-        )
-
-        Text("Y Position: ${(config.controllerPosYOffsetM * 100f).roundToInt()} cm", style = MaterialTheme.typography.bodySmall)
-        Slider(
-            value = config.controllerPosYOffsetM,
-            onValueChange = { config = config.copy(controllerPosYOffsetM = it) },
-            valueRange = -0.10f..0.10f
-        )
-
-        Text("Z Position: ${(config.controllerPosZOffsetM * 100f).roundToInt()} cm", style = MaterialTheme.typography.bodySmall)
-        Slider(
-            value = config.controllerPosZOffsetM,
-            onValueChange = { config = config.copy(controllerPosZOffsetM = it) },
-            valueRange = -0.10f..0.10f
-        )
-
-        Text(
-            text = "Pose offsets hot-reload live (~1s) while the game is running.",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
         )
 
         HorizontalDivider()
@@ -520,19 +452,12 @@ internal fun GameConfigSheetContent(
                     testTag = "config_upscaler",
                     onSelect = { config = config.copy(upscalerMode = it) }
                 )
-                Text("Resolution Scale: ${(config.resolutionScale * 100f).roundToInt()}%", style = MaterialTheme.typography.bodySmall)
-                Slider(
-                    value = config.resolutionScale,
-                    onValueChange = { config = config.copy(resolutionScale = it) },
-                    valueRange = 0.5f..1.25f,
-                    modifier = Modifier.testTag("config_resolution_scale")
-                )
-                Text("Upscaler Sharpness: ${(config.upscalerSharpness * 100f).roundToInt()}%", style = MaterialTheme.typography.bodySmall)
-                Slider(
-                    value = config.upscalerSharpness,
-                    onValueChange = { config = config.copy(upscalerSharpness = it) },
-                    valueRange = 0f..1f,
-                    modifier = Modifier.testTag("config_upscaler_sharpness")
+                UpscalerSlidersSection(
+                    upscalerActive = config.upscalerMode != UpscalerMode.OFF,
+                    resolutionScale = config.resolutionScale,
+                    upscalerSharpness = config.upscalerSharpness,
+                    onResolutionScaleChange = { config = config.copy(resolutionScale = it) },
+                    onSharpnessChange = { config = config.copy(upscalerSharpness = it) }
                 )
                 EnumChoiceRow(
                     label = "Space Warp",
@@ -636,6 +561,166 @@ internal fun GameConfigSheetContent(
 }
 
 @Composable
+private fun PoseOffsetsSection(
+    pitchDeg: Float,
+    yawDeg: Float,
+    rollDeg: Float,
+    posXM: Float,
+    posYM: Float,
+    posZM: Float,
+    onPitchChange: (Float) -> Unit,
+    onYawChange: (Float) -> Unit,
+    onRollChange: (Float) -> Unit,
+    onPosXChange: (Float) -> Unit,
+    onPosYChange: (Float) -> Unit,
+    onPosZChange: (Float) -> Unit,
+    onApplyPreset: (PosePreset) -> Unit,
+    onReset: () -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Controller Pose Offsets", style = MaterialTheme.typography.titleSmall)
+            TextButton(
+                onClick = onReset,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                modifier = Modifier.testTag("reset_pose_offsets_button")
+            ) {
+                Text("Reset Offsets", style = MaterialTheme.typography.labelSmall)
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            POSE_PRESETS.forEach { preset ->
+                val selected = abs(pitchDeg - preset.pitchDeg) <= 0.5f &&
+                    abs(yawDeg - preset.yawDeg) <= 0.5f &&
+                    abs(rollDeg - preset.rollDeg) <= 0.5f &&
+                    abs(posXM - preset.posXM) <= 0.002f &&
+                    abs(posYM - preset.posYM) <= 0.002f &&
+                    abs(posZM - preset.posZM) <= 0.002f
+                FilterChip(
+                    selected = selected,
+                    onClick = { onApplyPreset(preset) },
+                    label = { Text(preset.label, style = MaterialTheme.typography.labelSmall) },
+                    modifier = Modifier.height(28.dp)
+                )
+            }
+        }
+
+        LabeledSlider(
+            label = "Pitch Rotation: ${pitchDeg.roundToInt()}°",
+            value = pitchDeg,
+            valueRange = -45f..45f,
+            onValueChange = onPitchChange
+        )
+        LabeledSlider(
+            label = "Yaw Rotation: ${yawDeg.roundToInt()}°",
+            value = yawDeg,
+            valueRange = -45f..45f,
+            onValueChange = onYawChange
+        )
+        LabeledSlider(
+            label = "Roll Rotation: ${rollDeg.roundToInt()}° (mirrored L)",
+            value = rollDeg,
+            valueRange = -45f..45f,
+            onValueChange = onRollChange
+        )
+        LabeledSlider(
+            label = "X Position: ${(posXM * 100f).roundToInt()} cm (mirrored L)",
+            value = posXM,
+            valueRange = -0.10f..0.10f,
+            onValueChange = onPosXChange
+        )
+        LabeledSlider(
+            label = "Y Position: ${(posYM * 100f).roundToInt()} cm",
+            value = posYM,
+            valueRange = -0.10f..0.10f,
+            onValueChange = onPosYChange
+        )
+        LabeledSlider(
+            label = "Z Position: ${(posZM * 100f).roundToInt()} cm",
+            value = posZM,
+            valueRange = -0.10f..0.10f,
+            onValueChange = onPosZChange
+        )
+
+        Text(
+            text = "Pose offsets hot-reload live (~1s) while the game is running.",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+@Composable
+private fun UpscalerSlidersSection(
+    upscalerActive: Boolean,
+    resolutionScale: Float,
+    upscalerSharpness: Float,
+    onResolutionScaleChange: (Float) -> Unit,
+    onSharpnessChange: (Float) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (!upscalerActive) {
+            Text(
+                text = "Resolution Scale and Sharpness apply only when an upscaler (SGSR or FSR 1.0) is active.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        LabeledSlider(
+            label = "Resolution Scale: ${(resolutionScale * 100f).roundToInt()}%",
+            value = resolutionScale,
+            valueRange = 0.5f..1.25f,
+            enabled = upscalerActive,
+            modifier = Modifier.testTag("config_resolution_scale"),
+            onValueChange = onResolutionScaleChange
+        )
+        LabeledSlider(
+            label = "Upscaler Sharpness: ${(upscalerSharpness * 100f).roundToInt()}%",
+            value = upscalerSharpness,
+            valueRange = 0f..1f,
+            enabled = upscalerActive,
+            modifier = Modifier.testTag("config_upscaler_sharpness"),
+            onValueChange = onSharpnessChange
+        )
+    }
+}
+
+@Composable
+private fun LabeledSlider(
+    label: String,
+    value: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier,
+    onValueChange: (Float) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Slider(
+            value = value,
+            onValueChange = onValueChange,
+            valueRange = valueRange,
+            enabled = enabled,
+            modifier = modifier
+        )
+    }
+}
+
+@Composable
 private fun RemapToggleRow(
     title: String,
     subtitle: String? = null,
@@ -644,7 +729,14 @@ private fun RemapToggleRow(
     modifier: Modifier = Modifier
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .toggleable(
+                value = checked,
+                role = Role.Switch,
+                onValueChange = onCheckedChange
+            )
+            .padding(vertical = 2.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -660,8 +752,8 @@ private fun RemapToggleRow(
         }
         Switch(
             checked = checked,
-            onCheckedChange = onCheckedChange,
-            modifier = Modifier.scale(0.8f).then(modifier)
+            onCheckedChange = null,
+            modifier = Modifier.scale(0.8f)
         )
     }
 }
@@ -693,6 +785,7 @@ private fun ConfigSectionHeader(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun <T> EnumChoiceRow(
     label: String,
@@ -704,15 +797,21 @@ private fun <T> EnumChoiceRow(
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.testTag(testTag)) {
         Text(label, style = MaterialTheme.typography.bodySmall)
-        values.forEach { value ->
-            FilterChip(
-                selected = selected == value,
-                onClick = { onSelect(value) },
-                label = { Text(labelOf(value), style = MaterialTheme.typography.labelSmall) },
-                modifier = Modifier
-                    .height(30.dp)
-                    .testTag("${testTag}_${value.toString().lowercase()}")
-            )
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            values.forEach { value ->
+                FilterChip(
+                    selected = selected == value,
+                    onClick = { onSelect(value) },
+                    label = { Text(labelOf(value), style = MaterialTheme.typography.labelSmall) },
+                    modifier = Modifier
+                        .height(30.dp)
+                        .testTag("${testTag}_${value.toString().lowercase()}")
+                )
+            }
         }
     }
 }

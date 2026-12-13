@@ -157,4 +157,31 @@ class DiagnosticBundleTest {
             assertFalse(largeText.contains("HEADER-"))
         }
     }
+
+    @Test
+    fun buildZip_tailTruncationPreservesValidUtf8Boundaries() {
+        val outputFile = File(tempFolder.root, "utf8_bundle.zip")
+        // 4-byte emoji ("🚀") repeated so cutting at an unaligned maxEntryBytes hits a continuation byte.
+        val content = "PREFIX-" + "🚀".repeat(12)
+        val rawBytes = content.toByteArray(Charsets.UTF_8)
+        val unalignedLimit = 19 // lands inside a 4-byte UTF-8 sequence from the tail
+
+        val count = DiagnosticBundleExporter.buildZip(
+            outputFile,
+            mapOf("utf8.log" to rawBytes),
+            maxEntryBytes = unalignedLimit
+        )
+        assertEquals(1, count)
+
+        ZipFile(outputFile).use { zip ->
+            val entry = zip.getEntry("utf8.log")
+            assertNotNull(entry)
+            val text = zip.getInputStream(entry).bufferedReader(Charsets.UTF_8).use { it.readText() }
+            assertFalse("Must not contain UTF-8 replacement char", text.contains('\uFFFD'))
+            assertTrue(text.startsWith("[truncated to last "))
+            val body = text.substringAfter('\n')
+            assertTrue(body.isNotEmpty())
+            assertTrue(content.endsWith(body))
+        }
+    }
 }

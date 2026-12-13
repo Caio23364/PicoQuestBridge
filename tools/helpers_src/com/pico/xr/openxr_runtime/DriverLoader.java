@@ -2,6 +2,7 @@ package com.pico.xr.openxr_runtime;
 
 import android.app.Application;
 import android.content.pm.ApplicationInfo;
+import android.os.SystemClock;
 import android.util.Log;
 import dalvik.system.PathClassLoader;
 import java.lang.reflect.Method;
@@ -11,12 +12,15 @@ public final class DriverLoader {
     private static final String RUNTIME_PACKAGE = "com.pico.xr.openxr_runtime";
     private static final String RUNTIME_CLASS = "com.pico.xr.openxr_runtime.DriverLoader";
     private static final String RUNTIME_LIB = "pqb_openxr_pico";
+    private static final long RETRY_COOLDOWN_MS = 1000L;
 
     private static volatile boolean loaded;
     private static volatile Class<?> delegateClass;
     private static volatile Method delegateLoadMethod;
     private static volatile Method delegateGetProcAddrMethod;
     private static volatile boolean delegateResolved;
+    private static long lastLookupFailureMs;
+    private static boolean lookupWarnLogged;
 
     private DriverLoader() {
     }
@@ -28,6 +32,12 @@ public final class DriverLoader {
         synchronized (DriverLoader.class) {
             if (delegateResolved) {
                 return delegateClass;
+            }
+            long now = SystemClock.uptimeMillis();
+            if (lastLookupFailureMs != 0L
+                    && (now - lastLookupFailureMs) >= 0L
+                    && (now - lastLookupFailureMs) < RETRY_COOLDOWN_MS) {
+                return null;
             }
             Application app = null;
             try {
@@ -41,26 +51,37 @@ public final class DriverLoader {
                         PathClassLoader pcl = new PathClassLoader(ai.sourceDir, ai.nativeLibraryDir, bootParent);
                         Class<?> realCls = pcl.loadClass(RUNTIME_CLASS);
                         if (realCls != DriverLoader.class) {
-                            delegateClass = realCls;
+                            Method loadM = null;
+                            Method getProcM = null;
                             try {
-                                delegateLoadMethod = realCls.getMethod("loadXrRuntime", int.class);
+                                loadM = realCls.getMethod("loadXrRuntime", int.class);
                             } catch (Throwable ignored) {
                             }
                             try {
-                                delegateGetProcAddrMethod = realCls.getMethod("getProcAddr", String.class);
+                                getProcM = realCls.getMethod("getProcAddr", String.class);
                             } catch (Throwable ignored) {
                             }
-                            Log.i(TAG, "[DexHelper] Resolved real DriverLoader from " + ai.sourceDir);
+                            if (loadM != null || getProcM != null) {
+                                delegateLoadMethod = loadM;
+                                delegateGetProcAddrMethod = getProcM;
+                                delegateClass = realCls;
+                                delegateResolved = true;
+                                lastLookupFailureMs = 0L;
+                                Log.i(TAG, "[DexHelper] Resolved real DriverLoader from " + ai.sourceDir);
+                                return realCls;
+                            }
                         }
                     }
+                    lastLookupFailureMs = now;
                 }
             } catch (Throwable t) {
-                Log.w(TAG, "[DexHelper] Real DriverLoader lookup skipped: " + t.getMessage());
+                lastLookupFailureMs = now;
+                if (!lookupWarnLogged) {
+                    lookupWarnLogged = true;
+                    Log.w(TAG, "[DexHelper] Real DriverLoader lookup deferred: " + t.getMessage());
+                }
             }
-            if (app != null) {
-                delegateResolved = true;
-            }
-            return delegateClass;
+            return null;
         }
     }
 
@@ -92,6 +113,7 @@ public final class DriverLoader {
                 Log.e(TAG, "[DexHelper] Delegate getProcAddr failed: " + t.getMessage());
             }
         }
+        load();
         return 0L;
     }
 

@@ -17,14 +17,18 @@ object MetaOsCatalog {
     const val VIRTUAL_ACCESS_TOKEN = "OC|pqb_simulated_access_token_0001"
     const val VIRTUAL_DEVICE_TOKEN = "OC|pqb_simulated_device_token_0001"
     const val VIRTUAL_ATTESTATION_TOKEN = "pqb_simulated_integrity_attestation"
+    const val QUEST3_OS_API_VERSION = 160
+    const val QUEST3_VROS_BUILD_VERSION = 210
     const val QUEST2_OS_API_VERSION = 160
     const val QUEST2_VROS_BUILD_VERSION = 210
+    const val QUEST1_OS_API_VERSION = 66
+    const val QUEST1_VROS_BUILD_VERSION = 50
     const val QUEST3_FINGERPRINT =
         "oculus/eureka/eureka:14/UP1A.231005.007.A1/52371960020200150:user/release-keys"
     const val QUEST2_FINGERPRINT =
         "oculus/hollywood/hollywood:14/UP1A.231005.007.A1/52371960020200150:user/release-keys"
     const val QUEST1_FINGERPRINT =
-        "oculus/monterey/monterey:10/QQ3A.200805.001/52371960020200150:user/release-keys"
+        "oculus/monterey/monterey:10/QQ3A.200805.001/49873380005100150:user/release-keys"
 
     data class SimulatedPackageSpec(
         val packageName: String,
@@ -474,6 +478,8 @@ object MetaOsCatalog {
         val device: String
         val board: String
         val fp: String
+        val osApiVersion: Int
+        val vrosBuildVersion: Int
         when (profile) {
             SpoofProfile.DISABLED -> return emptyMap()
             SpoofProfile.QUEST_3 -> {
@@ -481,18 +487,24 @@ object MetaOsCatalog {
                 device = "eureka"
                 board = "kalama"
                 fp = QUEST3_FINGERPRINT
+                osApiVersion = QUEST3_OS_API_VERSION
+                vrosBuildVersion = QUEST3_VROS_BUILD_VERSION
             }
             SpoofProfile.QUEST_2 -> {
                 model = "Quest 2"
                 device = "hollywood"
                 board = "kona"
                 fp = QUEST2_FINGERPRINT
+                osApiVersion = QUEST2_OS_API_VERSION
+                vrosBuildVersion = QUEST2_VROS_BUILD_VERSION
             }
             SpoofProfile.QUEST_1 -> {
                 model = "Quest"
                 device = "monterey"
                 board = "napali"
                 fp = QUEST1_FINGERPRINT
+                osApiVersion = QUEST1_OS_API_VERSION
+                vrosBuildVersion = QUEST1_VROS_BUILD_VERSION
             }
         }
         return mapOf(
@@ -521,8 +533,8 @@ object MetaOsCatalog {
             "ro.build.fingerprint" to fp,
             "ro.system.build.fingerprint" to fp,
             "ro.system_ext.build.fingerprint" to fp,
-            "ro.ovr.os.api.version" to QUEST2_OS_API_VERSION.toString(),
-            "ro.vros.build.version" to QUEST2_VROS_BUILD_VERSION.toString(),
+            "ro.ovr.os.api.version" to osApiVersion.toString(),
+            "ro.vros.build.version" to vrosBuildVersion.toString(),
             "ro.ovr.displaydensity" to "25.5",
             "ro.vros.composer.orientation" to "ROTATION_270",
             "persist.ovr.nux_flow_version" to "2"

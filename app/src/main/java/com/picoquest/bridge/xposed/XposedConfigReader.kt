@@ -10,6 +10,8 @@ import de.robv.android.xposed.XSharedPreferences
 import de.robv.android.xposed.XposedHelpers
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 object XposedConfigReader {
     private const val TAG = "PicoQuestBridge"
@@ -31,6 +33,13 @@ object XposedConfigReader {
     @Volatile private var cachedPrefs: XSharedPreferences? = null
     @Volatile private var cachedSystemContext: Context? = null
     private val loggedSources = ConcurrentHashMap.newKeySet<String>()
+    private val refreshExecutor: ExecutorService by lazy {
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "pqb-xposed-config").apply {
+                isDaemon = true
+            }
+        }
+    }
 
     private fun systemContext(): Context? {
         cachedSystemContext?.let { return it }
@@ -179,14 +188,17 @@ object XposedConfigReader {
         },
         onStaleRetained = {
             Log.w(TAG, "[Xposed][Config] proc=$processTag all sources failed; retaining stale snapshot")
-        }
+        },
+        refreshExecutor = { runnable -> refreshExecutor.execute(runnable) }
     )
+
+    fun prefetchAsync() = resolver.prefetchAsync()
 
     fun snapshot(): ConfigSnapshot = resolver.snapshot()
 
     fun loadForPackage(packageName: String): PackageConfig? {
         if (packageName == MODULE_PACKAGE) return null
-        val snap = resolver.snapshot()
+        val snap = resolver.snapshotBlockingIfCold()
         if (snap.bridgeDisabled) return null
         return snap.configs[packageName]?.takeIf { it.enabled }
     }
@@ -199,7 +211,7 @@ object XposedConfigReader {
 
     fun enabledPackages(): Set<String> = resolver.snapshot().activePackages
 
-    fun isModuleDisabled(): Boolean = resolver.snapshot().bridgeDisabled
+    fun isModuleDisabled(): Boolean = resolver.snapshotBlockingIfCold().bridgeDisabled
 
     fun isFileLogEnabled(): Boolean = resolver.snapshot().fileLogEnabled
 

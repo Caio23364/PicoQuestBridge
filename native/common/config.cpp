@@ -5,30 +5,10 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
-#include <sstream>
 
 namespace pqb {
 
 namespace {
-
-std::string read_file(const char* path) {
-    std::ifstream ifs(path);
-    if (!ifs.is_open()) return {};
-    std::ostringstream oss;
-    oss << ifs.rdbuf();
-    return oss.str();
-}
-
-// Prefer the world-traversable runtime dir; fall back to the restricted
-// legacy dir only for callers (root companion) that can still reach it.
-std::string read_first_available() {
-    std::string p = std::string(kRuntimeDir) + "/" + kConfigName;
-    std::string json = read_file(p.c_str());
-    if (!json.empty()) return json;
-    p = std::string(kLegacyDir) + "/" + kConfigName;
-    return read_file(p.c_str());
-}
 
 // Advances past a quoted JSON string starting at open_quote_idx ('"'), returning index of closing '"'.
 size_t skip_json_string(const std::string& s, size_t open_quote_idx) {
@@ -182,6 +162,7 @@ float clamp_finite(float val, float min_val, float max_val, float def_val) {
 
 bool parse_package_config(const std::string& json, const std::string& package_name,
                           PackageConfig& out_config) {
+    out_config = PackageConfig{};
     if (json.empty() || package_name.empty()) return false;
 
     size_t root_start = json.find('{');
@@ -208,12 +189,18 @@ bool parse_package_config(const std::string& json, const std::string& package_na
     }
 
     out_config.swap_grip_trigger = extract_bool(block, "swapGripTrigger", false);
-    out_config.controller_pitch_offset_deg = extract_float(block, "controllerPitchOffsetDeg", 0.0f);
-    out_config.controller_yaw_offset_deg = extract_float(block, "controllerYawOffsetDeg", 0.0f);
-    out_config.controller_roll_offset_deg = extract_float(block, "controllerRollOffsetDeg", 0.0f);
-    out_config.controller_pos_x_offset_m = extract_float(block, "controllerPosXOffsetM", 0.0f);
-    out_config.controller_pos_y_offset_m = extract_float(block, "controllerPosYOffsetM", 0.0f);
-    out_config.controller_pos_z_offset_m = extract_float(block, "controllerPosZOffsetM", 0.0f);
+    out_config.controller_pitch_offset_deg = clamp_finite(
+        extract_float(block, "controllerPitchOffsetDeg", 0.0f), -180.0f, 180.0f, 0.0f);
+    out_config.controller_yaw_offset_deg = clamp_finite(
+        extract_float(block, "controllerYawOffsetDeg", 0.0f), -180.0f, 180.0f, 0.0f);
+    out_config.controller_roll_offset_deg = clamp_finite(
+        extract_float(block, "controllerRollOffsetDeg", 0.0f), -180.0f, 180.0f, 0.0f);
+    out_config.controller_pos_x_offset_m = clamp_finite(
+        extract_float(block, "controllerPosXOffsetM", 0.0f), -1.0f, 1.0f, 0.0f);
+    out_config.controller_pos_y_offset_m = clamp_finite(
+        extract_float(block, "controllerPosYOffsetM", 0.0f), -1.0f, 1.0f, 0.0f);
+    out_config.controller_pos_z_offset_m = clamp_finite(
+        extract_float(block, "controllerPosZOffsetM", 0.0f), -1.0f, 1.0f, 0.0f);
     out_config.target_refresh_rate = extract_int(block, "targetRefreshRate", 0);
     out_config.emulate_foveation = extract_bool(block, "emulateFoveation", true);
     out_config.ignore_unsupported_fb_ext = extract_bool(block, "ignoreUnsupportedFbExt", true);
@@ -261,12 +248,6 @@ bool parse_package_config(const std::string& json, const std::string& package_na
     out_config.enable_ovr_platform_shim = extract_bool(block, "enableOvrPlatformShim", true);
 
     return true;
-}
-
-bool load_package_config(const std::string& package_name, PackageConfig& out_config) {
-    std::string json = read_first_available();
-    if (json.empty()) return false;
-    return parse_package_config(json, package_name, out_config);
 }
 
 } // namespace pqb

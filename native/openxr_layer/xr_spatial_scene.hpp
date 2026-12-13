@@ -131,10 +131,17 @@ struct XrEventDataSpaceDiscoveryCompleteMETA {
 };
 
 // XR_META_spatial_entity_persistence (ext 260)
-constexpr XrStructureType XR_TYPE_SPACES_SAVE_INFO_META = 1000259000;
-constexpr XrStructureType XR_TYPE_EVENT_DATA_SPACES_SAVE_RESULT_META = 1000259001;
-constexpr XrStructureType XR_TYPE_SPACES_ERASE_INFO_META = 1000259002;
-constexpr XrStructureType XR_TYPE_EVENT_DATA_SPACES_ERASE_RESULT_META = 1000259003;
+constexpr XrStructureType XR_TYPE_SYSTEM_SPACE_PERSISTENCE_PROPERTIES_META = 1000259000;
+constexpr XrStructureType XR_TYPE_SPACES_SAVE_INFO_META = 1000259001;
+constexpr XrStructureType XR_TYPE_EVENT_DATA_SPACES_SAVE_RESULT_META = 1000259002;
+constexpr XrStructureType XR_TYPE_SPACES_ERASE_INFO_META = 1000259003;
+constexpr XrStructureType XR_TYPE_EVENT_DATA_SPACES_ERASE_RESULT_META = 1000259004;
+
+struct XrSystemSpacePersistencePropertiesMETA {
+    XrStructureType type;
+    void* next;
+    XrBool32 supportsSpacePersistence;
+};
 
 struct XrSpacesSaveInfoMETA {
     XrStructureType type;
@@ -170,14 +177,33 @@ struct XrEventDataSpacesEraseResultMETA {
 // Public Spatial Scene Subsystem API
 // ============================================================================
 
+struct SpatialSceneNativeCaps {
+    bool spatial_entity = false;
+    bool query = false;
+    bool storage = false;
+    bool storage_batch = false;
+    bool container = false;
+    bool user = false;
+    bool sharing = false;
+    bool scene = false;
+    bool scene_capture = false;
+    bool mesh = false;
+    bool discovery = false;
+    bool persistence = false;
+};
+
 void xr_spatial_scene_apply_config(const PackageConfig& cfg);
 void xr_spatial_scene_set_package_name(const std::string& package_name);
 void xr_spatial_scene_set_storage_root(const std::string& root_dir);
+void xr_spatial_scene_set_stage_space(XrSpace stage_space);
 
-void xr_spatial_scene_on_instance_created(XrInstance instance, PFN_xrGetInstanceProcAddr gipa);
+void xr_spatial_scene_on_instance_created(XrInstance instance,
+                                          PFN_xrGetInstanceProcAddr gipa,
+                                          const SpatialSceneNativeCaps& native_caps = {});
 void xr_spatial_scene_on_session_created(XrSession session, float bounds_w, float bounds_d);
 void xr_spatial_scene_on_session_destroyed(XrSession session);
 void xr_spatial_scene_on_instance_destroyed();
+void xr_spatial_scene_fill_system_properties(void* system_properties_next);
 
 bool xr_spatial_scene_is_synthetic_space(XrSpace space);
 bool xr_spatial_scene_locate_space(XrSpace space,

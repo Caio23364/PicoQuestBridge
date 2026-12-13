@@ -203,4 +203,117 @@ class ConfigSnapshotResolverTest {
         assertEquals(setOf("com.new.game"), third.activePackages)
         assertEquals(2, sources.configReads)
     }
+
+    @Test
+    fun `boot-loop disable file unconditionally overrides Settings Global and XSharedPreferences`() {
+        val sources = FakeSources().apply {
+            settingsDisabled = false
+            prefsDisabled = false
+            settingsConfig = ConfigContract.encodeCompact(
+                mapOf("com.bb.Anemirror" to PackageConfig(enabled = true))
+            )
+            existingFiles.add(ConfigSnapshotResolver.PRIMARY_DISABLE_PATH)
+        }
+        val resolver = ConfigSnapshotResolver(sources, elapsedRealtimeMs = { 1000L })
+        val primarySnap = resolver.snapshot()
+        assertTrue(primarySnap.bridgeDisabled)
+        assertTrue(primarySnap.activePackages.isEmpty())
+
+        sources.existingFiles.clear()
+        sources.existingFiles.add(ConfigSnapshotResolver.FALLBACK_DISABLE_PATH)
+        resolver.invalidate()
+        val fallbackSnap = resolver.snapshot()
+        assertTrue(fallbackSnap.bridgeDisabled)
+        assertTrue(fallbackSnap.activePackages.isEmpty())
+    }
+
+    @Test
+    fun `re-entrancy guard prevents StackOverflowError and returns lastSnapshot or empty`() {
+        var nowMs = 1000L
+        lateinit var resolver: ConfigSnapshotResolver
+        var reentrantSnap: ConfigSnapshot? = null
+        var triggerReentrant = true
+
+        val sources = object : ConfigSources {
+            var gen = "1"
+            var cfg = ConfigContract.encodeCompact(mapOf("com.first.app" to PackageConfig(enabled = true)))
+            override fun readSettingsGeneration(): String = gen
+            override fun readSettingsConfig(): String {
+                if (triggerReentrant) {
+                    triggerReentrant = false
+                    reentrantSnap = resolver.snapshot()
+                }
+                return cfg
+            }
+            override fun readSettingsDisabled(): Boolean = false
+            override fun readSettingsFileLog(): Boolean = false
+            override fun readXposedPrefsConfig(): String? = null
+            override fun readXposedPrefsEnabledSet(): Set<String>? = null
+            override fun readXposedPrefsDisabled(): Boolean? = null
+            override fun readXposedPrefsFileLog(): Boolean? = null
+            override fun readFileConfig(path: String): String? = null
+            override fun fileExists(path: String): Boolean = false
+            override fun readFileText(path: String): String? = null
+        }
+
+        resolver = ConfigSnapshotResolver(sources, elapsedRealtimeMs = { nowMs }, probeIntervalMs = 400L)
+
+        // Cold start re-entrancy: inner call must return empty snapshot without recursing.
+        val first = resolver.snapshot()
+        assertEquals("none", reentrantSnap?.source)
+        assertTrue(reentrantSnap?.activePackages?.isEmpty() == true)
+        assertEquals(setOf("com.first.app"), first.activePackages)
+
+        // Warm re-entrancy: inner call must return previous lastSnapshot without recursing.
+        sources.gen = "2"
+        sources.cfg = ConfigContract.encodeCompact(mapOf("com.second.app" to PackageConfig(enabled = true)))
+        triggerReentrant = true
+        nowMs = 1500L
+        val second = resolver.snapshot()
+        assertEquals(setOf("com.first.app"), reentrantSnap?.activePackages)
+        assertEquals(setOf("com.second.app"), second.activePackages)
+    }
+
+    @Test
+    fun `async refreshExecutor stays non-blocking and deduplicates in-flight refreshes`() {
+        var nowMs = 1000L
+        val queuedTasks = mutableListOf<Runnable>()
+        val sources = FakeSources().apply {
+            settingsGeneration = "10"
+            settingsConfig = ConfigContract.encodeCompact(
+                mapOf("com.async.game" to PackageConfig(enabled = true))
+            )
+        }
+        val resolver = ConfigSnapshotResolver(
+            sources = sources,
+            elapsedRealtimeMs = { nowMs },
+            probeIntervalMs = 400L,
+            refreshExecutor = { task -> queuedTasks.add(task) }
+        )
+
+        val cold1 = resolver.snapshot()
+        val cold2 = resolver.snapshot()
+        assertEquals("none", cold1.source)
+        assertEquals("none", cold2.source)
+        assertEquals(1, queuedTasks.size)
+
+        queuedTasks.removeAt(0).run()
+        val warm = resolver.snapshot()
+        assertEquals(ConfigSnapshotResolver.SOURCE_SETTINGS_GLOBAL, warm.source)
+        assertEquals(setOf("com.async.game"), warm.activePackages)
+
+        // Advance past probe interval: returns stale snapshot lock-free while scheduling single background refresh.
+        sources.settingsGeneration = "11"
+        sources.settingsConfig = ConfigContract.encodeCompact(
+            mapOf("com.async.updated" to PackageConfig(enabled = true))
+        )
+        nowMs = 1500L
+        val staleWhileRefreshing = resolver.snapshot()
+        assertEquals(setOf("com.async.game"), staleWhileRefreshing.activePackages)
+        assertEquals(1, queuedTasks.size)
+
+        queuedTasks.removeAt(0).run()
+        val updated = resolver.snapshot()
+        assertEquals(setOf("com.async.updated"), updated.activePackages)
+    }
 }

@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
+import os
+import shutil
 import sys
+import tempfile
 
 import lief
 
@@ -36,7 +39,19 @@ def main() -> int:
             dyn.name = needed_map[dyn.name]
             patched += 1
 
-    binary.write(path)
+    abs_path = os.path.abspath(path)
+    parent_dir = os.path.dirname(abs_path)
+    base_name = os.path.basename(abs_path)
+    fd, tmp_path = tempfile.mkstemp(prefix=f".{base_name}.", suffix=".tmp", dir=parent_dir)
+    os.close(fd)
+    try:
+        binary.write(tmp_path)
+        shutil.copymode(abs_path, tmp_path)
+        os.replace(tmp_path, abs_path)
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
     print(f"{path}: SONAME -> {soname} (needed patched: {patched})")
     return 0
 

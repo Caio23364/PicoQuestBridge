@@ -71,21 +71,39 @@ libpqb_ovrplatform_meta.so
 libpqb_ovrplatform_meta_q1.so
 libpqb_pxrplatform.so
 libpico_vrapi_shim.so
-libpqb_pxr_api.so
-libpico_openxr_layer.so"
+libpqb_pxr_api.so"
+
+check_public_src() {
+  [ -n "$1" ] && [ -f "$1" ] && grep -qxF "libc.so" "$1" 2>/dev/null
+}
 
 PUBLIC_SRC=""
-for cand in \
-  /sbin/.magisk/mirror/system/etc/public.libraries.txt \
-  /sbin/.magisk/mirror/system_root/system/etc/public.libraries.txt \
-  /debug_ramdisk/.magisk/mirror/system/etc/public.libraries.txt \
-  /system_root/system/etc/public.libraries.txt \
-  /system/etc/public.libraries.txt; do
-  if [ -f "$cand" ] && grep -qxF "libc.so" "$cand" 2>/dev/null; then
-    PUBLIC_SRC="$cand"
-    break
-  fi
-done
+MAGISK_PATH="$(magisk --path 2>/dev/null | tr -d '\r\n')"
+if [ -n "$MAGISK_PATH" ]; then
+  for cand in \
+    "$MAGISK_PATH/.magisk/mirror/system/etc/public.libraries.txt" \
+    "$MAGISK_PATH/.magisk/mirror/system_root/system/etc/public.libraries.txt"; do
+    if check_public_src "$cand"; then
+      PUBLIC_SRC="$cand"
+      break
+    fi
+  done
+fi
+
+if [ -z "$PUBLIC_SRC" ]; then
+  for cand in \
+    /sbin/.magisk/mirror/system/etc/public.libraries.txt \
+    /sbin/.magisk/mirror/system_root/system/etc/public.libraries.txt \
+    /debug_ramdisk/.magisk/mirror/system/etc/public.libraries.txt \
+    /debug_ramdisk/.magisk/mirror/system_root/system/etc/public.libraries.txt \
+    /system_root/system/etc/public.libraries.txt \
+    /system/etc/public.libraries.txt; do
+    if check_public_src "$cand"; then
+      PUBLIC_SRC="$cand"
+      break
+    fi
+  done
+fi
 
 PUBLIC_DST="$MODPATH/system/etc/public.libraries.txt"
 mkdir -p "$MODPATH/system/etc"
@@ -115,6 +133,10 @@ if [ -d "$MODPATH/system/lib64" ]; then
   for entry in "$MODPATH/system/lib64"/*.so; do
     [ -e "$entry" ] || [ -L "$entry" ] || continue
     name="$(basename "$entry")"
+    if [ "$name" = "libpxr_api.so" ]; then
+      rm -f "$entry" 2>/dev/null || true
+      continue
+    fi
     if ! grep -qE "^${name}([[:space:]]|$)" "$PUBLIC_DST" 2>/dev/null; then
       printf '%s 64\n' "$name" >> "$PUBLIC_DST"
       ui_print "- public.libraries.txt += $name 64"

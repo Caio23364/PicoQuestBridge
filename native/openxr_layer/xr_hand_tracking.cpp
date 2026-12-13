@@ -5,6 +5,7 @@
 #include "logger.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -49,7 +50,9 @@ struct AimSmooth {
 
 struct State {
     std::mutex mu;
+    bool emulate = true;
     bool fallback = false;
+    std::atomic<bool> fallback_atomic{false};
     bool native_ext = false, native_aim = false, native_caps = false, native_mesh = false;
     PFN_create n_create = nullptr;
     PFN_destroy n_destroy = nullptr;
@@ -75,9 +78,12 @@ XrQuaternionf qmul(const XrQuaternionf& a, const XrQuaternionf& b) {
 }
 XrQuaternionf qconj(const XrQuaternionf& q) { return {-q.x, -q.y, -q.z, q.w}; }
 XrVector3f qrot(const XrQuaternionf& q, const XrVector3f& v) {
-    XrQuaternionf p{v.x, v.y, v.z, 0.f};
-    XrQuaternionf r = qmul(qmul(q, p), qconj(q));
-    return {r.x, r.y, r.z};
+    const float tx = 2.0f * (q.y * v.z - q.z * v.y);
+    const float ty = 2.0f * (q.z * v.x - q.x * v.z);
+    const float tz = 2.0f * (q.x * v.y - q.y * v.x);
+    return {v.x + q.w * tx + (q.y * tz - q.z * ty),
+            v.y + q.w * ty + (q.z * tx - q.x * tz),
+            v.z + q.w * tz + (q.x * ty - q.y * tx)};
 }
 XrQuaternionf qnorm(XrQuaternionf q) {
     float n = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
@@ -173,30 +179,45 @@ T* find_in_chain(void* next, XrStructureType type) {
 }
 
 // -------------------------------------------------------- derived data ----
-void fill_aim(int hi, const XrHandJointLocationsEXT* loc, XrHandTrackingAimStateFB* aim) {
-    State& g = S();
+void fill_aim(AimSmooth& sm, const XrHandJointLocationsEXT* loc, XrHandTrackingAimStateFB* aim) {
     aim->status = 0;
     aim->pinchStrengthIndex = aim->pinchStrengthMiddle = 0;
     aim->pinchStrengthRing = aim->pinchStrengthLittle = 0;
     if (!loc->isActive || loc->jointCount < kJoints || !loc->jointLocations) {
         aim->aimPose = {{0, 0, 0, 1}, {0, 0, 0}};
-        g.aim[hi].init = false;
+        sm.init = false;
         return;
     }
     const auto* j = loc->jointLocations;
+    const bool thumb_valid =
+        (j[XR_HAND_JOINT_THUMB_TIP_EXT].locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0;
     const XrVector3f& thumb = j[XR_HAND_JOINT_THUMB_TIP_EXT].pose.position;
-    auto pinch = [&](XrHandJointEXT tip) {
+    auto pinch = [&](XrHandJointEXT tip) -> float {
+        if (!thumb_valid || (j[tip].locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) == 0) {
+            return 0.0f;
+        }
         return smoothstep(0.055f, 0.015f, dist(thumb, j[tip].pose.position));
     };
     aim->pinchStrengthIndex = pinch(XR_HAND_JOINT_INDEX_TIP_EXT);
     aim->pinchStrengthMiddle = pinch(XR_HAND_JOINT_MIDDLE_TIP_EXT);
     aim->pinchStrengthRing = pinch(XR_HAND_JOINT_RING_TIP_EXT);
     aim->pinchStrengthLittle = pinch(XR_HAND_JOINT_LITTLE_TIP_EXT);
-    aim->status = XR_HAND_TRACKING_AIM_COMPUTED_BIT_FB | XR_HAND_TRACKING_AIM_VALID_BIT_FB;
+    aim->status = XR_HAND_TRACKING_AIM_COMPUTED_BIT_FB;
     if (aim->pinchStrengthIndex > 0.8f) aim->status |= XR_HAND_TRACKING_AIM_INDEX_PINCHING_BIT_FB;
     if (aim->pinchStrengthMiddle > 0.8f) aim->status |= XR_HAND_TRACKING_AIM_MIDDLE_PINCHING_BIT_FB;
     if (aim->pinchStrengthRing > 0.8f) aim->status |= XR_HAND_TRACKING_AIM_RING_PINCHING_BIT_FB;
     if (aim->pinchStrengthLittle > 0.8f) aim->status |= XR_HAND_TRACKING_AIM_LITTLE_PINCHING_BIT_FB;
+
+    const XrSpaceLocationFlags wrist_req =
+        XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
+    if ((j[XR_HAND_JOINT_WRIST_EXT].locationFlags & wrist_req) != wrist_req ||
+        (j[XR_HAND_JOINT_INDEX_PROXIMAL_EXT].locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) == 0) {
+        aim->aimPose = {{0, 0, 0, 1}, {0, 0, 0}};
+        sm.init = false;
+        return;
+    }
+
+    aim->status |= XR_HAND_TRACKING_AIM_VALID_BIT_FB;
 
     // Aim origin: between index proximal and wrist, orientation from the wrist.
     XrPosef target;
@@ -205,7 +226,6 @@ void fill_aim(int hi, const XrHandJointLocationsEXT* loc, XrHandTrackingAimState
     target.position = {(wrist.position.x + ip.x) * 0.5f, (wrist.position.y + ip.y) * 0.5f,
                        (wrist.position.z + ip.z) * 0.5f};
     target.orientation = wrist.orientation;
-    AimSmooth& sm = g.aim[hi];
     if (!sm.init) {
         sm.pose = target;
         sm.init = true;
@@ -249,14 +269,7 @@ void fill_capsules(const XrHandJointLocationsEXT* loc, XrHandTrackingCapsulesSta
 }
 
 // ------------------------------------------------------------- synthesis ----
-void synth_locate(const Tracker& t, XrHandJointLocationsEXT* loc) {
-    State& g = S();
-    const int hi = is_left(t.hand) ? 0 : 1;
-    CtrlState c;
-    {
-        std::lock_guard<std::mutex> lk(g.mu);
-        c = g.ctrl[hi];
-    }
+void synth_locate(const Tracker& t, const CtrlState& c, XrHandJointLocationsEXT* loc) {
     if (!c.valid) {
         loc->isActive = XR_FALSE;
         for (uint32_t i = 0; i < loc->jointCount && loc->jointLocations; ++i)
@@ -406,25 +419,86 @@ XrResult hook_locate(XrHandTrackerEXT h, const XrHandJointsLocateInfoEXT* info,
                      XrHandJointLocationsEXT* loc) {
     State& g = S();
     if (!info || !loc || loc->type != XR_TYPE_HAND_JOINT_LOCATIONS_EXT) return XR_ERROR_VALIDATION_FAILURE;
-    Tracker t;
-    if (!find_tracker(h, t)) return XR_ERROR_HANDLE_INVALID;
     if (loc->jointCount < kJoints || !loc->jointLocations) return XR_ERROR_VALIDATION_FAILURE;
-    PFN_locate nl;
-    bool na, nc;
+
+    Tracker t{};
+    PFN_locate nl = nullptr;
+    bool na = false, nc = false, nm = false, em = false;
+    CtrlState ctrl_snap{};
+    AimSmooth aim_snap{};
     {
         std::lock_guard<std::mutex> lk(g.mu);
+        auto it = std::find_if(g.trackers.begin(), g.trackers.end(),
+                               [&](const Tracker& x) { return x.handle == h; });
+        if (it == g.trackers.end()) return XR_ERROR_HANDLE_INVALID;
+        t = *it;
         nl = g.n_locate;
         na = g.native_aim;
         nc = g.native_caps;
+        nm = g.native_mesh;
+        em = g.emulate;
+        const int hi = is_left(t.hand) ? 0 : 1;
+        ctrl_snap = g.ctrl[hi];
+        aim_snap = g.aim[hi];
     }
+
     XrResult r = XR_SUCCESS;
     if (t.native) {
         if (!nl) return XR_ERROR_FUNCTION_UNSUPPORTED;
+
+        // Temporarily unlink unsupported FB structs before calling native xrLocateHandJointsEXT,
+        // then restore the caller's exact next pointers immediately after.
+        struct SavedNext {
+            BaseOut* node;
+            void* orig_next;
+        };
+        SavedNext saved[16]{};
+        size_t saved_count = 0;
+        void* orig_head = loc->next;
+
+        auto should_strip = [&](XrStructureType type) -> bool {
+            if (type == XR_TYPE_HAND_TRACKING_AIM_STATE_FB && !na) return true;
+            if (type == XR_TYPE_HAND_TRACKING_CAPSULES_STATE_FB && !nc) return true;
+            if (type == XR_TYPE_HAND_TRACKING_SCALE_FB && !nm) return true;
+            return false;
+        };
+
+        BaseOut* prev = nullptr;
+        BaseOut* cur = static_cast<BaseOut*>(loc->next);
+        uint32_t depth = 0;
+        while (cur != nullptr && depth < 16) {
+            BaseOut* nxt = static_cast<BaseOut*>(cur->next);
+            if (should_strip(cur->type)) {
+                if (saved_count < 16) {
+                    saved[saved_count++] = {cur, cur->next};
+                }
+                if (prev == nullptr) {
+                    loc->next = nxt;
+                } else {
+                    if (saved_count < 16) {
+                        saved[saved_count++] = {prev, prev->next};
+                    }
+                    prev->next = nxt;
+                }
+            } else {
+                prev = cur;
+            }
+            cur = nxt;
+            ++depth;
+        }
+
         r = nl(h, info, loc);
+
+        loc->next = orig_head;
+        for (size_t i = saved_count; i > 0; --i) {
+            saved[i - 1].node->next = saved[i - 1].orig_next;
+        }
+
         if (r < 0) return r;
     } else {
-        synth_locate(t, loc);
+        synth_locate(t, ctrl_snap, loc);
     }
+
     const int hi = is_left(t.hand) ? 0 : 1;
     if (auto* v = find_in_chain<XrHandJointVelocitiesEXT>(loc->next, XR_TYPE_HAND_JOINT_VELOCITIES_EXT);
         v && !t.native && v->jointVelocities) {
@@ -432,13 +506,22 @@ XrResult hook_locate(XrHandTrackerEXT h, const XrHandJointsLocateInfoEXT* info,
             v->jointVelocities[i] = {0, {0, 0, 0}, {0, 0, 0}};
     }
     if (auto* a = find_in_chain<XrHandTrackingAimStateFB>(loc->next, XR_TYPE_HAND_TRACKING_AIM_STATE_FB);
-        a && (!t.native || !na)) {
+        a && ((!t.native || !na) && em)) {
+        fill_aim(aim_snap, loc, a);
         std::lock_guard<std::mutex> lk(g.mu);
-        fill_aim(hi, loc, a);
+        g.aim[hi] = aim_snap;
     }
     if (auto* c = find_in_chain<XrHandTrackingCapsulesStateFB>(loc->next, XR_TYPE_HAND_TRACKING_CAPSULES_STATE_FB);
-        c && (!t.native || !nc)) {
+        c && ((!t.native || !nc) && em)) {
         fill_capsules(loc, c);
+    }
+    if (auto* sc = find_in_chain<XrHandTrackingScaleFB>(loc->next, XR_TYPE_HAND_TRACKING_SCALE_FB);
+        sc && ((!t.native || !nm) && em)) {
+        sc->sensorOutput = 1.0f;
+        sc->currentOutput = (sc->overrideHandScale && std::isfinite(sc->overrideValueInput) &&
+                             sc->overrideValueInput > 0.0f)
+                                ? sc->overrideValueInput
+                                : 1.0f;
     }
     return r;
 }
@@ -465,7 +548,9 @@ XrResult hook_mesh(XrHandTrackerEXT h, XrHandTrackingMeshFB* m) {
 void xr_hand_tracking_apply_config(const PackageConfig& cfg) {
     State& g = S();
     std::lock_guard<std::mutex> lk(g.mu);
+    g.emulate = cfg.emulate_hand_tracking_ext;
     g.fallback = cfg.controller_hand_fallback;
+    g.fallback_atomic.store(cfg.controller_hand_fallback, std::memory_order_release);
 }
 
 void xr_hand_tracking_on_instance_created(XrInstance instance, PFN_xrGetInstanceProcAddr gipa,
@@ -528,10 +613,16 @@ void xr_hand_tracking_on_session_destroyed(XrSession session) {
             return true;
         });
         g.trackers.erase(it, g.trackers.end());
+        g.ctrl[0] = g.ctrl[1] = CtrlState{};
+        g.aim[0] = g.aim[1] = AimSmooth{};
     }
     // Native runtime destroys its own trackers with the session; only synthetic ones are ours.
     (void)nd;
     (void)dead;
+}
+
+bool xr_hand_tracking_needs_controller_state() {
+    return S().fallback_atomic.load(std::memory_order_acquire);
 }
 
 void xr_hand_tracking_update_controller_state(int hand_index, const XrPosef& pose, bool pose_valid,
@@ -548,32 +639,37 @@ void xr_hand_tracking_update_controller_state(int hand_index, const XrPosef& pos
 
 void xr_hand_tracking_fill_system_properties(void* next) {
     State& g = S();
-    bool ext, mesh;
+    bool ext;
     {
         std::lock_guard<std::mutex> lk(g.mu);
         ext = g.native_ext || g.fallback;
-        mesh = g.native_mesh || ext;
     }
     if (auto* p = find_in_chain<XrSystemHandTrackingPropertiesEXT>(next, XR_TYPE_SYSTEM_HAND_TRACKING_PROPERTIES_EXT))
         p->supportsHandTracking = ext ? XR_TRUE : XR_FALSE;
-    if (auto* p = find_in_chain<XrSystemHandTrackingMeshPropertiesFB>(next, XR_TYPE_SYSTEM_HAND_TRACKING_MESH_PROPERTIES_FB))
-        p->supportsHandTrackingMesh = mesh ? XR_TRUE : XR_FALSE;
 }
 
 void* xr_hand_tracking_get_proc_addr(const char* name, void* orig_fn) {
-    (void)orig_fn;
     if (!name) return nullptr;
+    const bool is_ext_fn =
+        !std::strcmp(name, "xrCreateHandTrackerEXT") ||
+        !std::strcmp(name, "xrDestroyHandTrackerEXT") ||
+        !std::strcmp(name, "xrLocateHandJointsEXT");
+    const bool is_mesh_fn = !std::strcmp(name, "xrGetHandMeshFB");
+    if (!is_ext_fn && !is_mesh_fn) return nullptr;
+
     State& g = S();
-    bool ok;
+    bool ok = false;
+    bool mesh_ok = false;
     {
         std::lock_guard<std::mutex> lk(g.mu);
         ok = g.native_ext || g.fallback;
+        mesh_ok = g.native_mesh || (g.emulate && ok);
     }
-    if (!ok) return nullptr;
+    if (!ok) return orig_fn;
     if (!std::strcmp(name, "xrCreateHandTrackerEXT")) return reinterpret_cast<void*>(&hook_create);
     if (!std::strcmp(name, "xrDestroyHandTrackerEXT")) return reinterpret_cast<void*>(&hook_destroy);
     if (!std::strcmp(name, "xrLocateHandJointsEXT")) return reinterpret_cast<void*>(&hook_locate);
-    if (!std::strcmp(name, "xrGetHandMeshFB")) return reinterpret_cast<void*>(&hook_mesh);
+    if (is_mesh_fn) return mesh_ok ? reinterpret_cast<void*>(&hook_mesh) : orig_fn;
     return nullptr;
 }
 

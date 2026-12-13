@@ -14,9 +14,13 @@
 
 namespace pqb {
 
+// Defined in vk_upscaler.cpp: shared per-VkQueue mutex for external submit sync.
+std::mutex& vk_get_queue_mutex(uint64_t vk_queue);
+
 namespace {
 
 constexpr const char* TAG = "VkOverlay";
+constexpr uint32_t kOverlayRingSize = 3;
 
 using XrResult = int32_t;
 using XrInstance = uint64_t;
@@ -44,9 +48,8 @@ constexpr XrStructureType XR_TYPE_SPACE_LOCATION = 42;
 constexpr uint64_t XR_SPACE_LOCATION_ORIENTATION_VALID_BIT = 0x00000001ULL;
 constexpr uint64_t XR_SPACE_LOCATION_POSITION_VALID_BIT = 0x00000002ULL;
 constexpr uint64_t XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT = 0x00000002ULL;
-constexpr uint64_t XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT = 0x00000004ULL;
 constexpr uint64_t XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT = 0x00000001ULL;
-constexpr uint64_t XR_SWAPCHAIN_USAGE_SAMPLED_BIT = 0x00000004ULL;
+constexpr uint64_t XR_SWAPCHAIN_USAGE_SAMPLED_BIT = 0x00000020ULL;
 constexpr int32_t XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO = 2;
 
 struct XrBaseInStructure {
@@ -220,8 +223,10 @@ struct OverlayState {
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
-    VkCommandBuffer cmd_buf = VK_NULL_HANDLE;
-    VkFence fence = VK_NULL_HANDLE;
+    VkCommandBuffer cmd_bufs[kOverlayRingSize]{};
+    VkFence fences[kOverlayRingSize]{};
+    bool fence_in_flight[kOverlayRingSize]{};
+    uint32_t ring_index = 0;
     VkBuffer vbo = VK_NULL_HANDLE;
     VkDeviceMemory vbo_mem = VK_NULL_HANDLE;
 
@@ -273,6 +278,7 @@ struct OverlayState {
     PFN_vkBeginCommandBuffer vkBeginCommandBuffer = nullptr;
     PFN_vkEndCommandBuffer vkEndCommandBuffer = nullptr;
     PFN_vkResetCommandBuffer vkResetCommandBuffer = nullptr;
+    PFN_vkCmdPipelineBarrier vkCmdPipelineBarrier = nullptr;
     PFN_vkCmdBeginRenderPass vkCmdBeginRenderPass = nullptr;
     PFN_vkCmdEndRenderPass vkCmdEndRenderPass = nullptr;
     PFN_vkCmdBindPipeline vkCmdBindPipeline = nullptr;
@@ -365,7 +371,7 @@ void mat4_proj_vk(const XrFovf& fov, float near_z, float far_z, float* p) {
     p[0]  = 2.0f / w;
     p[5]  = -2.0f / h;
     p[8]  = (r + l) / w;
-    p[9]  = (u + d) / h;
+    p[9]  = -(u + d) / h;
     p[10] = -far_z / (far_z - near_z);
     p[11] = -1.0f;
     p[14] = -(far_z * near_z) / (far_z - near_z);
@@ -406,7 +412,15 @@ void destroy_vk_resources_locked(OverlayState& s) {
     if (s.depth_view && s.vkDestroyImageView) { s.vkDestroyImageView(s.vk_device, s.depth_view, nullptr); s.depth_view = VK_NULL_HANDLE; }
     if (s.depth_image && s.vkDestroyImage) { s.vkDestroyImage(s.vk_device, s.depth_image, nullptr); s.depth_image = VK_NULL_HANDLE; }
     if (s.depth_mem && s.vkFreeMemory) { s.vkFreeMemory(s.vk_device, s.depth_mem, nullptr); s.depth_mem = VK_NULL_HANDLE; }
-    if (s.fence && s.vkDestroyFence) { s.vkDestroyFence(s.vk_device, s.fence, nullptr); s.fence = VK_NULL_HANDLE; }
+    for (uint32_t i = 0; i < kOverlayRingSize; ++i) {
+        if (s.fences[i] && s.vkDestroyFence) {
+            s.vkDestroyFence(s.vk_device, s.fences[i], nullptr);
+            s.fences[i] = VK_NULL_HANDLE;
+        }
+        s.cmd_bufs[i] = VK_NULL_HANDLE;
+        s.fence_in_flight[i] = false;
+    }
+    s.ring_index = 0;
     if (s.cmd_pool && s.vkDestroyCommandPool) { s.vkDestroyCommandPool(s.vk_device, s.cmd_pool, nullptr); s.cmd_pool = VK_NULL_HANDLE; }
     if (s.vbo && s.vkDestroyBuffer) { s.vkDestroyBuffer(s.vk_device, s.vbo, nullptr); s.vbo = VK_NULL_HANDLE; }
     if (s.vbo_mem && s.vkFreeMemory) { s.vkFreeMemory(s.vk_device, s.vbo_mem, nullptr); s.vbo_mem = VK_NULL_HANDLE; }
@@ -479,6 +493,7 @@ bool load_procs(OverlayState& s, PFN_xrGetInstanceProcAddr_t gipa) {
            vk("vkBeginCommandBuffer", s.vkBeginCommandBuffer) &&
            vk("vkEndCommandBuffer", s.vkEndCommandBuffer) &&
            vk("vkResetCommandBuffer", s.vkResetCommandBuffer) &&
+           vk("vkCmdPipelineBarrier", s.vkCmdPipelineBarrier) &&
            vk("vkCmdBeginRenderPass", s.vkCmdBeginRenderPass) &&
            vk("vkCmdEndRenderPass", s.vkCmdEndRenderPass) &&
            vk("vkCmdBindPipeline", s.vkCmdBindPipeline) &&
@@ -756,13 +771,17 @@ bool init_vk_resources_locked(OverlayState& s) {
     cb_ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     cb_ai.commandPool = s.cmd_pool;
     cb_ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cb_ai.commandBufferCount = 1;
-    if (s.vkAllocateCommandBuffers(s.vk_device, &cb_ai, &s.cmd_buf) != VK_SUCCESS) return false;
+    cb_ai.commandBufferCount = kOverlayRingSize;
+    if (s.vkAllocateCommandBuffers(s.vk_device, &cb_ai, s.cmd_bufs) != VK_SUCCESS) return false;
 
     VkFenceCreateInfo f_ci{};
     f_ci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     f_ci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-    if (s.vkCreateFence(s.vk_device, &f_ci, nullptr, &s.fence) != VK_SUCCESS) return false;
+    for (uint32_t i = 0; i < kOverlayRingSize; ++i) {
+        s.fence_in_flight[i] = false;
+        if (s.vkCreateFence(s.vk_device, &f_ci, nullptr, &s.fences[i]) != VK_SUCCESS) return false;
+    }
+    s.ring_index = 0;
 
     for (int eye = 0; eye < 2; ++eye) {
         XrSwapchainCreateInfo sc_ci{};
@@ -779,8 +798,10 @@ bool init_vk_resources_locked(OverlayState& s) {
             return false;
         }
         uint32_t count = 0;
-        s.xrEnumerateSwapchainImages(s.eyes[eye].swapchain, 0, &count, nullptr);
-        if (count == 0) return false;
+        if (s.xrEnumerateSwapchainImages(s.eyes[eye].swapchain, 0, &count, nullptr) != XR_SUCCESS ||
+            count == 0) {
+            return false;
+        }
         std::vector<XrSwapchainImageVulkanKHR> imgs(count);
         for (auto& im : imgs) {
             im.type = XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR;
@@ -975,9 +996,17 @@ bool vk_overlay_prepare_end_frame(
         : right_pose;
     if (!left_pose.valid && !right_pose.valid) return false;
 
-    // Wait on previous frame's fence with bounded 50ms timeout (never deadlock VR thread).
-    if (g_state.vkWaitForFences(g_state.vk_device, 1, &g_state.fence, VK_TRUE, 50000000ULL) != VK_SUCCESS) {
-        return false;
+    const uint32_t slot_idx = g_state.ring_index;
+    VkCommandBuffer cmd_buf = g_state.cmd_bufs[slot_idx];
+    VkFence fence = g_state.fences[slot_idx];
+
+    // Wait on this ring slot's previous submission ONLY if it is actually in flight
+    // (never hold the queue mutex across vkWaitForFences).
+    if (g_state.fence_in_flight[slot_idx]) {
+        if (g_state.vkWaitForFences(g_state.vk_device, 1, &fence, VK_TRUE, 50000000ULL) != VK_SUCCESS) {
+            return false;
+        }
+        g_state.fence_in_flight[slot_idx] = false;
     }
 
     uint32_t img_idx[2]{0, 0};
@@ -1000,15 +1029,47 @@ bool vk_overlay_prepare_end_frame(
         }
     }
 
-    g_state.vkResetFences(g_state.vk_device, 1, &g_state.fence);
-    g_state.vkResetCommandBuffer(g_state.cmd_buf, 0);
+    auto release_both_eyes = [&]() {
+        XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, nullptr};
+        for (int eye = 0; eye < 2; ++eye) {
+            g_state.xrReleaseSwapchainImage(g_state.eyes[eye].swapchain, &ri);
+        }
+    };
+
+    if (g_state.vkResetCommandBuffer(cmd_buf, 0) != VK_SUCCESS) {
+        release_both_eyes();
+        return false;
+    }
 
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    g_state.vkBeginCommandBuffer(g_state.cmd_buf, &bi);
+    if (g_state.vkBeginCommandBuffer(cmd_buf, &bi) != VK_SUCCESS) {
+        release_both_eyes();
+        return false;
+    }
 
     for (int eye = 0; eye < 2; ++eye) {
+        if (eye == 1) {
+            // Synchronize shared depth_image between Eye 0 and Eye 1 to eliminate WAW hazard.
+            VkImageMemoryBarrier depth_barrier{};
+            depth_barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            depth_barrier.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            depth_barrier.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            depth_barrier.oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            depth_barrier.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            depth_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            depth_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            depth_barrier.image = g_state.depth_image;
+            depth_barrier.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+            g_state.vkCmdPipelineBarrier(
+                cmd_buf,
+                VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                0, 0, nullptr, 0, nullptr, 1, &depth_barrier);
+        }
+
         VkClearValue clears[2]{};
         clears[0].color = {{0.0f, 0.0f, 0.0f, 0.0f}};
         clears[1].depthStencil = {1.0f, 0};
@@ -1020,10 +1081,10 @@ bool vk_overlay_prepare_end_frame(
         rp_bi.renderArea = {{0, 0}, {g_state.width, g_state.height}};
         rp_bi.clearValueCount = 2;
         rp_bi.pClearValues = clears;
-        g_state.vkCmdBeginRenderPass(g_state.cmd_buf, &rp_bi, VK_SUBPASS_CONTENTS_INLINE);
-        g_state.vkCmdBindPipeline(g_state.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, g_state.pipeline);
+        g_state.vkCmdBeginRenderPass(cmd_buf, &rp_bi, VK_SUBPASS_CONTENTS_INLINE);
+        g_state.vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, g_state.pipeline);
         VkDeviceSize offset = 0;
-        g_state.vkCmdBindVertexBuffers(g_state.cmd_buf, 0, 1, &g_state.vbo, &offset);
+        g_state.vkCmdBindVertexBuffers(cmd_buf, 0, 1, &g_state.vbo, &offset);
 
         float view_m[16], proj_m[16], vp_m[16];
         mat4_view_from_pose(eye_poses[eye], view_m);
@@ -1040,9 +1101,9 @@ bool vk_overlay_prepare_end_frame(
             mat4_mul(vp_m, model_m, pc.mvp);
             // Authentic Pico Neo 3 light-gray/white matte controller color
             pc.color[0] = 0.88f; pc.color[1] = 0.90f; pc.color[2] = 0.93f; pc.color[3] = 0.96f;
-            g_state.vkCmdPushConstants(g_state.cmd_buf, g_state.pipeline_layout,
+            g_state.vkCmdPushConstants(cmd_buf, g_state.pipeline_layout,
                                        VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
-            g_state.vkCmdDraw(g_state.cmd_buf, v_count, 1, v_start, 0);
+            g_state.vkCmdDraw(cmd_buf, v_count, 1, v_start, 0);
 
             if (g_state.ray_count > 0 && aim_p.valid) {
                 XrPosef axp{{aim_p.qx, aim_p.qy, aim_p.qz, aim_p.qw}, {aim_p.px, aim_p.py, aim_p.pz}};
@@ -1050,16 +1111,16 @@ bool vk_overlay_prepare_end_frame(
                 mat4_from_pose(axp, aim_m);
                 mat4_mul(vp_m, aim_m, pc.mvp);
                 pc.color[0] = 0.30f; pc.color[1] = 0.80f; pc.color[2] = 1.00f; pc.color[3] = 0.65f;
-                g_state.vkCmdPushConstants(g_state.cmd_buf, g_state.pipeline_layout,
+                g_state.vkCmdPushConstants(cmd_buf, g_state.pipeline_layout,
                                            VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
-                g_state.vkCmdDraw(g_state.cmd_buf, g_state.ray_count, 1, g_state.ray_start, 0);
+                g_state.vkCmdDraw(cmd_buf, g_state.ray_count, 1, g_state.ray_start, 0);
             }
         };
 
         draw_hand(left_pose, left_aim, g_state.left_start, g_state.left_count);
         draw_hand(right_pose, right_aim, g_state.right_start, g_state.right_count);
 
-        g_state.vkCmdEndRenderPass(g_state.cmd_buf);
+        g_state.vkCmdEndRenderPass(cmd_buf);
 
         g_proj_views[eye].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
         g_proj_views[eye].next = nullptr;
@@ -1070,25 +1131,40 @@ bool vk_overlay_prepare_end_frame(
         g_proj_views[eye].subImage.imageArrayIndex = 0;
     }
 
-    g_state.vkEndCommandBuffer(g_state.cmd_buf);
-    VkSubmitInfo si{};
-    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &g_state.cmd_buf;
-    const VkResult sub_res = g_state.vkQueueSubmit(g_state.vk_queue, 1, &si, g_state.fence);
-
-    for (int eye = 0; eye < 2; ++eye) {
-        XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, nullptr};
-        g_state.xrReleaseSwapchainImage(g_state.eyes[eye].swapchain, &ri);
-    }
-    if (sub_res != VK_SUCCESS) {
+    if (g_state.vkEndCommandBuffer(cmd_buf) != VK_SUCCESS) {
+        release_both_eyes();
         return false;
     }
 
+    if (g_state.vkResetFences(g_state.vk_device, 1, &fence) != VK_SUCCESS) {
+        release_both_eyes();
+        return false;
+    }
+
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd_buf;
+
+    VkResult sub_res = VK_ERROR_UNKNOWN;
+    {
+        const uint64_t q_u64 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(g_state.vk_queue));
+        std::lock_guard<std::mutex> qlock(vk_get_queue_mutex(q_u64));
+        sub_res = g_state.vkQueueSubmit(g_state.vk_queue, 1, &si, fence);
+    }
+
+    release_both_eyes();
+    if (sub_res != VK_SUCCESS) {
+        // Leave fence_in_flight[slot_idx] = false so next frame never hangs on an unsignaled fence.
+        return false;
+    }
+    g_state.fence_in_flight[slot_idx] = true;
+    g_state.ring_index = (slot_idx + 1) % kOverlayRingSize;
+
     g_proj_layer.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION;
     g_proj_layer.next = nullptr;
-    g_proj_layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT |
-                              XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
+    // Clear {0,0,0,0} + blend (SRC_ALPHA, ONE_MINUS_SRC_ALPHA / ONE, ONE_MINUS_SRC_ALPHA) produces premultiplied alpha.
+    g_proj_layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
     g_proj_layer.space = render_space;
     g_proj_layer.viewCount = 2;
     g_proj_layer.views = g_proj_views;

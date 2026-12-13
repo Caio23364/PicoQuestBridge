@@ -1,4 +1,6 @@
 #version 450
+precision mediump int;
+precision highp float;
 
 // Lightweight single-tap bilinear blit with 3x3 color gamut matrix,
 // gamma/contrast grading, and optional vertical flip.
@@ -33,25 +35,25 @@ vec4 sampleSrc(vec2 uv) {
 #endif
 }
 
-vec3 applyColorGrade(vec3 c) {
-    vec3 m = vec3(
+mediump vec3 applyColorGrade(mediump vec3 c) {
+    mediump vec3 m = vec3(
         dot(pc.color_row0.xyz, c),
         dot(pc.color_row1.xyz, c),
         dot(pc.color_row2.xyz, c)
     );
     m = max(m, vec3(0.0));
 
-    float gamma = pc.color_row0.w;
+    mediump float gamma = pc.color_row0.w;
     if (abs(gamma - 1.0) > 1e-4 && gamma > 0.0) {
-        m = pow(m, vec3(gamma));
+        m = pow(max(m, vec3(1e-6)), vec3(gamma));
     }
 
-    float contrast = pc.color_row1.w;
+    mediump float contrast = pc.color_row1.w;
     if (abs(contrast - 1.0) > 1e-4) {
-        m = (m - 0.5) * contrast + 0.5;
+        m = max((m - 0.5) * contrast + 0.5, vec3(0.0));
     }
 
-    return clamp(m, vec3(0.0), vec3(1.0));
+    return m;
 }
 
 void main() {
@@ -61,6 +63,6 @@ void main() {
     }
 
     vec2 srcUv = pc.src_uv_rect.xy + uv * pc.src_uv_rect.zw;
-    vec4 texel = sampleSrc(srcUv);
+    mediump vec4 texel = sampleSrc(srcUv);
     oColor = vec4(applyColorGrade(texel.rgb), texel.a);
 }

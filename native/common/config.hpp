@@ -124,7 +124,6 @@ constexpr const char* kConfigName = "enabled_packages.json";
 // overlay (/system/lib64, u:object_r:system_lib_file:s0, 0644).
 constexpr const char* kSystemLibDir = "/system/lib64";
 
-bool load_package_config(const std::string& package_name, PackageConfig& out_config);
 bool parse_package_config(const std::string& json, const std::string& package_name,
                           PackageConfig& out_config);
 

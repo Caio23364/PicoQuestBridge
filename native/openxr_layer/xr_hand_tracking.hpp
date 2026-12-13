@@ -46,15 +46,6 @@ constexpr XrHandJointEXT XR_HAND_JOINT_LITTLE_INTERMEDIATE_EXT = 23;
 constexpr XrHandJointEXT XR_HAND_JOINT_LITTLE_DISTAL_EXT = 24;
 constexpr XrHandJointEXT XR_HAND_JOINT_LITTLE_TIP_EXT = 25;
 
-// XR_FB_hand_tracking_mesh system capability properties (ext 111 offset 0)
-constexpr XrStructureType XR_TYPE_SYSTEM_HAND_TRACKING_MESH_PROPERTIES_FB = 1000110000;
-
-struct XrSystemHandTrackingMeshPropertiesFB {
-    XrStructureType type;
-    void* next;
-    XrBool32 supportsHandTrackingMesh;
-};
-
 // ============================================================================
 // Public Hand Tracking Subsystem API
 // ============================================================================
@@ -77,6 +68,9 @@ void xr_hand_tracking_on_instance_destroyed();
 // Cleans up all tracked/synthetic hand trackers owned by the destroyed session.
 void xr_hand_tracking_on_session_destroyed(XrSession session);
 
+// Returns true when controller-to-hand fallback is active and needs controller pose updates.
+bool xr_hand_tracking_needs_controller_state();
+
 // Feeds the latest controller pose and analog trigger/grip values (0=Left, 1=Right)
 // for optional controller-to-hand synthesis when native hand tracking is unavailable.
 void xr_hand_tracking_update_controller_state(int hand_index /*0=L, 1=R*/,
@@ -85,8 +79,8 @@ void xr_hand_tracking_update_controller_state(int hand_index /*0=L, 1=R*/,
                                               float trigger_val,
                                               float grip_val);
 
-// Populates XrSystemHandTrackingPropertiesEXT and XrSystemHandTrackingMeshPropertiesFB
-// in an xrGetSystemProperties pNext chain when emulated / enabled.
+// Populates XrSystemHandTrackingPropertiesEXT in an xrGetSystemProperties pNext chain
+// when emulated / enabled.
 void xr_hand_tracking_fill_system_properties(void* system_properties_next);
 
 // Returns the hooked/emulated entry point for xrCreateHandTrackerEXT,

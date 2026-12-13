@@ -217,13 +217,13 @@ fun AppListScreen(
                                 key = { it.packageName },
                                 contentType = { if (it.isQuestApp) "quest" else "other" }
                             ) { app ->
-                                val itemOpenConfig = remember(app.packageName, onOpenConfig) {
+                                val itemOpenConfig = remember(app, onOpenConfig) {
                                     { onOpenConfig(app) }
                                 }
-                                val itemLaunch = remember(app.packageName, onLaunchApp) {
+                                val itemLaunch = remember(app, onLaunchApp) {
                                     { onLaunchApp(app) }
                                 }
-                                val itemToggle = remember(app.packageName, onToggleApp) {
+                                val itemToggle = remember(app, onToggleApp) {
                                     { enabled: Boolean -> onToggleApp(app, enabled) }
                                 }
 

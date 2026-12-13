@@ -31,8 +31,58 @@ constexpr XrSwapchainUsageFlags XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT = 0x0000
 constexpr XrSwapchainUsageFlags XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT = 0x00000002ULL;
 constexpr XrSwapchainUsageFlags XR_SWAPCHAIN_USAGE_SAMPLED_BIT = 0x00000020ULL;
 
-// XR_FB_foveation (ext 161)
+// XR_FB_foveation (ext 161) & swapchain create/state next structs
+constexpr XrStructureType XR_TYPE_ANDROID_SURFACE_SWAPCHAIN_CREATE_INFO_FB = 1000070000;
 constexpr XrStructureType XR_TYPE_SWAPCHAIN_CREATE_INFO_FOVEATION_FB = 1000160001;
+constexpr XrStructureType XR_TYPE_SWAPCHAIN_STATE_FOVEATION_FB = 1000160002;
+constexpr XrStructureType XR_TYPE_SWAPCHAIN_STATE_ANDROID_SURFACE_DIMENSIONS_FB = 1000161000;
+constexpr XrStructureType XR_TYPE_SWAPCHAIN_STATE_OPENGL_ES_FB = 1000162000;
+constexpr XrStructureType XR_TYPE_SWAPCHAIN_STATE_VULKAN_FB = 1000163000;
+
+struct XrAndroidSurfaceSwapchainCreateInfoFB {
+    XrStructureType type;
+    const void* next;
+    uint64_t createFlags;
+};
+struct XrSwapchainStateFoveationFB {
+    XrStructureType type;
+    void* next;
+    uint64_t flags;
+    uint64_t profile;
+};
+struct XrSwapchainStateAndroidSurfaceDimensionsFB {
+    XrStructureType type;
+    void* next;
+    uint32_t width;
+    uint32_t height;
+};
+struct XrSwapchainStateSamplerOpenGLESFB {
+    XrStructureType type;
+    void* next;
+    uint32_t minFilter;
+    uint32_t magFilter;
+    uint32_t wrapModeS;
+    uint32_t wrapModeT;
+    uint32_t swizzleRed;
+    uint32_t swizzleGreen;
+    uint32_t swizzleBlue;
+    uint32_t swizzleAlpha;
+};
+struct XrSwapchainStateSamplerVulkanFB {
+    XrStructureType type;
+    void* next;
+    uint32_t minFilter;
+    uint32_t magFilter;
+    uint32_t mipmapMode;
+    uint32_t wrapModeS;
+    uint32_t wrapModeT;
+    uint32_t swizzleRed;
+    uint32_t swizzleGreen;
+    uint32_t swizzleBlue;
+    uint32_t swizzleAlpha;
+    float maxAnisotropy;
+    uint32_t borderColor;
+};
 
 // XR_KHR_vulkan_enable2 aliases XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR (1000025000)
 // and XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR (1000025001).
@@ -133,6 +183,33 @@ struct AcquiredNativeSwapchain {
     uint64_t dst_image = 0;
 };
 
+struct UpscalerFrameScratch {
+    std::vector<FrameSwapchainSnapshot> frame_pairs;
+    size_t frame_pair_count = 0;
+    std::vector<AcquiredNativeSwapchain> acquired_list;
+    std::vector<UpscalerPassParams> pass_params;
+
+    const FrameSwapchainSnapshot* find_pair(XrSwapchain app_sc) const {
+        for (size_t i = 0; i < frame_pair_count; ++i) {
+            if (frame_pairs[i].app_swapchain == app_sc) {
+                return &frame_pairs[i];
+            }
+        }
+        return nullptr;
+    }
+
+    const AcquiredNativeSwapchain* find_acquired(XrSwapchain native_sc) const {
+        for (const auto& acq : acquired_list) {
+            if (acq.native_swapchain == native_sc) {
+                return &acq;
+            }
+        }
+        return nullptr;
+    }
+};
+
+thread_local UpscalerFrameScratch t_frame_scratch;
+
 // ============================================================================
 // Global State
 // ============================================================================
@@ -140,6 +217,8 @@ struct AcquiredNativeSwapchain {
 std::atomic<int32_t> g_upscaler_mode{static_cast<int32_t>(UpscalerMode::OFF)};
 std::atomic<float> g_resolution_scale{1.0f};
 std::atomic<float> g_sharpness{0.50f};
+std::atomic<bool> g_emulate_composition_layers{true};
+std::atomic<int32_t> g_color_space_mode{static_cast<int32_t>(ColorSpaceMode::AUTO_GAME)};
 
 std::atomic<PFN_xrEnumerateViewConfigurationViews> g_orig_enum_views{nullptr};
 std::atomic<PFN_xrGetRecommendedLayerResolutionMETA> g_orig_get_rec_res{nullptr};
@@ -204,33 +283,100 @@ bool dim_near(uint32_t a, uint32_t b, uint32_t tol) {
     return (a >= b) ? ((a - b) <= tol) : ((b - a) <= tol);
 }
 
+struct FoveationStripStorage {
+    std::vector<uint8_t> buffer;
+    std::vector<size_t> node_offsets;
+};
+
+size_t known_swapchain_next_struct_size(XrStructureType type) {
+    switch (type) {
+        case XR_TYPE_ANDROID_SURFACE_SWAPCHAIN_CREATE_INFO_FB:
+            return sizeof(XrAndroidSurfaceSwapchainCreateInfoFB);
+        case XR_TYPE_SWAPCHAIN_STATE_FOVEATION_FB:
+            return sizeof(XrSwapchainStateFoveationFB);
+        case XR_TYPE_SWAPCHAIN_STATE_ANDROID_SURFACE_DIMENSIONS_FB:
+            return sizeof(XrSwapchainStateAndroidSurfaceDimensionsFB);
+        case XR_TYPE_SWAPCHAIN_STATE_OPENGL_ES_FB:
+            return sizeof(XrSwapchainStateSamplerOpenGLESFB);
+        case XR_TYPE_SWAPCHAIN_STATE_VULKAN_FB:
+            return sizeof(XrSwapchainStateSamplerVulkanFB);
+        default:
+            return 0;
+    }
+}
+
 // Strips XrSwapchainCreateInfoFoveationFB from a swapchain createInfo next chain
-// without mutating caller-owned memory.
-const void* strip_foveation_from_next_chain(const void* next) {
+// while preserving all other structs in the chain without mutating caller memory.
+const void* strip_foveation_from_next_chain(const void* next, FoveationStripStorage& storage) {
+    storage.buffer.clear();
+    storage.node_offsets.clear();
+
     const auto* head = static_cast<const XrBaseInStructure*>(next);
     uint32_t depth = 0;
 
-    // Skip any leading foveation nodes directly.
+    // Skip any leading foveation nodes directly (zero copy fast path).
     while (head != nullptr && depth < kMaxStructChainDepth &&
            head->type == XR_TYPE_SWAPCHAIN_CREATE_INFO_FOVEATION_FB) {
         head = head->next;
         ++depth;
     }
-
-    // Verify no foveation node remains deeper in the chain.
-    const XrBaseInStructure* cursor = head;
-    while (cursor != nullptr && depth < kMaxStructChainDepth) {
-        if (cursor->type == XR_TYPE_SWAPCHAIN_CREATE_INFO_FOVEATION_FB) {
-            // Cannot safely unlink a mid-chain node without mutating caller memory
-            // or knowing arbitrary extension struct sizes; drop chain for the native
-            // output swapchain.
-            return nullptr;
-        }
-        cursor = cursor->next;
-        ++depth;
+    if (head == nullptr) {
+        return nullptr;
     }
 
-    return head;
+    const XrBaseInStructure* nodes[kMaxStructChainDepth]{};
+    uint32_t count = 0;
+    int32_t last_fov_idx = -1;
+    const XrBaseInStructure* cursor = head;
+    while (cursor != nullptr && count < kMaxStructChainDepth) {
+        nodes[count] = cursor;
+        if (cursor->type == XR_TYPE_SWAPCHAIN_CREATE_INFO_FOVEATION_FB) {
+            last_fov_idx = static_cast<int32_t>(count);
+        }
+        cursor = cursor->next;
+        ++count;
+    }
+
+    if (last_fov_idx < 0) {
+        return head;
+    }
+
+    const void* tail_after_fov = nodes[last_fov_idx]->next;
+
+    // Copy non-foveation nodes before last_fov_idx so we can relink next pointers safely.
+    for (int32_t i = 0; i < last_fov_idx; ++i) {
+        if (nodes[i]->type == XR_TYPE_SWAPCHAIN_CREATE_INFO_FOVEATION_FB) {
+            continue;
+        }
+        const size_t sz = known_swapchain_next_struct_size(nodes[i]->type);
+        if (sz == 0) {
+            PQB_INFO(kLogTag,
+                     "Unknown swapchain next struct type=%d before foveation; omitting from native chain",
+                     nodes[i]->type);
+            continue;
+        }
+        const size_t aligned_off = (storage.buffer.size() + 15u) & ~size_t(15u);
+        storage.buffer.resize(aligned_off + sz);
+        std::memcpy(storage.buffer.data() + aligned_off, nodes[i], sz);
+        storage.node_offsets.push_back(aligned_off);
+    }
+
+    if (storage.node_offsets.empty()) {
+        return tail_after_fov;
+    }
+
+    for (size_t i = 0; i < storage.node_offsets.size(); ++i) {
+        auto* out_node = reinterpret_cast<XrBaseInStructure*>(
+            storage.buffer.data() + storage.node_offsets[i]);
+        if (i + 1 < storage.node_offsets.size()) {
+            out_node->next = reinterpret_cast<const XrBaseInStructure*>(
+                storage.buffer.data() + storage.node_offsets[i + 1]);
+        } else {
+            out_node->next = static_cast<const XrBaseInStructure*>(tail_after_fov);
+        }
+    }
+
+    return storage.buffer.data() + storage.node_offsets[0];
 }
 
 bool enumerate_native_swapchain_images(XrSwapchain native_swapchain,
@@ -454,7 +600,12 @@ XrResult hook_xrCreateSwapchain(XrSession session,
 
     const auto mode = static_cast<UpscalerMode>(g_upscaler_mode.load(std::memory_order_relaxed));
     const ColorTransformParams color = xr_composition_get_color_transform();
-    const bool pipeline_active = (mode != UpscalerMode::OFF) || !color.is_identity;
+    const bool emulate_comp = g_emulate_composition_layers.load(std::memory_order_relaxed);
+    const auto cs_mode =
+        static_cast<ColorSpaceMode>(g_color_space_mode.load(std::memory_order_relaxed));
+    const bool color_ext_active = (cs_mode != ColorSpaceMode::REC709);
+    const bool pipeline_active =
+        (mode != UpscalerMode::OFF) || !color.is_identity || emulate_comp || color_ext_active;
 
     SessionState session_state{};
     ViewDimsState dims{};
@@ -488,6 +639,7 @@ XrResult hook_xrCreateSwapchain(XrSession session,
         const bool is_protected =
             (createInfo->createFlags & XR_SWAPCHAIN_CREATE_PROTECTED_CONTENT_BIT) != 0;
         const bool valid_shape =
+            (createInfo->sampleCount <= 1) &&
             (createInfo->faceCount == 1) &&
             (createInfo->arraySize == 1 || createInfo->arraySize == 2) &&
             (createInfo->width >= 256 && createInfo->height >= 256);
@@ -511,8 +663,8 @@ XrResult hook_xrCreateSwapchain(XrSession session,
                     native_w = dims.native_w * 2u;
                     native_h = dims.native_h;
                 }
-            } else if (!color.is_identity) {
-                // View dimensions not queried yet; allow 1:1 color-space pairing.
+            } else if (!color.is_identity || emulate_comp || color_ext_active) {
+                // View dimensions not queried yet; allow 1:1 pairing for color/flip_y.
                 eligible = true;
                 native_w = createInfo->width;
                 native_h = createInfo->height;
@@ -537,8 +689,9 @@ XrResult hook_xrCreateSwapchain(XrSession session,
     }
 
     // Create paired native-resolution output swapchain with foveation stripped.
+    FoveationStripStorage fov_strip_storage;
     XrSwapchainCreateInfo native_ci = *createInfo;
-    native_ci.next = strip_foveation_from_next_chain(createInfo->next);
+    native_ci.next = strip_foveation_from_next_chain(createInfo->next, fov_strip_storage);
     native_ci.width = native_w;
     native_ci.height = native_h;
     native_ci.sampleCount = 1;
@@ -596,13 +749,32 @@ XrResult hook_xrDestroySwapchain(XrSwapchain swapchain) {
         return XR_ERROR_FUNCTION_UNSUPPORTED;
     }
 
+    XrSession session = XR_NULL_HANDLE;
+    GraphicsBackend backend = GraphicsBackend::NONE;
     XrSwapchain native_sc = XR_NULL_HANDLE;
+    std::vector<uint64_t> images_to_evict;
     {
         std::lock_guard<std::mutex> lock(g_state_mutex);
         auto it = g_swapchains.find(swapchain);
         if (it != g_swapchains.end()) {
+            session = it->second.session;
+            backend = it->second.backend;
             native_sc = it->second.native_swapchain;
+            images_to_evict.reserve(it->second.app_images.size() + it->second.native_images.size());
+            images_to_evict.insert(images_to_evict.end(),
+                                   it->second.app_images.begin(), it->second.app_images.end());
+            images_to_evict.insert(images_to_evict.end(),
+                                   it->second.native_images.begin(), it->second.native_images.end());
             g_swapchains.erase(it);
+        }
+    }
+
+    if (!images_to_evict.empty() && session != XR_NULL_HANDLE) {
+        const uint32_t evict_count = static_cast<uint32_t>(images_to_evict.size());
+        if (backend == GraphicsBackend::VULKAN) {
+            vk_upscaler_evict_images(session, images_to_evict.data(), evict_count);
+        } else if (backend == GraphicsBackend::OPENGLES) {
+            gles_upscaler_evict_images(session, images_to_evict.data(), evict_count);
         }
     }
 
@@ -723,6 +895,9 @@ void xr_upscaler_apply_config(const PackageConfig& cfg) {
     g_upscaler_mode.store(static_cast<int32_t>(cfg.upscaler_mode), std::memory_order_relaxed);
     g_resolution_scale.store(clamped_scale, std::memory_order_relaxed);
     g_sharpness.store(clamped_sharpness, std::memory_order_relaxed);
+    g_emulate_composition_layers.store(cfg.emulate_composition_layers, std::memory_order_relaxed);
+    g_color_space_mode.store(static_cast<int32_t>(cfg.color_space_mode),
+                             std::memory_order_relaxed);
 
     PQB_INFO(kLogTag, "Applied upscaler config: mode=%d scale=%.2f sharpness=%.2f",
              static_cast<int>(cfg.upscaler_mode), clamped_scale, clamped_sharpness);
@@ -905,13 +1080,20 @@ void* xr_upscaler_get_proc_addr(const char* name, void* orig_fn) {
         return nullptr;
     }
 
+    const auto mode = static_cast<UpscalerMode>(g_upscaler_mode.load(std::memory_order_relaxed));
+    const bool emulate_comp = g_emulate_composition_layers.load(std::memory_order_relaxed);
+    const auto cs_mode =
+        static_cast<ColorSpaceMode>(g_color_space_mode.load(std::memory_order_relaxed));
+    const bool any_feature_enabled =
+        (mode != UpscalerMode::OFF) || emulate_comp || (cs_mode != ColorSpaceMode::REC709);
+
     if (std::strcmp(name, "xrEnumerateViewConfigurationViews") == 0) {
         if (orig_fn != nullptr) {
             g_orig_enum_views.store(
                 reinterpret_cast<PFN_xrEnumerateViewConfigurationViews>(orig_fn),
                 std::memory_order_release);
         }
-        return (g_orig_enum_views.load(std::memory_order_acquire) != nullptr)
+        return (any_feature_enabled && g_orig_enum_views.load(std::memory_order_acquire) != nullptr)
                    ? reinterpret_cast<void*>(&hook_xrEnumerateViewConfigurationViews)
                    : nullptr;
     }
@@ -922,7 +1104,14 @@ void* xr_upscaler_get_proc_addr(const char* name, void* orig_fn) {
                 reinterpret_cast<PFN_xrGetRecommendedLayerResolutionMETA>(orig_fn),
                 std::memory_order_release);
         }
-        return reinterpret_cast<void*>(&hook_xrGetRecommendedLayerResolutionMETA);
+        if (mode == UpscalerMode::OFF &&
+            g_orig_get_rec_res.load(std::memory_order_acquire) == nullptr) {
+            return nullptr;
+        }
+        return (mode != UpscalerMode::OFF ||
+                g_orig_get_rec_res.load(std::memory_order_acquire) != nullptr)
+                   ? reinterpret_cast<void*>(&hook_xrGetRecommendedLayerResolutionMETA)
+                   : nullptr;
     }
 
     if (std::strcmp(name, "xrCreateSwapchain") == 0) {
@@ -931,7 +1120,8 @@ void* xr_upscaler_get_proc_addr(const char* name, void* orig_fn) {
                 reinterpret_cast<PFN_xrCreateSwapchain>(orig_fn),
                 std::memory_order_release);
         }
-        return (g_orig_create_swapchain.load(std::memory_order_acquire) != nullptr)
+        return (any_feature_enabled &&
+                g_orig_create_swapchain.load(std::memory_order_acquire) != nullptr)
                    ? reinterpret_cast<void*>(&hook_xrCreateSwapchain)
                    : nullptr;
     }
@@ -942,7 +1132,8 @@ void* xr_upscaler_get_proc_addr(const char* name, void* orig_fn) {
                 reinterpret_cast<PFN_xrDestroySwapchain>(orig_fn),
                 std::memory_order_release);
         }
-        return (g_orig_destroy_swapchain.load(std::memory_order_acquire) != nullptr)
+        return (any_feature_enabled &&
+                g_orig_destroy_swapchain.load(std::memory_order_acquire) != nullptr)
                    ? reinterpret_cast<void*>(&hook_xrDestroySwapchain)
                    : nullptr;
     }
@@ -953,7 +1144,8 @@ void* xr_upscaler_get_proc_addr(const char* name, void* orig_fn) {
                 reinterpret_cast<PFN_xrEnumerateSwapchainImages>(orig_fn),
                 std::memory_order_release);
         }
-        return (g_orig_enum_images.load(std::memory_order_acquire) != nullptr)
+        return (any_feature_enabled &&
+                g_orig_enum_images.load(std::memory_order_acquire) != nullptr)
                    ? reinterpret_cast<void*>(&hook_xrEnumerateSwapchainImages)
                    : nullptr;
     }
@@ -964,7 +1156,8 @@ void* xr_upscaler_get_proc_addr(const char* name, void* orig_fn) {
                 reinterpret_cast<PFN_xrAcquireSwapchainImage>(orig_fn),
                 std::memory_order_release);
         }
-        return (g_orig_acquire_image.load(std::memory_order_acquire) != nullptr)
+        return (any_feature_enabled &&
+                g_orig_acquire_image.load(std::memory_order_acquire) != nullptr)
                    ? reinterpret_cast<void*>(&hook_xrAcquireSwapchainImage)
                    : nullptr;
     }
@@ -975,7 +1168,8 @@ void* xr_upscaler_get_proc_addr(const char* name, void* orig_fn) {
                 reinterpret_cast<PFN_xrWaitSwapchainImage>(orig_fn),
                 std::memory_order_release);
         }
-        return (g_orig_wait_image.load(std::memory_order_acquire) != nullptr)
+        return (any_feature_enabled &&
+                g_orig_wait_image.load(std::memory_order_acquire) != nullptr)
                    ? reinterpret_cast<void*>(&hook_xrWaitSwapchainImage)
                    : nullptr;
     }
@@ -986,7 +1180,8 @@ void* xr_upscaler_get_proc_addr(const char* name, void* orig_fn) {
                 reinterpret_cast<PFN_xrReleaseSwapchainImage>(orig_fn),
                 std::memory_order_release);
         }
-        return (g_orig_release_image.load(std::memory_order_acquire) != nullptr)
+        return (any_feature_enabled &&
+                g_orig_release_image.load(std::memory_order_acquire) != nullptr)
                    ? reinterpret_cast<void*>(&hook_xrReleaseSwapchainImage)
                    : nullptr;
     }
@@ -1018,9 +1213,12 @@ bool xr_upscaler_process_end_frame(XrSession session,
         return false;
     }
 
-    GraphicsBackend backend = GraphicsBackend::NONE;
-    std::unordered_map<XrSwapchain, FrameSwapchainSnapshot> frame_pairs;
+    UpscalerFrameScratch& scratch = t_frame_scratch;
+    scratch.frame_pair_count = 0;
+    scratch.acquired_list.clear();
+    scratch.pass_params.clear();
 
+    GraphicsBackend backend = GraphicsBackend::NONE;
     {
         std::lock_guard<std::mutex> lock(g_state_mutex);
         auto sit = g_sessions.find(session);
@@ -1043,7 +1241,7 @@ bool xr_upscaler_process_end_frame(XrSession session,
             }
             for (uint32_t v = 0; v < proj->viewCount; ++v) {
                 const XrSwapchain app_sc = proj->views[v].subImage.swapchain;
-                if (app_sc == XR_NULL_HANDLE || frame_pairs.count(app_sc) > 0) {
+                if (app_sc == XR_NULL_HANDLE || scratch.find_pair(app_sc) != nullptr) {
                     continue;
                 }
                 auto pit = g_swapchains.find(app_sc);
@@ -1058,7 +1256,10 @@ bool xr_upscaler_process_end_frame(XrSession session,
                     pair.native_images.empty()) {
                     continue;
                 }
-                FrameSwapchainSnapshot snap{};
+                if (scratch.frame_pair_count >= scratch.frame_pairs.size()) {
+                    scratch.frame_pairs.emplace_back();
+                }
+                FrameSwapchainSnapshot& snap = scratch.frame_pairs[scratch.frame_pair_count++];
                 snap.app_swapchain = pair.app_swapchain;
                 snap.native_swapchain = pair.native_swapchain;
                 snap.src_image = pair.app_images[pair.last_released_index];
@@ -1068,13 +1269,12 @@ bool xr_upscaler_process_end_frame(XrSession session,
                 snap.native_width = pair.native_width;
                 snap.native_height = pair.native_height;
                 snap.array_size = pair.array_size;
-                snap.native_images = pair.native_images;
-                frame_pairs.emplace(app_sc, std::move(snap));
+                snap.native_images.assign(pair.native_images.begin(), pair.native_images.end());
             }
         }
     }
 
-    if (frame_pairs.empty()) {
+    if (scratch.frame_pair_count == 0) {
         return false;
     }
 
@@ -1087,10 +1287,6 @@ bool xr_upscaler_process_end_frame(XrSession session,
 
     // Acquire and wait each unique paired native output swapchain at most once per frame
     // (critical for Multiview arraySize == 2 where left and right views share one XrSwapchain).
-    std::vector<AcquiredNativeSwapchain> acquired_list;
-    std::unordered_map<XrSwapchain, size_t> native_to_acquired_idx;
-    acquired_list.reserve(frame_pairs.size());
-
     XrSwapchainImageAcquireInfo acq_info{};
     acq_info.type = XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO;
     acq_info.next = nullptr;
@@ -1100,9 +1296,9 @@ bool xr_upscaler_process_end_frame(XrSession session,
     wait_info.next = nullptr;
     wait_info.timeout = kNativeWaitTimeoutNs;
 
-    for (const auto& kv : frame_pairs) {
-        const FrameSwapchainSnapshot& snap = kv.second;
-        if (native_to_acquired_idx.count(snap.native_swapchain) > 0) {
+    for (size_t idx = 0; idx < scratch.frame_pair_count; ++idx) {
+        const FrameSwapchainSnapshot& snap = scratch.frame_pairs[idx];
+        if (scratch.find_acquired(snap.native_swapchain) != nullptr) {
             continue;
         }
 
@@ -1111,7 +1307,7 @@ bool xr_upscaler_process_end_frame(XrSession session,
         if (acq_res != XR_SUCCESS || dst_index >= snap.native_images.size()) {
             PQB_ERROR(kLogTag, "Failed to acquire native swapchain 0x%llx (res=%d, idx=%u)",
                       static_cast<unsigned long long>(snap.native_swapchain), acq_res, dst_index);
-            release_all_acquired(acquired_list, fn_release);
+            release_all_acquired(scratch.acquired_list, fn_release);
             return false;
         }
 
@@ -1119,14 +1315,13 @@ bool xr_upscaler_process_end_frame(XrSession session,
         acq.native_swapchain = snap.native_swapchain;
         acq.image_index = dst_index;
         acq.dst_image = snap.native_images[dst_index];
-        native_to_acquired_idx[snap.native_swapchain] = acquired_list.size();
-        acquired_list.push_back(acq);
+        scratch.acquired_list.push_back(acq);
 
         XrResult wait_res = fn_wait(snap.native_swapchain, &wait_info);
         if (wait_res != XR_SUCCESS) {
             PQB_ERROR(kLogTag, "Failed to wait on native swapchain 0x%llx (res=%d)",
                       static_cast<unsigned long long>(snap.native_swapchain), wait_res);
-            release_all_acquired(acquired_list, fn_release);
+            release_all_acquired(scratch.acquired_list, fn_release);
             return false;
         }
     }
@@ -1142,9 +1337,9 @@ bool xr_upscaler_process_end_frame(XrSession session,
     const float effective_sharpness =
         std::clamp(g_sharpness.load(std::memory_order_relaxed) + sharpening_boost, 0.0f, 1.0f);
 
-    bool any_pass_failed = false;
+    bool build_failed = false;
 
-    for (uint32_t i = 0; i < in_count && !any_pass_failed; ++i) {
+    for (uint32_t i = 0; i < in_count && !build_failed; ++i) {
         const XrCompositionLayerBaseHeader* hdr = in_layers[i];
         if (hdr == nullptr || hdr->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
             out_storage.layers.push_back(hdr);
@@ -1159,7 +1354,7 @@ bool xr_upscaler_process_end_frame(XrSession session,
 
         bool layer_has_paired_view = false;
         for (uint32_t v = 0; v < proj->viewCount; ++v) {
-            if (frame_pairs.count(proj->views[v].subImage.swapchain) > 0) {
+            if (scratch.find_pair(proj->views[v].subImage.swapchain) != nullptr) {
                 layer_has_paired_view = true;
                 break;
             }
@@ -1174,12 +1369,12 @@ bool xr_upscaler_process_end_frame(XrSession session,
 
         for (uint32_t v = 0; v < proj->viewCount; ++v) {
             XrCompositionLayerProjectionView& view = views_copy[v];
-            auto snap_it = frame_pairs.find(view.subImage.swapchain);
-            if (snap_it == frame_pairs.end()) {
+            const FrameSwapchainSnapshot* snap_ptr = scratch.find_pair(view.subImage.swapchain);
+            if (snap_ptr == nullptr) {
                 continue;
             }
 
-            const FrameSwapchainSnapshot& snap = snap_it->second;
+            const FrameSwapchainSnapshot& snap = *snap_ptr;
             const XrRect2Di& src_rect = view.subImage.imageRect;
             if (src_rect.extent.width <= 0 || src_rect.extent.height <= 0 ||
                 snap.app_width == 0 || snap.app_height == 0 ||
@@ -1187,12 +1382,11 @@ bool xr_upscaler_process_end_frame(XrSession session,
                 continue;
             }
 
-            const auto acq_idx_it = native_to_acquired_idx.find(snap.native_swapchain);
-            if (acq_idx_it == native_to_acquired_idx.end()) {
-                any_pass_failed = true;
+            const AcquiredNativeSwapchain* acq = scratch.find_acquired(snap.native_swapchain);
+            if (acq == nullptr) {
+                build_failed = true;
                 break;
             }
-            const AcquiredNativeSwapchain& acq = acquired_list[acq_idx_it->second];
 
             const double sx =
                 static_cast<double>(snap.native_width) / static_cast<double>(snap.app_width);
@@ -1213,7 +1407,7 @@ bool xr_upscaler_process_end_frame(XrSession session,
 
             UpscalerPassParams params{};
             params.src_image = snap.src_image;
-            params.dst_image = acq.dst_image;
+            params.dst_image = acq->dst_image;
             params.format = snap.format;
             params.src_width = snap.app_width;
             params.src_height = snap.app_height;
@@ -1237,16 +1431,7 @@ bool xr_upscaler_process_end_frame(XrSession session,
             params.gamma = color.gamma;
             params.contrast = color.contrast;
             params.flip_y = flip_y;
-
-            const bool pass_ok = (backend == GraphicsBackend::VULKAN)
-                                     ? vk_upscaler_run_pass(session, params)
-                                     : gles_upscaler_run_pass(session, params);
-            if (!pass_ok) {
-                PQB_ERROR(kLogTag, "GPU upscaler pass failed for session 0x%llx view %u",
-                          static_cast<unsigned long long>(session), v);
-                any_pass_failed = true;
-                break;
-            }
+            scratch.pass_params.push_back(params);
 
             view.subImage.swapchain = snap.native_swapchain;
             view.subImage.imageRect.offset.x = dst_x;
@@ -1255,7 +1440,7 @@ bool xr_upscaler_process_end_frame(XrSession session,
             view.subImage.imageRect.extent.height = dst_h;
         }
 
-        if (any_pass_failed) {
+        if (build_failed) {
             break;
         }
 
@@ -1266,10 +1451,30 @@ bool xr_upscaler_process_end_frame(XrSession session,
             reinterpret_cast<const XrCompositionLayerBaseHeader*>(&out_storage.proj_copies.back()));
     }
 
-    // Always release every acquired native swapchain exactly once.
-    release_all_acquired(acquired_list, fn_release);
+    bool gpu_ok = !build_failed;
+    if (gpu_ok && !scratch.pass_params.empty()) {
+        if (backend == GraphicsBackend::VULKAN) {
+            gpu_ok = vk_upscaler_run_passes(
+                session, scratch.pass_params.data(),
+                static_cast<uint32_t>(scratch.pass_params.size()));
+        } else {
+            for (const UpscalerPassParams& p : scratch.pass_params) {
+                if (!gles_upscaler_run_pass(session, p)) {
+                    gpu_ok = false;
+                    break;
+                }
+            }
+        }
+        if (!gpu_ok) {
+            PQB_ERROR(kLogTag, "GPU upscaler pass batch failed for session 0x%llx",
+                      static_cast<unsigned long long>(session));
+        }
+    }
 
-    if (any_pass_failed) {
+    // Always release every acquired native swapchain exactly once.
+    release_all_acquired(scratch.acquired_list, fn_release);
+
+    if (!gpu_ok) {
         out_storage.layers.clear();
         out_storage.proj_copies.clear();
         out_storage.view_copies.clear();

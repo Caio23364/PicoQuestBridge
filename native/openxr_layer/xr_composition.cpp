@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -75,6 +76,32 @@ struct CompositionState {
 
 std::mutex g_mutex;
 CompositionState g_state;
+
+std::atomic<bool> g_strip_alpha_blend{true};
+std::atomic<bool> g_strip_depth_test{true};
+std::atomic<bool> g_strip_image_layout{true};
+std::atomic<bool> g_strip_settings{true};
+std::atomic<bool> g_strip_space_warp{true};
+std::atomic<int32_t> g_color_space_mode_atomic{static_cast<int32_t>(ColorSpaceMode::AUTO_GAME)};
+std::atomic<XrColorSpaceFB> g_current_color_space_atomic{XR_COLOR_SPACE_REC709_FB};
+std::atomic<bool> g_native_handled_cs_atomic{false};
+std::atomic<bool> g_logged_unknown_next_atomic{false};
+
+void refresh_policy_atomics_locked() {
+    g_strip_alpha_blend.store(
+        g_state.emulate_composition_layers && !g_state.native_alpha_blend,
+        std::memory_order_release);
+    g_strip_depth_test.store(
+        g_state.emulate_composition_layers && !g_state.native_depth_test,
+        std::memory_order_release);
+    g_strip_image_layout.store(
+        g_state.emulate_composition_layers && !g_state.native_image_layout,
+        std::memory_order_release);
+    g_strip_settings.store(
+        g_state.emulate_composition_layers && !g_state.native_settings,
+        std::memory_order_release);
+    g_strip_space_warp.store(!g_state.native_space_warp, std::memory_order_release);
+}
 
 bool is_supported_color_space(XrColorSpaceFB cs) {
     return std::find(kSupportedColorSpaces.begin(), kSupportedColorSpaces.end(), cs) !=
@@ -290,6 +317,8 @@ XrResult hook_xrSetColorSpaceFB(XrSession session, XrColorSpaceFB colorSpace) {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_state.current_color_space = colorSpace;
         g_state.native_handled_color_space = false;
+        g_current_color_space_atomic.store(colorSpace, std::memory_order_release);
+        g_native_handled_cs_atomic.store(false, std::memory_order_release);
         use_native = g_state.native_color_space && g_state.native_set_color_space != nullptr;
         native_fn = g_state.native_set_color_space;
     }
@@ -299,6 +328,7 @@ XrResult hook_xrSetColorSpaceFB(XrSession session, XrColorSpaceFB colorSpace) {
         if (res == XR_SUCCESS) {
             std::lock_guard<std::mutex> lock(g_mutex);
             g_state.native_handled_color_space = true;
+            g_native_handled_cs_atomic.store(true, std::memory_order_release);
             return XR_SUCCESS;
         }
         if (res != XR_ERROR_COLOR_SPACE_UNSUPPORTED_FB &&
@@ -331,15 +361,22 @@ struct SanitizePolicy {
 };
 
 SanitizePolicy snapshot_sanitize_policy() {
-    std::lock_guard<std::mutex> lock(g_mutex);
     SanitizePolicy p{};
-    p.strip_alpha_blend = g_state.emulate_composition_layers && !g_state.native_alpha_blend;
-    p.strip_depth_test = g_state.emulate_composition_layers && !g_state.native_depth_test;
-    p.strip_image_layout = g_state.emulate_composition_layers && !g_state.native_image_layout;
-    p.strip_settings = g_state.emulate_composition_layers && !g_state.native_settings;
-    p.strip_space_warp = !(g_state.space_warp_mode == SpaceWarpMode::NATIVE_PASSTHROUGH &&
-                           g_state.native_space_warp);
+    p.strip_alpha_blend = g_strip_alpha_blend.load(std::memory_order_acquire);
+    p.strip_depth_test = g_strip_depth_test.load(std::memory_order_acquire);
+    p.strip_image_layout = g_strip_image_layout.load(std::memory_order_acquire);
+    p.strip_settings = g_strip_settings.load(std::memory_order_acquire);
+    p.strip_space_warp = g_strip_space_warp.load(std::memory_order_acquire);
     return p;
+}
+
+uint8_t* alloc_aux_node(SanitizedFrameStorage& storage, size_t bytes) {
+    if (storage.aux_next_used >= storage.aux_next_nodes.size()) {
+        storage.aux_next_nodes.emplace_back();
+    }
+    std::vector<uint8_t>& buf = storage.aux_next_nodes[storage.aux_next_used++];
+    buf.resize(bytes);
+    return buf.data();
 }
 
 bool should_strip_next_type(XrStructureType type, const SanitizePolicy& policy) {
@@ -361,6 +398,12 @@ bool should_strip_next_type(XrStructureType type, const SanitizePolicy& policy) 
 
 size_t known_next_struct_size(XrStructureType type) {
     switch (type) {
+        case XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR:
+            return sizeof(XrCompositionLayerDepthInfoKHR);
+        case XR_TYPE_COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR:
+            return sizeof(XrCompositionLayerColorScaleBiasKHR);
+        case XR_TYPE_COMPOSITION_LAYER_SECURE_CONTENT_FB:
+            return sizeof(XrCompositionLayerSecureContentFB);
         case XR_TYPE_COMPOSITION_LAYER_ALPHA_BLEND_FB:
             return sizeof(XrCompositionLayerAlphaBlendFB);
         case XR_TYPE_COMPOSITION_LAYER_DEPTH_TEST_FB:
@@ -371,6 +414,23 @@ size_t known_next_struct_size(XrStructureType type) {
             return sizeof(XrCompositionLayerSettingsFB);
         case XR_TYPE_COMPOSITION_LAYER_SPACE_WARP_INFO_FB:
             return sizeof(XrCompositionLayerSpaceWarpInfoFB);
+        default:
+            return 0;
+    }
+}
+
+size_t known_layer_struct_size(XrStructureType type) {
+    switch (type) {
+        case XR_TYPE_COMPOSITION_LAYER_QUAD:
+            return sizeof(XrCompositionLayerQuadInternal);
+        case XR_TYPE_COMPOSITION_LAYER_CUBE_KHR:
+            return sizeof(XrCompositionLayerCubeKHR);
+        case XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR:
+            return sizeof(XrCompositionLayerCylinderKHR);
+        case XR_TYPE_COMPOSITION_LAYER_EQUIRECT_KHR:
+            return sizeof(XrCompositionLayerEquirectKHR);
+        case XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR:
+            return sizeof(XrCompositionLayerEquirect2KHR);
         default:
             return 0;
     }
@@ -419,7 +479,7 @@ ChainSanitizeOutcome sanitize_next_chain(const void* head_next,
                                          bool inspect_layer_extensions,
                                          const SanitizePolicy& policy,
                                          CompositionSanitizeResult& result,
-                                         std::vector<std::vector<uint8_t>>& aux_next_nodes) {
+                                         SanitizedFrameStorage& storage) {
     ChainSanitizeOutcome out{};
     out.new_next = head_next;
     out.new_layer_flags = initial_flags;
@@ -502,26 +562,14 @@ ChainSanitizeOutcome sanitize_next_chain(const void* head_next,
 
         const size_t node_size = known_next_struct_size(node->type);
         if (node_size > 0) {
-            std::vector<uint8_t> cloned(node_size);
-            std::memcpy(cloned.data(), node, node_size);
-            auto* header = reinterpret_cast<XrBaseOutStructure*>(cloned.data());
+            uint8_t* cloned = alloc_aux_node(storage, node_size);
+            std::memcpy(cloned, node, node_size);
+            auto* header = reinterpret_cast<XrBaseOutStructure*>(cloned);
             header->next = const_cast<XrBaseOutStructure*>(
                 reinterpret_cast<const XrBaseOutStructure*>(sanitized_tail));
-            aux_next_nodes.push_back(std::move(cloned));
-            sanitized_tail = aux_next_nodes.back().data();
+            sanitized_tail = cloned;
         } else {
-            // Unknown struct preceding a stripped struct cannot be cloned safely
-            // without knowing its byte size; skip it rather than mutating caller
-            // memory or leaking the stripped struct.
-            bool should_log = false;
-            {
-                std::lock_guard<std::mutex> lock(g_mutex);
-                if (!g_state.logged_unknown_next_warning) {
-                    g_state.logged_unknown_next_warning = true;
-                    should_log = true;
-                }
-            }
-            if (should_log) {
+            if (!g_logged_unknown_next_atomic.exchange(true, std::memory_order_relaxed)) {
                 PQB_INFO(kLogTag,
                          "Skipping unclonable pNext struct type=%d preceding stripped extension",
                          node->type);
@@ -544,6 +592,9 @@ void xr_composition_apply_config(const PackageConfig& cfg) {
     g_state.color_space_mode = cfg.color_space_mode;
     g_state.emulate_composition_layers = cfg.emulate_composition_layers;
     g_state.space_warp_mode = cfg.space_warp_mode;
+    g_color_space_mode_atomic.store(static_cast<int32_t>(cfg.color_space_mode),
+                                    std::memory_order_release);
+    refresh_policy_atomics_locked();
 
     PQB_INFO(kLogTag,
              "Applied config: color_space_mode=%d emulate_composition_layers=%d space_warp_mode=%d",
@@ -587,6 +638,10 @@ void xr_composition_on_instance_created(XrInstance instance,
     g_state.current_color_space = XR_COLOR_SPACE_REC709_FB;
     g_state.native_handled_color_space = false;
     g_state.logged_unknown_next_warning = false;
+    g_current_color_space_atomic.store(XR_COLOR_SPACE_REC709_FB, std::memory_order_release);
+    g_native_handled_cs_atomic.store(false, std::memory_order_release);
+    g_logged_unknown_next_atomic.store(false, std::memory_order_relaxed);
+    refresh_policy_atomics_locked();
 
     PQB_INFO(kLogTag,
              "Instance created: native[color_space=%d alpha_blend=%d depth_test=%d "
@@ -613,6 +668,10 @@ void xr_composition_on_instance_destroyed() {
     g_state.current_color_space = XR_COLOR_SPACE_REC709_FB;
     g_state.native_handled_color_space = false;
     g_state.logged_unknown_next_warning = false;
+    g_current_color_space_atomic.store(XR_COLOR_SPACE_REC709_FB, std::memory_order_release);
+    g_native_handled_cs_atomic.store(false, std::memory_order_release);
+    g_logged_unknown_next_atomic.store(false, std::memory_order_relaxed);
+    refresh_policy_atomics_locked();
 }
 
 void xr_composition_fill_system_properties(void* system_properties_next,
@@ -651,15 +710,12 @@ void xr_composition_fill_system_properties(void* system_properties_next,
 }
 
 ColorTransformParams xr_composition_get_color_transform() {
-    ColorSpaceMode mode = ColorSpaceMode::AUTO_GAME;
-    XrColorSpaceFB current_cs = XR_COLOR_SPACE_REC709_FB;
-    bool native_handled = false;
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        mode = g_state.color_space_mode;
-        current_cs = g_state.current_color_space;
-        native_handled = g_state.native_handled_color_space;
-    }
+    const auto mode = static_cast<ColorSpaceMode>(
+        g_color_space_mode_atomic.load(std::memory_order_acquire));
+    const XrColorSpaceFB current_cs =
+        g_current_color_space_atomic.load(std::memory_order_acquire);
+    const bool native_handled =
+        g_native_handled_cs_atomic.load(std::memory_order_acquire);
 
     switch (mode) {
         case ColorSpaceMode::AUTO_GAME:
@@ -688,23 +744,25 @@ void* xr_composition_get_proc_addr(const char* name, void* orig_fn) {
     }
 
     if (std::strcmp(name, "xrEnumerateColorSpacesFB") == 0) {
-        if (orig_fn != nullptr) {
-            std::lock_guard<std::mutex> lock(g_mutex);
-            if (g_state.native_enumerate_color_spaces == nullptr) {
-                g_state.native_enumerate_color_spaces =
-                    reinterpret_cast<PFN_xrEnumerateColorSpacesFB>(orig_fn);
-            }
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_state.color_space_mode == ColorSpaceMode::REC709 && !g_state.native_color_space) {
+            return nullptr;
+        }
+        if (orig_fn != nullptr && g_state.native_enumerate_color_spaces == nullptr) {
+            g_state.native_enumerate_color_spaces =
+                reinterpret_cast<PFN_xrEnumerateColorSpacesFB>(orig_fn);
         }
         return reinterpret_cast<void*>(&hook_xrEnumerateColorSpacesFB);
     }
 
     if (std::strcmp(name, "xrSetColorSpaceFB") == 0) {
-        if (orig_fn != nullptr) {
-            std::lock_guard<std::mutex> lock(g_mutex);
-            if (g_state.native_set_color_space == nullptr) {
-                g_state.native_set_color_space =
-                    reinterpret_cast<PFN_xrSetColorSpaceFB>(orig_fn);
-            }
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_state.color_space_mode == ColorSpaceMode::REC709 && !g_state.native_color_space) {
+            return nullptr;
+        }
+        if (orig_fn != nullptr && g_state.native_set_color_space == nullptr) {
+            g_state.native_set_color_space =
+                reinterpret_cast<PFN_xrSetColorSpaceFB>(orig_fn);
         }
         return reinterpret_cast<void*>(&hook_xrSetColorSpaceFB);
     }
@@ -720,8 +778,8 @@ CompositionSanitizeResult xr_composition_sanitize_end_frame_layers(
 
     storage.layers.clear();
     storage.proj_copies.clear();
-    storage.view_copies.clear();
-    storage.aux_next_nodes.clear();
+    storage.view_copies_used = 0;
+    storage.aux_next_used = 0;
 
     if (in_layers == nullptr || in_count == 0) {
         return result;
@@ -731,7 +789,9 @@ CompositionSanitizeResult xr_composition_sanitize_end_frame_layers(
     // view_copies remain stable for the lifetime of this frame submission.
     storage.layers.reserve(in_count);
     storage.proj_copies.reserve(in_count);
-    storage.view_copies.reserve(in_count);
+    if (storage.view_copies.size() < in_count) {
+        storage.view_copies.resize(in_count);
+    }
 
     const SanitizePolicy policy = snapshot_sanitize_policy();
 
@@ -748,7 +808,7 @@ CompositionSanitizeResult xr_composition_sanitize_end_frame_layers(
             /*inspect_layer_extensions=*/true,
             policy,
             result,
-            storage.aux_next_nodes);
+            storage);
 
         if (base->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
             const auto* proj = reinterpret_cast<const XrCompositionLayerProjection*>(base);
@@ -783,8 +843,11 @@ CompositionSanitizeResult xr_composition_sanitize_end_frame_layers(
             proj_copy.layerFlags = layer_chain.new_layer_flags;
 
             if (any_view_stripped && proj->views != nullptr && proj->viewCount > 0) {
-                std::vector<XrCompositionLayerProjectionView> views_copy(
-                    proj->views, proj->views + proj->viewCount);
+                if (storage.view_copies_used >= storage.view_copies.size()) {
+                    storage.view_copies.resize(storage.view_copies_used + 1);
+                }
+                auto& views_copy = storage.view_copies[storage.view_copies_used++];
+                views_copy.assign(proj->views, proj->views + proj->viewCount);
                 for (uint32_t v = 0; v < proj->viewCount; ++v) {
                     const ChainSanitizeOutcome view_chain = sanitize_next_chain(
                         views_copy[v].next,
@@ -792,11 +855,10 @@ CompositionSanitizeResult xr_composition_sanitize_end_frame_layers(
                         /*inspect_layer_extensions=*/false,
                         policy,
                         result,
-                        storage.aux_next_nodes);
+                        storage);
                     views_copy[v].next = view_chain.new_next;
                 }
-                storage.view_copies.push_back(std::move(views_copy));
-                proj_copy.views = storage.view_copies.back().data();
+                proj_copy.views = views_copy.data();
             }
 
             storage.proj_copies.push_back(proj_copy);
@@ -805,22 +867,19 @@ CompositionSanitizeResult xr_composition_sanitize_end_frame_layers(
             continue;
         }
 
-        if (base->type == XR_TYPE_COMPOSITION_LAYER_QUAD) {
+        const size_t layer_size = known_layer_struct_size(base->type);
+        if (layer_size > 0) {
             if (!layer_chain.stripped_any && !layer_chain.flags_modified) {
                 storage.layers.push_back(base);
                 continue;
             }
 
-            std::vector<uint8_t> quad_buf(sizeof(XrCompositionLayerQuadInternal));
-            std::memcpy(quad_buf.data(), base, sizeof(XrCompositionLayerQuadInternal));
-            auto* quad_copy =
-                reinterpret_cast<XrCompositionLayerQuadInternal*>(quad_buf.data());
-            quad_copy->next = layer_chain.new_next;
-            quad_copy->layerFlags = layer_chain.new_layer_flags;
-            storage.aux_next_nodes.push_back(std::move(quad_buf));
-            storage.layers.push_back(
-                reinterpret_cast<const XrCompositionLayerBaseHeader*>(
-                    storage.aux_next_nodes.back().data()));
+            uint8_t* layer_buf = alloc_aux_node(storage, layer_size);
+            std::memcpy(layer_buf, base, layer_size);
+            auto* layer_copy = reinterpret_cast<XrCompositionLayerBaseHeader*>(layer_buf);
+            layer_copy->next = layer_chain.new_next;
+            layer_copy->layerFlags = layer_chain.new_layer_flags;
+            storage.layers.push_back(layer_copy);
             continue;
         }
 

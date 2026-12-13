@@ -19,7 +19,10 @@ void xr_social_tracking_on_instance_created(XrInstance instance,
                                             bool native_body,
                                             bool native_face2,
                                             bool native_face1,
-                                            bool native_eye);
+                                            bool native_eye,
+                                            bool native_full_body = false,
+                                            bool native_body_fidelity = false,
+                                            bool native_body_calibration = false);
 
 // Resets all social tracking state on instance destruction.
 void xr_social_tracking_on_instance_destroyed();
@@ -27,13 +30,22 @@ void xr_social_tracking_on_instance_destroyed();
 // Cleans up all synthetic body, face, and eye tracker objects owned by the destroyed session.
 void xr_social_tracking_on_session_destroyed(XrSession session);
 
+// Records reference spaces used for baseSpace conversion in body and eye tracking.
+void xr_social_tracking_set_spaces(XrSpace view_space,
+                                   XrSpace stage_space,
+                                   XrSpace local_space = XR_NULL_HANDLE);
+
+// Returns true when social tracking emulation has active body or eye trackers needing pose updates.
+bool xr_social_tracking_needs_poses();
+
 // Feeds latest HMD and hand/controller poses into the procedural body and eye tracking solver.
 void xr_social_tracking_update_poses(const XrPosef& head_pose,
                                      bool head_valid,
                                      const XrPosef& left_hand,
                                      bool left_valid,
                                      const XrPosef& right_hand,
-                                     bool right_valid);
+                                     bool right_valid,
+                                     XrSpace head_ref_space = XR_NULL_HANDLE);
 
 // Populates XrSystemBodyTrackingPropertiesFB, XrSystemPropertiesBodyTrackingFullBodyMETA,
 // XrSystemFaceTrackingProperties2FB, XrSystemFaceTrackingPropertiesFB, and

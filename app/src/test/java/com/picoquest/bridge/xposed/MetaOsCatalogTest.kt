@@ -5,6 +5,7 @@ import com.picoquest.bridge.data.SpoofProfile
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -121,6 +122,10 @@ class MetaOsCatalogTest {
         val q1 = MetaOsCatalog.systemPropertiesFor(SpoofProfile.QUEST_1)
         assertEquals("Quest", q1["ro.product.model"])
         assertEquals("monterey", q1["ro.product.device"])
+        assertEquals(MetaOsCatalog.QUEST1_FINGERPRINT, q1["ro.build.fingerprint"])
+        assertNotEquals(MetaOsCatalog.QUEST2_FINGERPRINT, MetaOsCatalog.QUEST1_FINGERPRINT)
+        assertEquals(MetaOsCatalog.QUEST1_OS_API_VERSION.toString(), q1["ro.ovr.os.api.version"])
+        assertEquals(MetaOsCatalog.QUEST1_VROS_BUILD_VERSION.toString(), q1["ro.vros.build.version"])
 
         assertTrue(MetaOsCatalog.systemPropertiesFor(SpoofProfile.DISABLED).isEmpty())
     }

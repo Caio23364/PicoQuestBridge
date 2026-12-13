@@ -23,6 +23,8 @@ else()
     target_include_directories(pqb_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/common)
     target_link_libraries(pqb_common PUBLIC log)
 
+    target_compile_options(pqb_common PRIVATE -fvisibility=hidden -Wall -Wextra -Wno-unused-parameter)
+
     add_library(zygisk_pico_quest SHARED
         zygisk/main.cpp
         zygisk/dlopen_hook.cpp
@@ -53,6 +55,12 @@ else()
         pqb_common
         log
         dl
+    )
+    target_compile_options(zygisk_pico_quest PRIVATE
+        -fvisibility=hidden
+        -Wall
+        -Wextra
+        -Wno-unused-parameter
     )
     target_link_options(zygisk_pico_quest PRIVATE -Wl,-z,max-page-size=16384)
 
